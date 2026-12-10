@@ -459,7 +459,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 if !open.is_empty() {
                     nudges += 1;
                     let nudge = crate::profile::defaults::text("prompts/continue-open-tasks.md").trim().replace("{open}", &open.join(", "));
-                    let said = json!({ "role": "assistant", "content": round.content });
+                    let mut said = json!({ "role": "assistant", "content": round.content });
+                    if !round.signed_thinking.is_empty() {
+                        said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
+                    }
                     let asked = json!({ "role": "user", "content": nudge });
                     wire.push(said.clone());
                     wire.push(asked.clone());
@@ -479,7 +482,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 if used_tools && (text.is_empty() || (text.chars().count() < 600 && announces)) {
                     step_nudges += 1;
                     let nudge = crate::profile::defaults::text("prompts/continue-next-step.md").trim().to_string();
-                    let said = json!({ "role": "assistant", "content": text });
+                    let mut said = json!({ "role": "assistant", "content": text });
+                    if !round.signed_thinking.is_empty() {
+                        said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
+                    }
                     let asked = json!({ "role": "user", "content": nudge });
                     wire.push(said.clone());
                     wire.push(asked.clone());
@@ -501,7 +507,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 break;
             }
 
-            let call_msg = json!({ "role": "assistant", "content": round.content, "tool_calls": res.tool_calls });
+            let mut call_msg = json!({ "role": "assistant", "content": round.content, "tool_calls": res.tool_calls });
+            if !round.signed_thinking.is_empty() {
+                call_msg[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
+            }
             added_since.push(call_msg.clone());
             wire.push(call_msg);
             // Authorize every call in order; ordinary tools run right away,

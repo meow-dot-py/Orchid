@@ -205,6 +205,10 @@ pub struct Round {
     /// Set when the loop guard stopped this round (spec 04 §4.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_guard: Option<LoopInfo>,
+    /// Anthropic only: the round's thinking blocks with their signatures,
+    /// replayed unchanged on later requests (04-inference §1.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_thinking: Vec<serde_json::Value>,
 }
 
 /// What the loop guard saw, so the UI can collapse the repeated tail.

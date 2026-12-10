@@ -63,6 +63,43 @@ async fn mock_health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
+/// A stand-in for the Anthropic Messages API (04-inference §1.2): records
+/// each request with its auth headers, then streams real-shaped events. With
+/// no tool result yet: a signed thinking block and a `calc` call; after it:
+/// a text answer. A non-streaming request (title, compaction) gets text.
+async fn mock_anthropic(AxumState(st): AxumState<Mock>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    st.seen.lock().unwrap().push(json!({ "anthropic": body.clone(), "x-api-key": h("x-api-key"), "authorization": h("authorization"), "anthropic-version": h("anthropic-version"), "anthropic-beta": h("anthropic-beta") }));
+    if body["stream"] != true {
+        let resp = json!({ "content": [{ "type": "text", "text": "Anthropic title" }], "stop_reason": "end_turn" });
+        return Response::builder().header("Content-Type", "application/json").body(Body::from(resp.to_string())).unwrap();
+    }
+    let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| {
+        m["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"))
+    });
+    let ev = |t: &str, v: Value| format!("event: {t}\ndata: {v}\n\n");
+    let mut out = vec![ev("message_start", json!({ "type": "message_start", "message": { "id": "msg_1", "usage": { "input_tokens": 50, "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10, "output_tokens": 1 } } }))];
+    if after_tool {
+        out.push(ev("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } })));
+        out.push(ev("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "It is 4." } })));
+        out.push(ev("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })));
+        out.push(ev("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 5 } })));
+    } else {
+        out.push(ev("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } })));
+        out.push(ev("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "Add them with calc." } })));
+        out.push(ev("content_block_delta", json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "SIG-abc" } })));
+        out.push(ev("content_block_stop", json!({ "type": "content_block_stop", "index": 0 })));
+        out.push(ev("ping", json!({ "type": "ping" })));
+        out.push(ev("content_block_start", json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "toolu_01", "name": "calc", "input": {} } })));
+        out.push(ev("content_block_delta", json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"expression\": " } })));
+        out.push(ev("content_block_delta", json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "\"2+2\"}" } })));
+        out.push(ev("content_block_stop", json!({ "type": "content_block_stop", "index": 1 })));
+        out.push(ev("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 20 } })));
+    }
+    out.push(ev("message_stop", json!({ "type": "message_stop" })));
+    Response::builder().header("Content-Type", "text/event-stream").body(Body::from(out.concat())).unwrap()
+}
+
 async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> Response {
     st.seen.lock().unwrap().push(body.clone());
     // Sub-agents (fresh context, own system prompt) answer from their task,
@@ -197,6 +234,7 @@ impl H {
         let router = Router::new()
             .route("/health", get(mock_health))
             .route("/v1/chat/completions", post(mock_chat))
+            .route("/v1/messages", post(mock_anthropic))
             .with_state(mock.clone());
         tokio::spawn(async move { axum::serve(llama, router).await.ok() });
 
@@ -1571,4 +1609,94 @@ async fn test_too_big_for_this_model_says_so_with_numbers() {
     assert_eq!(fin["data"]["error_code"], "context_full", "{fin}");
     let msg = fin["data"]["error"].as_str().unwrap();
     assert!(msg.contains("needs 30123 tokens") && msg.contains("holds 16384"), "{msg}");
+}
+
+
+/// Phase 7.7: a native Anthropic provider. The request is a real Messages
+/// API body (x-api-key, version and beta headers, top-level system, tool
+/// definitions, no sampling, effort, adaptive thinking with drop-on-mismatch,
+/// caching); the stream's thinking, tool call and text land in the round;
+/// the signed thinking block and the tool result go back on the next request.
+#[tokio::test]
+async fn test_anthropic_native_adapter() {
+    let h = H::new().await;
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [{ "id": "anthropic", "kind": "anthropic", "label": "Anthropic", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    h.c.put(h.url("/providers/anthropic/key")).json(&json!({ "key": "sk-test" })).send().await.unwrap();
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "an-opus".into(), label: "Claude".into(), provider: "anthropic".into(), remote_model: Some("claude-opus-5-5".into()), default_ctx: 200000, ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+    let v: Value = h.post("/sessions", json!({ "model_id": "an-opus", "patch": {} })).await.json().await.unwrap();
+    let sid = v["session"]["id"].as_str().unwrap().to_string();
+
+    let t = h.send(&sid, "what is 2+2?", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds[0]["thinking"], "Add them with calc.", "{fin}");
+    assert_eq!(rounds[0]["tool_calls"][0]["name"], "calc");
+    assert_eq!(rounds[0]["tool_calls"][0]["call_id"], "toolu_01");
+    assert!(rounds[0]["tool_calls"][0]["output"].as_str().unwrap().contains('4'), "{fin}");
+    assert_eq!(rounds[0]["signed_thinking"][0]["signature"], "SIG-abc", "{fin}");
+    assert_eq!(rounds.last().unwrap()["content"], "It is 4.");
+
+    let reqs: Vec<Value> = h.mock.seen.lock().unwrap().iter().filter(|r| r.get("anthropic").is_some() && r["anthropic"]["stream"] == true).cloned().collect();
+    assert_eq!(reqs.len(), 2);
+    let (first, second) = (&reqs[0], &reqs[1]);
+    assert_eq!(first["x-api-key"], "sk-test");
+    assert_eq!(first["authorization"], "", "no Bearer header");
+    assert_eq!(first["anthropic-version"], "2026-10-21");
+    assert!(first["anthropic-beta"].as_str().unwrap().contains("thinking-binding-controls-2026-08-01"));
+    let b = &first["anthropic"];
+    assert_eq!(b["model"], "claude-opus-5-5");
+    assert!(b["system"][0]["text"].as_str().unwrap().len() > 20, "system prompt top-level");
+    assert!(b["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+    for gone in ["temperature", "top_p", "top_k", "presence_penalty", "stream_options", "reasoning_effort"] {
+        assert!(b.get(gone).is_none(), "{gone} sent: {b}");
+    }
+    assert_eq!(b["thinking"]["type"], "adaptive");
+    assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+    assert_eq!(b["cache_control"]["type"], "ephemeral");
+    assert!(b["output_config"]["effort"].is_string(), "{b}");
+    let calc = b["tools"].as_array().unwrap().iter().find(|t| t["name"] == "calc").unwrap();
+    assert!(calc["input_schema"].is_object() && calc["eager_input_streaming"] == true);
+
+    // The second request replays the signed thinking block, the tool_use and
+    // its tool_result, roles alternating.
+    let msgs = second["anthropic"]["messages"].as_array().unwrap();
+    let asst = &msgs[msgs.len() - 2];
+    assert_eq!(asst["role"], "assistant");
+    assert_eq!(asst["content"][0], json!({ "type": "thinking", "thinking": "Add them with calc.", "signature": "SIG-abc" }));
+    assert_eq!(asst["content"].as_array().unwrap().last().unwrap(), &json!({ "type": "tool_use", "id": "toolu_01", "name": "calc", "input": { "expression": "2+2" } }));
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][0]["tool_use_id"], "toolu_01");
+    for w in msgs.windows(2) {
+        assert_ne!(w[0]["role"], w[1]["role"], "roles alternate: {msgs:?}");
+    }
+
+    // A later turn replays the stored block from the saved history too.
+    let t2 = h.send(&sid, "and 3+3?", json!([])).await;
+    h.finished(&t2).await;
+    let third = h.mock.seen.lock().unwrap().iter().filter(|r| r["anthropic"]["stream"] == true).nth(2).cloned().unwrap();
+    assert!(third["anthropic"].to_string().contains("SIG-abc"), "replayed from disk");
+
+    // Cache reads reach the telemetry.
+    let usage = &fin["data"]["message"]["telemetry"];
+    assert_eq!(usage["cached_tokens"], 40, "{usage}");
+
+    // Switched to a local (OpenAI-wire) model: Orchid's private key and the
+    // signatures stay out of its request.
+    let r = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "model": { "model_id": "m" } })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    h.mock.script.lock().unwrap().push_back(Script::Text("local ok"));
+    let t3 = h.send(&sid, "and locally?", json!([])).await;
+    let fin3 = h.finished(&t3).await;
+    assert_eq!(fin3["data"]["stop_reason"], "done", "{fin3}");
+    let local = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true && b.get("anthropic").is_none()).cloned().unwrap();
+    let text = local.to_string();
+    assert!(!text.contains("_signed_thinking") && !text.contains("SIG-abc"), "{text}");
 }

@@ -128,9 +128,19 @@ pub(crate) async fn stream_llm_once(
     let mut end = StreamEnd::Done;
     let ms = |t: &Instant| t.elapsed().as_millis() as u64;
 
+    // The Anthropic Messages API gets its own body; every other provider the
+    // OpenAI one, minus Orchid-only keys (04-inference §1.2).
+    let body = if ep.anthropic {
+        crate::inference::anthropic::to_request(payload)
+    } else {
+        let mut p = payload.clone();
+        crate::inference::anthropic::strip_private(&mut p);
+        p
+    };
+    let mut anth = ep.anthropic.then(crate::inference::anthropic::StreamTranslator::default);
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(stopped()),
-        r = http.post(ep.url()).headers(ep.headers.clone()).json(payload).send() => r.map_err(net)?,
+        r = http.post(ep.url()).headers(ep.headers.clone()).json(&body).send() => r.map_err(net)?,
     };
 
     if !resp.status().is_success() {
@@ -168,9 +178,21 @@ pub(crate) async fn stream_llm_once(
                 saw_done = true;
                 break 'outer;
             }
-            let Ok(chunk_json) = serde_json::from_str::<Value>(data_str) else {
+            let Ok(raw_json) = serde_json::from_str::<Value>(data_str) else {
                 continue;
             };
+            // Anthropic events become OpenAI-style chunks (none, one or two).
+            let chunks = match anth.as_mut() {
+                Some(t) => {
+                    let c = t.on_event(&raw_json)?;
+                    if t.done {
+                        saw_done = true;
+                    }
+                    c
+                }
+                None => vec![raw_json],
+            };
+            for chunk_json in chunks {
             if let Some(pp) = chunk_json.get("prompt_progress").filter(|v| v.is_object()) {
                 emit(
                     "turn.prompt_progress".to_string(),
@@ -273,7 +295,14 @@ pub(crate) async fn stream_llm_once(
                     }
                 }
             }
+            }
+            if saw_done {
+                break 'outer;
+            }
         }
+    }
+    if let Some(t) = anth {
+        round.signed_thinking = t.signed_thinking;
     }
 
     for (kind, piece) in splitter.flush() {

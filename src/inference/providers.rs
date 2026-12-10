@@ -16,7 +16,8 @@ pub const LOCAL: &str = "local";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
     pub id: String,
-    /// `openai` or `gemini`: picks the preset; the wire is the same.
+    /// `openai`, `gemini` or `anthropic`: picks the preset. `anthropic`
+    /// speaks the native Messages API (§1.2); the others the OpenAI wire.
     pub kind: String,
     pub label: String,
     pub base_url: String,
@@ -104,6 +105,8 @@ pub struct Endpoint {
     /// Model name sent in the request body.
     pub model_name: String,
     pub headers: HeaderMap,
+    /// The native Anthropic Messages API instead of the OpenAI wire.
+    pub anthropic: bool,
     /// Local only: the engine's live port and config's, so the URL follows a
     /// reload onto another port (decision 0030).
     pub local_port: Option<(std::sync::Arc<std::sync::atomic::AtomicU16>, u16)>,
@@ -137,8 +140,22 @@ fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError
             h.insert(name, val);
         }
     }
-    let auth = HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|_| ProviderError::new("no_key", format!("The key for {} is not a valid header value", p.label)))?;
+    let bad_key = || ProviderError::new("no_key", format!("The key for {} is not a valid header value", p.label));
+    if p.kind == "anthropic" {
+        h.insert(HeaderName::from_static("x-api-key"), HeaderValue::from_str(key).map_err(|_| bad_key())?);
+        // anthropic-version, the beta list: from the preset unless the
+        // provider sets its own.
+        for (k, v) in crate::inference::anthropic::preset_headers() {
+            let (Ok(name), Some(val)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str()) else { continue };
+            if !h.contains_key(&name) {
+                if let Ok(val) = HeaderValue::from_str(val) {
+                    h.insert(name, val);
+                }
+            }
+        }
+        return Ok(h);
+    }
+    let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| bad_key())?;
     h.insert(AUTHORIZATION, auth);
     Ok(h)
 }
@@ -151,14 +168,17 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
         .filter(|k| !k.is_empty())
         .ok_or_else(|| ProviderError::new("no_key", format!("No API key for {}. Add it in Settings → Providers.", p.label)))?;
     let base = p.base_url.trim_end_matches('/');
+    let anthropic = p.kind == "anthropic";
     Ok(Endpoint {
         local: false,
         provider_id: p.id.clone(),
         label: p.label.clone(),
-        chat_url: format!("{base}/chat/completions"),
-        models_url: format!("{base}/models"),
+        chat_url: if anthropic { format!("{base}/messages") } else { format!("{base}/chat/completions") },
+        // The Models API pages at 20 by default: ask for all of them.
+        models_url: if anthropic { format!("{base}/models?limit=1000") } else { format!("{base}/models") },
         model_name: String::new(),
         headers: headers_for(p, &key)?,
+        anthropic,
         local_port: None,
     })
 }
@@ -175,6 +195,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             models_url: String::new(),
             model_name: model.id.clone(),
             headers: HeaderMap::new(),
+            anthropic: false,
             local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }

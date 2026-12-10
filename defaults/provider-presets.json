@@ -1,11 +1,33 @@
 {
-  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Every provider speaks the OpenAI-compatible chat API; `kind` only picks the preset. Nothing here is a model id.",
+  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Most providers speak the OpenAI-compatible chat API; `anthropic` speaks the native Messages API (§1.2): its headers and request extras live here as data. Nothing here is a model id.",
   "presets": [
     {
       "kind": "gemini",
       "label": "Google Gemini",
       "id": "gemini",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"
+    },
+    {
+      "kind": "anthropic",
+      "label": "Anthropic (Claude)",
+      "id": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "default_headers": {
+        "anthropic-version": "2026-10-21",
+        "anthropic-beta": "thinking-binding-controls-2026-08-01"
+      },
+      "request": {
+        "thinking": {
+          "type": "adaptive",
+          "display": "summarized",
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block"
+          }
+        },
+        "cache_control": {
+          "type": "ephemeral"
+        }
+      }
     },
     {
       "kind": "openai",

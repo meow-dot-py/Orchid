@@ -5,6 +5,7 @@ pub mod effort;
 pub mod engine;
 pub mod engines;
 pub mod generation;
+pub mod anthropic;
 pub mod providers;
 
 pub use effort::Effort;

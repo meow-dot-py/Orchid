@@ -97,7 +97,8 @@ async fn list_remote(state: &AppState, id: &str) -> Result<Vec<(String, Option<u
                 .filter_map(|m| {
                     let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim_start_matches("models/").to_string();
                     // OpenRouter: context_length; Groq: context_window; Gemini native: inputTokenLimit.
-                    let ctx = ["context_length", "context_window", "inputTokenLimit", "max_context_length"]
+                    // Anthropic: max_input_tokens.
+                    let ctx = ["context_length", "context_window", "inputTokenLimit", "max_context_length", "max_input_tokens"]
                         .iter()
                         .find_map(|k| m[*k].as_u64().or_else(|| m["top_provider"][*k].as_u64()));
                     Some((id, ctx))

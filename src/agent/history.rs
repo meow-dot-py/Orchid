@@ -5,6 +5,7 @@
 use super::mentions::resolve_mentions;
 use super::prompt::build_system_prompt;
 use crate::library::{MessageRecord, SessionMeta};
+use crate::inference::anthropic::SIGNED_THINKING;
 use crate::platform::paths::RuntimePaths;
 use serde_json::{json, Value};
 
@@ -70,8 +71,12 @@ pub(crate) fn history_to_wire(
                 // Text-only rounds before the last (an open-tasks nudge) join
                 // the next round, so assistant messages never come twice in a row.
                 let mut carry = String::new();
+                // Anthropic thinking blocks (with signatures) ride along with
+                // the round's text into the same assistant message.
+                let mut signed: Vec<Value> = Vec::new();
                 let last = a.rounds.len().saturating_sub(1);
                 for (ri, round) in a.rounds.iter().enumerate() {
+                    signed.extend(round.signed_thinking.iter().cloned());
                     if round.tool_calls.is_empty() {
                         if ri < last {
                             if !round.content.trim().is_empty() {
@@ -83,7 +88,11 @@ pub(crate) fn history_to_wire(
                         let text = format!("{carry}{}", round.content);
                         carry.clear();
                         if !text.trim().is_empty() {
-                            wire.push(json!({ "role": "assistant", "content": text }));
+                            let mut m = json!({ "role": "assistant", "content": text });
+                            if !signed.is_empty() {
+                                m[SIGNED_THINKING] = Value::Array(std::mem::take(&mut signed));
+                            }
+                            wire.push(m);
                         }
                         continue;
                     }
@@ -101,11 +110,15 @@ pub(crate) fn history_to_wire(
                             })
                         })
                         .collect();
-                    wire.push(json!({
+                    let mut m = json!({
                         "role": "assistant",
                         "content": format!("{}{}", std::mem::take(&mut carry), round.content),
                         "tool_calls": calls,
-                    }));
+                    });
+                    if !signed.is_empty() {
+                        m[SIGNED_THINKING] = Value::Array(std::mem::take(&mut signed));
+                    }
+                    wire.push(m);
                     for c in &round.tool_calls {
                         wire.push(json!({
                             "role": "tool",
@@ -152,6 +165,11 @@ pub(crate) fn alternate(wire: &mut Vec<Value>) {
 /// Join `m`'s content onto `prev`'s: text with a blank line between, parts
 /// (text + images) concatenated.
 fn merge_into(prev: &mut Value, m: Value) {
+    if let Some(more) = m.get(SIGNED_THINKING).and_then(Value::as_array) {
+        let mut all = prev[SIGNED_THINKING].as_array().cloned().unwrap_or_default();
+        all.extend(more.iter().cloned());
+        prev[SIGNED_THINKING] = Value::Array(all);
+    }
     let as_parts = |c: &Value| -> Vec<Value> {
         match c {
             Value::Array(a) => a.clone(),

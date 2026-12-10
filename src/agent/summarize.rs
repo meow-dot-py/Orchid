@@ -69,10 +69,12 @@ pub(crate) async fn non_streaming_llm_helper(
         .no_proxy()
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
+    let payload = Value::Object(payload);
+    let body = if ep.anthropic { crate::inference::anthropic::to_request(&payload) } else { payload };
     let resp = client
         .post(ep.url())
         .headers(ep.headers.clone())
-        .json(&Value::Object(payload))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("{} request failed: {e}", ep.label))?;
@@ -85,6 +87,9 @@ pub(crate) async fn non_streaming_llm_helper(
         .json()
         .await
         .map_err(|e| format!("Invalid JSON from {}: {e}", ep.label))?;
+    if ep.anthropic {
+        return Ok(crate::inference::anthropic::response_text(&data).trim().to_string());
+    }
     Ok(data["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")

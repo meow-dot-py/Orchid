@@ -1,0 +1,27 @@
+# Changelog
+
+## 0.1.1 — 2026-12-10
+
+Hardening from a day of real use with local models (Qwen3.5 9B, Inkling 2 Mini), plus Claude.
+
+**New**
+- **Claude (Anthropic) as a provider**, through Anthropic's own API: tool use, visible reasoning, prompt caching. Add it in Settings → Providers.
+- **Settings → Agent:** every limit and guard of a turn is yours to set: tool rounds (or no limit), the "carry on" nudges, the loop guard and its thresholds, output cleanup, sub-agent limits, tool timeouts. All ship on with the old values.
+- **One Orchid per Home:** opening it again brings the window to the front instead of starting a second copy. Different Homes run side by side on their own ports.
+- `--no-ui` serves the API only (scripts, tests).
+
+**Fixed**
+- Small models writing a fake next turn ("user", a copy of the last message, or tool-call text) no longer show it as the answer; Orchid cuts it and asks for the real one.
+- A model that announces a step and stops gets one nudge to do it; a turn that ends with no answer says so.
+- Commands no longer run in `C:\Windows\System32` when a chat title has brackets; failed commands that used the wrong path prefix say where they ran.
+- A file open in another program: Undo, Redo, Rewind, rename and delete say so and offer **Retry** (never "not found"); undo keeps its progress.
+- Never two user messages in a row after a stopped turn, an edit or a rewind (Gemini rejected those).
+- Gemini: neutral sampling values are no longer sent.
+- "Too big for this model" (e.g. after switching from a cloud model to a small local one) shows the real numbers and offers **Compact & retry**.
+- Task-list updates no longer use up the round limit.
+- Closing the window can no longer leave a hidden Orchid running.
+- The calculator lists its syntax and takes several expressions at once; list and search accept the folder written as `@`, `files` or `.`, and show git-ignored files.
+
+## 0.1.0 — 2026-12-10
+
+First public release.

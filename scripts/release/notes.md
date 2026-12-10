@@ -10,4 +10,4 @@ Windows 10/11, x64. The exe isn't code-signed yet, so SmartScreen may ask once: 
 
 SHA-256 of the zip: `{SHA}`
 
-See the [README](https://github.com/{REPO}#readme) for what Orchid does.
+What changed: [CHANGELOG](https://github.com/{REPO}/blob/main/CHANGELOG.md). What Orchid does: the [README](https://github.com/{REPO}#readme).

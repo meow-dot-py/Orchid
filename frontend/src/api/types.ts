@@ -4,6 +4,7 @@ export type EffortLevel = 'Off' | 'Low' | 'Med' | 'High';
 export interface AppConfig {
   offline: boolean;
   notifications: boolean;
+  confirm_cloud: boolean;
   host: string;
   port: number;
   llama_port: number;

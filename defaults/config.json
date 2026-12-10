@@ -45,6 +45,7 @@
   },
   "auto_title": true,
   "offline": false,
+  "confirm_cloud": true,
   "notifications": false,
   "limits": {
     "max_tool_rounds": 12,

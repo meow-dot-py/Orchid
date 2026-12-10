@@ -140,6 +140,12 @@ export function GeneralSection({
             hint="Off keeps VRAM free until the first message."
           />
           <Toggle checked={draft.offline} onChange={(v) => set('offline', v)} label="Offline" hint="Cloud models, web tools and remote access off together." />
+          <Toggle
+            checked={draft.confirm_cloud}
+            onChange={(v) => set('confirm_cloud', v)}
+            label="Ask before a chat's first cloud message"
+            hint="Each new chat confirms once before anything goes to a cloud provider. Turn off if you mostly use your own APIs; Offline still blocks everything."
+          />
           <NotificationsToggle config={config} onConfigSaved={onConfigSaved} onToast={onToast} />
         </div>
       </section>

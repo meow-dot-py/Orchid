@@ -112,6 +112,8 @@ pub struct AppConfig {
     pub offline: bool,
     /// Windows notifications when the window is not focused (07-ui §6).
     pub notifications: bool,
+    /// Ask before a chat's first cloud message (04-inference §1, decision 0027).
+    pub confirm_cloud: bool,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }

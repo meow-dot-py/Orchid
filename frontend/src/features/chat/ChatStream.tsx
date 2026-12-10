@@ -84,25 +84,32 @@ function fmtCount(n: number) {
   return n.toLocaleString('en-US');
 }
 
+/** What the live line says (07-ui §4): a phase and, when there is
+ *  something to count, done / total. No phase: just the word and the timer. */
+export interface LivePhase {
+  phase?: string;
+  done?: number;
+  total?: number | null;
+}
+
+/** One line per answer: live while it runs (flower, flavor word, phase,
+ *  timer, counts), then "Thought for Xs" with the trace when it ends. */
 function ThinkBlock({
   thinking,
   durationS,
-  isStreamingThink,
+  live,
   startedAt,
-  tokens,
-  budget,
   flavor,
   thinkAnimation,
 }: {
   thinking: string;
   durationS?: number;
-  isStreamingThink: boolean;
+  live: LivePhase | null;
   startedAt: number | null;
-  tokens?: number;
-  budget?: number | null;
   flavor: FlavorData;
   thinkAnimation: 'pulse' | 'spin';
 }) {
+  const isStreamingThink = live !== null;
   const [expanded, setExpanded] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [wordIdx, setWordIdx] = useState(() =>
@@ -127,6 +134,10 @@ function ThinkBlock({
   const label = isStreamingThink
     ? words[wordIdx % words.length]
     : `Thought for ${(durationS ?? 0).toFixed(1)}s`;
+  const counts =
+    live && live.done !== undefined && live.done > 0
+      ? ` · ${fmtCount(live.done)}${live.total ? ` / ${fmtCount(live.total)}` : ''} tks`
+      : '';
 
   return (
     <div className="space-y-1.5">
@@ -151,10 +162,9 @@ function ThinkBlock({
         >
           {label}
         </span>
-        {isStreamingThink && (
-          <span className="font-mono text-[11px] text-obsidian-muted/70">
-            {elapsed.toFixed(1)}s
-            {tokens ? ` · ${fmtCount(tokens)}${budget ? ` / ${fmtCount(budget)}` : ' tok'}` : ''}
+        {live && (
+          <span data-testid="live-status" className="font-mono text-[11px] text-obsidian-muted/70">
+            {live.phase ? `· ${live.phase} ` : ''}· {Math.floor(elapsed)}s{counts}
           </span>
         )}
         <ChevronRight
@@ -617,34 +627,29 @@ export function ChatStream({
                   );
                 }
 
-                const isThinkingNow = Boolean(
-                  isCurrentStream && msg.thinking && !msg.content && (!msg.steps || msg.steps.length === 0)
-                );
+                // The live line's phase, from per-round counters (reset at
+                // each round), so later rounds after a tool read right too.
+                const thinkTok = msg.think_tokens || 0;
+                const writeTok = msg.content_tokens || 0;
+                const live: LivePhase | null = !isCurrentStream
+                  ? null
+                  : msg.reading
+                    ? { phase: 'Reading', done: msg.reading.done, total: msg.reading.total }
+                    : writeTok > 0
+                      ? { phase: 'Writing', done: writeTok, total: msg.round_limits?.max_tokens || null }
+                      : thinkTok > 0
+                        ? { phase: 'Thinking', done: thinkTok, total: msg.round_limits?.thinking_budget ?? null }
+                        : statusMessage
+                          ? { phase: statusMessage }
+                          : {};
 
                 return (
                   <div key={msg.id} title={msg.at ? new Date(msg.at).toLocaleString() : undefined} className="group space-y-3 [content-visibility:auto] [contain-intrinsic-size:auto_160px]">
-                    {isCurrentStream && msg.reading && (
-                      <div className="inline-flex items-center gap-2 font-mono text-xs text-obsidian-muted">
-                        <span className="w-1.5 h-1.5 rounded-full bg-orchid-amber animate-subtle-pulse" />
-                        <span>
-                          Reading {fmtCount(msg.reading.done)} / {fmtCount(msg.reading.total)}
-                        </span>
-                      </div>
-                    )}
-                    {isCurrentStream && statusMessage && !msg.reading && !msg.thinking && !msg.content && (
-                      <div className="inline-flex items-center gap-2 font-mono text-xs text-orchid-amber">
-                        <span className="w-1.5 h-1.5 rounded-full bg-orchid-amber animate-subtle-pulse" />
-                        <span>{statusMessage}</span>
-                      </div>
-                    )}
-
                     <ThinkBlock
                       thinking={msg.thinking || ''}
                       durationS={msg.think_duration_s}
-                      isStreamingThink={isThinkingNow}
+                      live={live}
                       startedAt={streamingStartedAt}
-                      tokens={msg.think_tokens}
-                      budget={msg.round_limits?.thinking_budget}
                       flavor={flavor}
                       thinkAnimation={thinkAnimation}
                     />
@@ -684,15 +689,6 @@ export function ChatStream({
                       </div>
                     ))}
 
-                    {isCurrentStream && (msg.content_tokens || 0) > 0 && (
-                      <div className="inline-flex items-center gap-2 font-mono text-[11px] text-obsidian-muted">
-                        <span className="w-1.5 h-1.5 rounded-full bg-orchid-blue animate-subtle-pulse" />
-                        <span>
-                          Writing {fmtCount(msg.content_tokens || 0)}
-                          {msg.round_limits?.max_tokens ? ` / ${fmtCount(msg.round_limits.max_tokens)}` : ''}
-                        </span>
-                      </div>
-                    )}
                     {msg.error && (
                       <div className="px-3 py-2 rounded-lg bg-orchid-crimson/10 border border-orchid-crimson/35 font-mono text-[11px] text-orchid-crimson space-y-2">
                         <div>

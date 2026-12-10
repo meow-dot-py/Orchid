@@ -365,7 +365,7 @@ export function Sidebar({
             <Settings className="w-3.5 h-3.5" />
             <span>Settings &amp; Models</span>
           </span>
-          <span className="font-mono text-[10px] text-obsidian-muted/70">v1</span>
+          <span className="font-mono text-[10px] text-obsidian-muted/70">v{__APP_VERSION__}</span>
         </button>
       </div>
     </aside>

@@ -249,6 +249,7 @@ export function AboutSection({ edition, apiVersion }: { edition?: EditionInfo; a
       <SectionTitle title="About Orchid" hint="A local-first AI studio: one local model at a time through llama.cpp, cloud models when you want them, and tools under your control." />
       <div className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 font-mono text-[11px] text-obsidian-muted space-y-1">
         <div>Edition: {edition?.mode === 'keiki' ? 'Keiki (portable)' : 'Main'}</div>
+        <div>Orchid {__APP_VERSION__}</div>
         <div>API version: {apiVersion ?? '?'}</div>
         <div>Home: {edition?.home}</div>
         <div>Runtime: {edition?.runtime}</div>

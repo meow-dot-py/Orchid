@@ -228,7 +228,12 @@ async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> 
         .unwrap_or("")
         .to_string();
     let text = format!("Cloud answer to: {last_user}");
+    // "CLOUDWAIT": a slow first token with no reasoning stream, like many APIs.
+    let slow = last_user.contains("CLOUDWAIT");
     let stream = async_stream::stream! {
+        if slow {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        }
         yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": text } }] })));
         yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 12, "completion_tokens": 4 } })));
         yield Ok("data: [DONE]\n\n".to_string());

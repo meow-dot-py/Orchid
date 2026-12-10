@@ -206,6 +206,20 @@ async fn test_cloud_provider_flow() {
     let (_, eng) = h.send(reqwest::Method::GET, "/engine", json!(null)).await;
     assert_eq!(eng["state"], "idle", "a cloud turn never loads the local engine");
 
+    // Settings → General can turn the confirmation off (decision 0027): a
+    // fresh cloud chat then sends straight away; back on, it asks again.
+    h.put("/config", json!({ "confirm_cloud": false })).await;
+    let (_, v) = h.post("/sessions", json!({ "model_id": "gem-gemini-x" })).await;
+    let sid2 = v["session"]["id"].as_str().unwrap().to_string();
+    let (st, v) = h.post(&format!("/sessions/{sid2}/turns"), json!({ "text": "hi", "mentions": [] })).await;
+    assert_eq!(st, 202, "{v}");
+    h.finished(v["turn_id"].as_str().unwrap()).await;
+    h.put("/config", json!({ "confirm_cloud": true })).await;
+    let (_, v) = h.post("/sessions", json!({ "model_id": "gem-gemini-x" })).await;
+    let sid3 = v["session"]["id"].as_str().unwrap().to_string();
+    let (st, _) = h.post(&format!("/sessions/{sid3}/turns"), json!({ "text": "hi", "mentions": [] })).await;
+    assert_eq!(st, 409);
+
     // Rejected key and used-up quota are coded, recoverable errors.
     h.put("/providers/gem/key", json!({ "key": "bad" })).await;
     let fin = h.turn(&sid).await;

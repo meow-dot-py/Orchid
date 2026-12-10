@@ -333,15 +333,30 @@ test('palette, pins, find, zoom and the shortcut list', async ({ page, request }
   await page.keyboard.press('Escape');
 });
 
-test('one status line: thinking against its budget, then writing against the limit', async ({ page }) => {
+test('one status line: phase, timer and counts, then "Thought for"', async ({ page }) => {
   await page.goto('/');
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
   await composer.fill('status line please SLOWTYPE');
   await composer.press('Enter');
-  await expect(page.getByText(/· \d+ \/ 2,048/)).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/Writing \d+ \/ [\d,]+/)).toBeVisible({ timeout: 10_000 });
+  const live = page.getByTestId('live-status');
+  await expect(live).toHaveText(/^· Thinking · \d+s · \d+ \/ 2,048 tks$/, { timeout: 10_000 });
+  await expect(live).toHaveText(/^· Writing · \d+s · \d+ \/ [\d,]+ tks$/, { timeout: 10_000 });
   await expect(page.getByText(/to write slowly/)).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText(/Writing \d+/)).toHaveCount(0, { timeout: 10_000 });
+  await expect(live).toHaveCount(0, { timeout: 10_000 });
+  await expect(page.getByText(/^Thought for \d+\.\ds$/).last()).toBeVisible();
+});
+
+test('a cloud model that streams no reasoning still shows a live line', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Cloud wait chat', model_id: 'mockcloud-m' } })).json();
+  await page.goto('/');
+  await page.getByText('Cloud wait chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  page.on('dialog', (d) => void d.accept());
+  await composer.fill('CLOUDWAIT please');
+  await composer.press('Enter');
+  await expect(page.getByTestId('live-status')).toHaveText(/^· \d+s$/, { timeout: 10_000 });
+  await expect(page.getByText('Cloud answer to: CLOUDWAIT please')).toBeVisible({ timeout: 15_000 });
+  expect(created.session.id).toBeTruthy();
 });
 
 test('context presets follow the model: local 4K–128K, cloud up to its window', async ({ page }) => {

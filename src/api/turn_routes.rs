@@ -55,7 +55,7 @@ pub(crate) async fn start_turn_ep(
         if cfg.offline {
             return Err(api_code(StatusCode::CONFLICT, "offline", "Offline: cloud models are off. Switch model or go online."));
         }
-        if !meta.cloud_confirmed {
+        if cfg.confirm_cloud && !meta.cloud_confirmed {
             let provider = model.as_ref().map(|m| m.provider.clone()).unwrap_or_default();
             let label = load_providers(&state.paths)
                 .ok()

@@ -67,6 +67,10 @@ fn confirmed_providers(ctx: &TurnCtx<'_>) -> Vec<String> {
 /// A delegation to a cloud provider other than the session's own, not yet
 /// confirmed in this session, asks once even when `agents` is `auto`.
 pub(super) fn needs_cloud_confirmation(ctx: &TurnCtx<'_>, tc: &Value) -> bool {
+    // Settings → General can turn the confirmation off (decision 0027).
+    if !crate::profile::config::load_config(ctx.paths).map(|c| c.confirm_cloud).unwrap_or(true) {
+        return false;
+    }
     let Ok(Some(target)) = get_model_by_id(ctx.paths, &target_of(tc)) else { return false };
     if !is_cloud(&target) {
         return false;

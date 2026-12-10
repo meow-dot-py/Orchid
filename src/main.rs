@@ -420,16 +420,34 @@ fn main() -> std::process::ExitCode {
         eprintln!("[orchid] UI host error: {e}");
     }
 
+    // Last resort (02-architecture §1): a process that lost its window must
+    // not linger holding the Home, its port and its files. The Job Object
+    // still kills llama-server and tool processes when we exit.
+    let started = Instant::now();
+    let watchdog_paths = paths.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        log_to_file(&watchdog_paths, "[orchid] Shutdown took over 15 s after the window closed; exiting anyway (watchdog).");
+        std::process::exit(0);
+    });
+    let step = |name: &str| log_to_file(&paths, &format!("[orchid] shutdown: {name} ({} ms)", started.elapsed().as_millis()));
+
     // Ordered shutdown (spec 02-architecture §1): cancel turns -> stop HTTP
     // server -> unload engine; the UI host already released the WebView.
+    step("window closed");
     rt.block_on(shutdown_services(
         &state,
         Some(ServerHandle { shutdown_tx, join: server_join }),
     ));
-    drop(rt);
+    step("services stopped");
+    // Bounded: a blocking task still running must not hold the exit.
+    rt.shutdown_timeout(Duration::from_secs(3));
+    step("runtime stopped");
     // Last resort if the async unload timed out: kill via the Job Object.
     engine_for_cleanup.unload_sync();
     paths.cleanup_portable_runtime();
+    drop(instance_lock);
+    step("done");
 
     std::process::ExitCode::SUCCESS
 }

@@ -1300,5 +1300,18 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
     assert_eq!(call["status"], "done", "{fin}");
     assert_eq!(call["args"]["path"], "a.txt", "{fin}");
+
+    // 9. A call written as text in the answer: cut, and the model is asked
+    // to make it for real.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::Text("<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"),
+        Script::Text("The page is checked."),
+    ]);
+    let t9 = h.send(&sid, "check the page", json!([])).await;
+    let fin = h.finished(&t9).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.last().unwrap()["content"], "The page is checked.", "{fin}");
+    assert!(!fin.to_string().contains("<function=read_file>"), "{fin}");
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

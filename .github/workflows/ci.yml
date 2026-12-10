@@ -14,9 +14,11 @@ on:
   schedule:
     - cron: '0 9 * * 1'   # Mondays 09:00 UTC
 
+# The weekly run gets its own group and is never cancelled, so a push to main
+# can't silently drop that week's macOS check.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   rust:

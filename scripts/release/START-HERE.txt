@@ -1,0 +1,31 @@
+Orchid - your own AI workbench, running on your PC
+====================================================
+
+This folder is Orchid's "Home". Keep it somewhere with room for models
+(they are several GB each). Everything Orchid saves stays in here.
+
+  orchid.exe   the app
+  engine\      put a llama.cpp build here, one folder per build
+  models\      put GGUF model files here
+
+1. Get llama.cpp from https://github.com/ggml-org/llama.cpp/releases and
+   unzip it into its own folder under engine\ (for example engine\vulkan\):
+     NVIDIA   ...-bin-win-cuda-<version>-x64.zip, plus the matching
+              cudart-... zip in the same folder
+     AMD      ...-bin-win-vulkan-x64.zip
+     Intel    ...-bin-win-vulkan-x64.zip (or win-sycl)
+     No GPU   ...-bin-win-cpu-x64.zip
+
+2. Put a GGUF model in models\ (Hugging Face has many; a 4-9B model at Q4
+   fits most 8 GB GPUs).
+
+3. Start orchid.exe, open Settings -> Models and scan. Settings -> Engine
+   shows which engine and GPU it will use.
+
+Only want cloud models? Skip 1 and 2: add a provider and its key in
+Settings -> Providers.
+
+Windows may warn that the app is from an unknown publisher (it is not
+code-signed yet): choose "More info" -> "Run anyway".
+
+More: https://github.com/meow-dot-py/Orchid

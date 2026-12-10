@@ -51,9 +51,9 @@ It is **local first**. Nothing leaves your PC unless you pick a cloud model, and
 
 ## Getting started
 
-Orchid is in active development, so for now you build it yourself.
+**Download:** grab the latest zip from [Releases](https://github.com/meow-dot-py/Orchid/releases), unzip it where you have room for models, and follow `START-HERE.txt` inside (add a llama.cpp build and a model, or just a cloud provider). Windows 10/11, x64.
 
-**You need:** Rust (`x86_64-pc-windows-msvc`), the Visual Studio C++ Build Tools with the Windows SDK, Node.js, and the WebView2 runtime (already on Windows 11).
+**Or build it yourself.** You need: Rust (`x86_64-pc-windows-msvc`), the Visual Studio C++ Build Tools with the Windows SDK, Node.js, and the WebView2 runtime (already on Windows 11).
 
 **1. Build it into a Home folder.** Orchid lives in a folder of its own, outside the repo:
 

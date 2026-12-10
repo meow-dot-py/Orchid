@@ -1,0 +1,55 @@
+# Push a tag like v0.1.0 to publish a release: builds orchid.exe on Windows
+# and attaches a ready-to-unzip Home folder (exe, empty engine\ and models\,
+# START-HERE.txt) with its SHA-256.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $v" }
+      - name: Build the UI
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Build orchid.exe
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "Orchid-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory -Force "$name\engine", "$name\models" | Out-Null
+          Copy-Item target\release\orchid.exe "$name\"
+          Copy-Item scripts\release\START-HERE.txt "$name\"
+          Set-Content "$name\engine\PUT-LLAMA-CPP-HERE.txt" "Unzip a llama.cpp build into its own folder here, e.g. engine\vulkan\ (see START-HERE.txt)."
+          Set-Content "$name\models\PUT-GGUF-MODELS-HERE.txt" "Put .gguf model files here (see START-HERE.txt)."
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "$name.zip.sha256"
+          "ZIP=$name.zip" >> $env:GITHUB_ENV
+          "SHA=$hash" >> $env:GITHUB_ENV
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = (Get-Content scripts\release\notes.md -Raw).Replace('{VERSION}', '${{ github.ref_name }}').Replace('{ZIP}', $env:ZIP).Replace('{SHA}', $env:SHA).Replace('{REPO}', '${{ github.repository }}')
+          Set-Content release-notes.md $notes
+          gh release create "${{ github.ref_name }}" "$env:ZIP" "$env:ZIP.sha256" --title "Orchid ${{ github.ref_name }}" --notes-file release-notes.md --prerelease

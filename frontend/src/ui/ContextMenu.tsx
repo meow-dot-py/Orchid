@@ -1,6 +1,7 @@
 // A small right-click menu at the cursor (checklists H2, F3). Any click or key
 // closes it; it stays inside the window.
 import { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface MenuItem {
   label: string;
@@ -20,7 +21,9 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
       window.removeEventListener('blur', close);
     };
   }, [onClose]);
-  return (
+  // Drawn at the top of the page: inside a panel, a transformed or contained
+  // ancestor makes `fixed` relative to the panel in some engines (WebKit).
+  return createPortal(
     <div
       role="menu"
       onContextMenu={(e) => e.preventDefault()}
@@ -40,7 +43,8 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
           {it.label}
         </button>
       ))}
-    </div>
+    </div>,
+    document.body
   );
 }
 

@@ -11,9 +11,7 @@ fn sel(device: Option<&str>, cpu: bool) -> Selection {
 use orchid::platform::paths::RuntimePaths;
 use orchid::permissions::{default_permissions, effective_permission, ExecutionController, PermissionLevel};
 use orchid::tools::get_active_schemas;
-use orchid::platform::win_job::WindowsJobObject;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -174,6 +172,8 @@ fn test_build_llama_args_dense_non_thinking_and_kv_quant_serde() {
 #[cfg(windows)]
 #[test]
 fn test_windows_job_object_creation_and_kill_on_close() {
+    use orchid::platform::win_job::WindowsJobObject;
+    use std::process::{Command, Stdio};
     let mut job = WindowsJobObject::new(0).unwrap();
     assert!(job.is_valid());
 

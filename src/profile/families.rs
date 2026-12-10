@@ -55,6 +55,10 @@ pub struct Family {
     /// turn, its own tool list). The round is cut at the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_markers: Option<Vec<String>>,
+    /// A whole reply that is only one of these (a role name: the model began a
+    /// fake next turn and stopped) counts as a leak too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leak_replies: Option<Vec<String>>,
     /// DRY used when a sampler profile has none (local models only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry: Option<DrySettings>,

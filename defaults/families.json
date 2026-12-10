@@ -245,6 +245,7 @@
         "allowed_length": 2,
         "penalty_last_n": 2048
       },
+      "leak_replies": ["user", "assistant", "system"],
       "leak_markers": ["<|im_start|>", "<|im_end|>", "\nuser\n# Tools", "<tools>\n{\"type\": \"function\""],
       "think_open": "<think>\n",
       "think_close": "\n</think>\n\n"

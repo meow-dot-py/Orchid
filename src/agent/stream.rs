@@ -45,12 +45,14 @@ pub(crate) struct StreamGuard {
     pub(crate) first_think_ms: Option<u64>,
     pub(crate) first_content_ms: Option<u64>,
     leak_markers: Vec<String>,
+    leak_replies: Vec<String>,
 }
 
 impl StreamGuard {
-    pub(crate) fn with_leaks(cfg: LoopGuardCfg, think_limit: Option<u32>, leak_markers: Vec<String>) -> Self {
+    pub(crate) fn with_leaks(cfg: LoopGuardCfg, think_limit: Option<u32>, leak_markers: Vec<String>, leak_replies: Vec<String>) -> Self {
         Self {
             leak_markers,
+            leak_replies,
             think_loop: LoopDetector::new(cfg),
             content_loop: LoopDetector::new(cfg),
             think_limit,
@@ -263,6 +265,12 @@ pub(crate) async fn stream_llm_once(
         }
     }
     clock.stop(round);
+    // A reply that is only a role name ("user"): the model began a fake next
+    // turn and the stream ended there (live test, 2026-12-10).
+    if end == StreamEnd::Done && tool_calls_map.is_empty() && guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w)) {
+        round.content.clear();
+        end = StreamEnd::Leak;
+    }
 
     let aborted = matches!(end, StreamEnd::Loop { .. } | StreamEnd::ThinkingBudget | StreamEnd::Leak);
     if !saw_done && !aborted && !cancel.is_cancelled() {

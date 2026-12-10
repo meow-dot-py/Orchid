@@ -416,3 +416,18 @@ fn test_calc_parts_and_syntax_hint() {
     let err = run_calc_sync("datetime('2026-12-10').add_days(90)").unwrap_err();
     assert!(err.contains("Syntax:"), "{err}");
 }
+
+/// Live test 2026-12-10: in a chat titled "[test] …" PowerShell started in
+/// System32 (brackets are wildcards), so `python script.py` couldn't find it.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_run_command_starts_in_files_even_with_brackets_in_the_title() {
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    let s = create_session(&paths, NewSession { title: Some("[test] it's fizzbuzz"), preset: "code", model_id: None, ctx: None }).unwrap();
+    write_file_text(&paths, &s.id, "hello.txt", "hi").unwrap();
+    let ctrl = ExecutionController::new();
+    let out = run_command_tool(&paths, &s.id, "Get-Content hello.txt", &ctrl).await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert!(out["output"].as_str().unwrap().contains("hi"), "{out}");
+}

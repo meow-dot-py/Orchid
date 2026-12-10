@@ -320,6 +320,11 @@ pub async fn run_command_tool(
 ) -> Result<Value, String> {
     let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
     let cwd = workspace_cwd(paths, session_id)?;
+    // PowerShell can't start in a folder whose path has [ or ] (wildcards,
+    // e.g. a chat titled "[test] …") and silently falls back to System32:
+    // set the location literally first (live test, 2026-12-10).
+    #[cfg(windows)]
+    let literal_cd = format!("Set-Location -LiteralPath '{}'; ", cwd.display().to_string().replace('\'', "''"));
     #[cfg(windows)]
     let (exe, args) = (
         "powershell.exe",
@@ -327,7 +332,7 @@ pub async fn run_command_tool(
             "-NoProfile".to_string(),
             "-NonInteractive".to_string(),
             "-Command".to_string(),
-            command.to_string(),
+            format!("{literal_cd}{command}"),
         ],
     );
     #[cfg(not(windows))]

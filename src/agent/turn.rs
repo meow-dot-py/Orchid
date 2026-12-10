@@ -357,7 +357,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             ctx.send("turn.round_started", json!({ "round": round_idx, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
 
             let mut payload = Value::Object(payload);
-            let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone());
+            let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone(), resolved.leak_replies.clone());
             let mut res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard).await;
             log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard, load_ms.take());
 
@@ -368,7 +368,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 let mut msgs = payload["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, round.thinking.trim(), resolved.think_close) }));
                 payload["messages"] = Value::Array(msgs);
-                let mut guard2 = StreamGuard::with_leaks(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK), resolved.leak_markers.clone());
+                let mut guard2 = StreamGuard::with_leaks(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK), resolved.leak_markers.clone(), resolved.leak_replies.clone());
                 res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
                 log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard2, None);
             }
@@ -433,6 +433,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             // rather than an empty reply.
             if res.tool_calls.is_empty()
                 && !stop.is_cancelled()
+                && res.end != StreamEnd::Leak
                 && round.content.trim().is_empty()
                 && !round.thinking.trim().is_empty()
             {

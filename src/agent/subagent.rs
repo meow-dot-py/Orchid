@@ -405,7 +405,7 @@ async fn agent_rounds(
         let round = rounds.last_mut().expect("just pushed");
         child.send("turn.round_started", json!({ "round": r, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
         let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| b + 96.max(b / 4));
-        let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone());
+        let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone(), resolved.leak_replies.clone());
         let res = match stream_llm_once(&http, ep, &Value::Object(payload), stop, &child.emit, r, round, &mut guard).await {
             Ok(res) => res,
             Err(e) => {

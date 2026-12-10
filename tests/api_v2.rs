@@ -1230,4 +1230,17 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let sent = h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).cloned().collect::<Vec<_>>();
     let nudged = sent.iter().any(|b| b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().is_some_and(|c| c.contains("You stopped before doing what you described")));
     assert!(nudged, "the nudge was sent");
+
+    // 3. After tools, the reply is only "user" (a fake turn that stopped):
+    // it counts as empty, so the next-step nudge gets the real answer.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::Text("user"),
+        Script::Text("All three chores are done."),
+    ]);
+    let t3 = h.send(&sid, "chores", json!([])).await;
+    let fin = h.finished(&t3).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.last().unwrap()["content"], "All three chores are done.", "{fin}");
+    assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

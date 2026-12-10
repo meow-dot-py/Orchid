@@ -6,6 +6,7 @@ import { ChevronRight, File, Folder, FolderOpen, Link2, Unlink } from 'lucide-re
 import { api } from '../../api/client';
 import type { SessionDetail, TreeEntry } from '../../api/types';
 import { ContextMenu, RenameInput } from '../../ui/ContextMenu';
+import { confirmDialog, promptDialog } from '../../ui/dialog';
 
 /** Shared by every level of the tree: the right-click target and rename. */
 interface TreeActions {
@@ -111,8 +112,8 @@ export function LinkedFolder({
         .catch(fail);
     },
   };
-  const trash = (path: string) => {
-    if (!window.confirm(`Move @/${path} to the Recycle Bin?`)) return;
+  const trash = async (path: string) => {
+    if (!(await confirmDialog({ title: `Move @/${path} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin', danger: true }))) return;
     api
       .trashInTree(session.id, 'linked', path)
       .then(() => {
@@ -134,7 +135,7 @@ export function LinkedFolder({
 
   const link = async () => {
     const r = await api.pickFolder().catch(() => ({ path: null }));
-    const path = r.path || window.prompt('Folder to link (full path):')?.trim();
+    const path = r.path || (await promptDialog({ title: 'Link a folder', label: 'Full path of the folder', placeholder: 'C:\\path\\to\\project', confirmLabel: 'Link' }));
     if (path) await setWorkspace({ linked_folder: path });
   };
 

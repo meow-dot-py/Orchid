@@ -62,7 +62,7 @@ def render(size, faint_alpha=0.0, fill=1.0, center=False):
 WHITE = (255, 255, 255)
 
 
-def render_tile(size, cover=0.92, share=0.70, faint_alpha=0.45, radius=0.22):
+def render_tile(size, cover=1.0, share=0.76, faint_alpha=0.45, radius=0.22):
     """The mark in white on a blue rounded square covering `cover` of the
     tile; the solid mark spans `share` of the tile (decision 0024)."""
     ss = 16

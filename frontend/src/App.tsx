@@ -33,6 +33,7 @@ import { applyApproval } from './state/streamEvents';
 import { useChatTurn } from './state/useChatTurn';
 import { useDraftSettings } from './state/useDraftSettings';
 import { useToast } from './state/useToast';
+import { DialogHost } from './ui/dialog';
 
 /** Placeholder until /api/bootstrap delivers data/flavor.json. */
 const UNSET_FLAVOR: FlavorData = { greetings: {}, thinking_words: [], thinking_rotation_ms: 1000 };
@@ -341,6 +342,32 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [enterEmptyState]);
 
+  // In Orchid's own window, the browser shows through in two places: its
+  // right-click menu (Back, Refresh, Print) and its keys (F5, Ctrl+R, Ctrl+P,
+  // Alt+arrows). Text fields and selected text keep the copy/paste menu.
+  useEffect(() => {
+    if (!isDesktopWindow()) return;
+    const onMenu = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      const editable = t?.closest('input, textarea, [contenteditable="true"]');
+      const selected = (window.getSelection()?.toString() || '').trim().length > 0;
+      if (!editable && !selected) e.preventDefault();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      const reload = k === 'f5' || ((e.ctrlKey || e.metaKey) && k === 'r');
+      const print = (e.ctrlKey || e.metaKey) && k === 'p';
+      const nav = e.altKey && (k === 'arrowleft' || k === 'arrowright');
+      if (reload || print || nav) e.preventDefault();
+    };
+    window.addEventListener('contextmenu', onMenu);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('contextmenu', onMenu);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, []);
+
   /** Load the draft model; on failure re-read the real engine state. */
   const loadEngine = async (vision: boolean, pending: string, ready?: string) => {
     // A cloud model never goes to the local engine.
@@ -478,6 +505,7 @@ export default function App() {
       />
 
       <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+      <DialogHost />
       <div className="flex-1 flex min-h-0 relative overflow-hidden">
         <FindBar open={findOpen} onClose={() => setFindOpen(false)} />
         {(sidebarOpen || drawerOpen) && (

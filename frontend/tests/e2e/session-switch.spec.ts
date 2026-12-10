@@ -122,21 +122,22 @@ test('a cloud chat asks once, shows the Cloud pill and answers', async ({ page, 
   else await expect(power).toBeEnabled();
   await expect(page.getByText('CLOUD', { exact: true })).toBeVisible();
 
-  let asked = 0;
-  page.on('dialog', async (d) => {
-    asked += 1;
-    expect(d.message()).toContain('Mock Cloud');
-    await d.accept();
+  // Never the browser's own dialog: Orchid's in-app one.
+  page.on('dialog', () => {
+    throw new Error('a native browser dialog appeared');
   });
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
   await composer.fill('first cloud question');
   await composer.press('Enter');
+  const ask = page.getByRole('dialog', { name: 'Send this chat to Mock Cloud?' });
+  await expect(ask).toBeVisible();
+  await ask.getByRole('button', { name: 'Send' }).click();
   await expect(page.getByText('Cloud answer to: first cloud question')).toBeVisible({ timeout: 15_000 });
 
   await composer.fill('second cloud question');
   await composer.press('Enter');
   await expect(page.getByText('Cloud answer to: second cloud question')).toBeVisible({ timeout: 15_000 });
-  expect(asked).toBe(1);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
 test('workspace: a turn writes a file, Changes shows and undoes it, tasks and search work', async ({ page, request }) => {
@@ -351,9 +352,9 @@ test('a cloud model that streams no reasoning still shows a live line', async ({
   await page.goto('/');
   await page.getByText('Cloud wait chat', { exact: true }).click();
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
-  page.on('dialog', (d) => void d.accept());
   await composer.fill('CLOUDWAIT please');
   await composer.press('Enter');
+  await page.getByRole('dialog').getByRole('button', { name: 'Send' }).click();
   await expect(page.getByTestId('live-status')).toHaveText(/^· \d+s$/, { timeout: 10_000 });
   await expect(page.getByText('Cloud answer to: CLOUDWAIT please')).toBeVisible({ timeout: 15_000 });
   expect(created.session.id).toBeTruthy();
@@ -392,9 +393,9 @@ test('files: right-click renames in place and moves to the Recycle Bin', async (
   await expect(panel.getByText('final.md', { exact: true }).first()).toBeVisible();
   expect((await request.get(`/api/sessions/${id}/files/final.md?raw=true`)).status()).toBe(200);
 
-  page.once('dialog', (d) => d.accept());
   await panel.getByText('final.md', { exact: true }).first().click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Move to Recycle Bin…' }).click();
+  await page.getByRole('dialog', { name: 'Move files/final.md to the Recycle Bin?' }).getByRole('button', { name: 'Move to Recycle Bin' }).click();
   await expect(panel.getByText('files/ is empty')).toBeVisible();
 });
 
@@ -479,4 +480,30 @@ test('user messages render Markdown and math, but prices stay prices', async ({ 
   await expect(bubble.locator('strong')).toHaveText('bold');
   await expect(bubble).toContainText('$50 and $80');
   await expect(bubble.locator('.katex')).toHaveCount(1);
+});
+
+test("in Orchid's window the browser's right-click menu and reload/print keys stay out", async ({ page }) => {
+  // Look like the desktop window (WebView2 exposes window.chrome.webview).
+  await page.addInitScript(() => {
+    const w = window as unknown as { chrome?: Record<string, unknown> };
+    w.chrome = { ...(w.chrome || {}), webview: {} };
+  });
+  await page.goto('/');
+  await expect(page.getByPlaceholder('Ask anything, @ to mention, / for commands')).toBeVisible();
+  const prevented = (selector: string, type: 'contextmenu' | 'keydown', init: Record<string, unknown> = {}) =>
+    page.evaluate(
+      ([sel, t, i]) => {
+        const el = document.querySelector(sel as string) as HTMLElement;
+        const ev = t === 'contextmenu' ? new MouseEvent('contextmenu', { bubbles: true, cancelable: true }) : new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...(i as object) });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      },
+      [selector, type, init] as const
+    );
+  expect(await prevented('main', 'contextmenu')).toBe(true);
+  expect(await prevented('textarea', 'contextmenu')).toBe(false);
+  expect(await prevented('main', 'keydown', { key: 'F5' })).toBe(true);
+  expect(await prevented('main', 'keydown', { key: 'r', ctrlKey: true })).toBe(true);
+  expect(await prevented('main', 'keydown', { key: 'p', ctrlKey: true })).toBe(true);
+  expect(await prevented('main', 'keydown', { key: 'k', ctrlKey: true })).toBe(true);
 });

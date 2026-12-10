@@ -3,6 +3,7 @@ import { api, ApiError, finishedMessage, type SessionPayload } from '../api/clie
 import type { ChatMessage, MentionItem, SessionDetail, SessionFileInfo, SessionSummary } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
+import { confirmDialog } from '../ui/dialog';
 
 type Setter<T> = Dispatch<SetStateAction<T>>;
 
@@ -175,12 +176,11 @@ export function useChatTurn({
     } catch (err) {
       if (!(err instanceof ApiError) || err.code !== 'cloud_confirm_required') throw err;
       const label = err.message || 'the cloud provider';
-      const ok = window.confirm(
-        `Send this chat to ${label}?
-
-Your messages, and any files or images you @-mention, go to ${label}. ` +
-          'You will be asked again in each new chat.'
-      );
+      const ok = await confirmDialog({
+        title: `Send this chat to ${label}?`,
+        body: `Your messages, and any files or images you @-mention, go to ${label}. Each new chat asks once (you can turn this off in Settings → General).`,
+        confirmLabel: 'Send',
+      });
       if (!ok) throw new Error('Not sent: cloud send was not confirmed.');
       await api.patchSession(id, { cloud_confirmed: true });
       return api.startTurn(id, text, ments, mode);
@@ -305,9 +305,12 @@ Your messages, and any files or images you @-mention, go to ${label}. ` +
     const target = activeSession.messages[idx];
     if (!target) return;
     if (
-      !window.confirm(
-        'Rewind to here? Later messages are removed, and files changed after this point go back to how they were.'
-      )
+      !(await confirmDialog({
+        title: 'Rewind to here?',
+        body: 'Later messages are removed, and files changed after this point go back to how they were.',
+        confirmLabel: 'Rewind',
+        danger: true,
+      }))
     )
       return;
     try {

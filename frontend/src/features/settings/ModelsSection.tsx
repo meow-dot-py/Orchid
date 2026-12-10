@@ -7,6 +7,7 @@ import { api } from '../../api/client';
 import type { AppConfig, ModelProfile, ProviderInfo, SamplersConfig } from '../../api/types';
 import { isCloudModel, ModelBadges } from '../composer/ModelList';
 import { btnCls, Field, inputCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
+import { confirmDialog } from '../../ui/dialog';
 
 const SAMPLER_FIELDS: Array<[keyof SamplersConfig, string, number]> = [
   ['temperature', 'Temperature', 0.05],
@@ -272,7 +273,7 @@ export function ModelsSection({
         <button
           type="button"
           onClick={async () => {
-            if (current && config.default_model_id !== current.id && window.confirm(`Make ${current.label} the default for new chats?`)) {
+            if (current && config.default_model_id !== current.id && (await confirmDialog({ title: `Make ${current.label} the default for new chats?`, confirmLabel: 'Make default' }))) {
               onConfigSaved(await api.saveConfig({ ...config, default_model_id: current.id }));
             }
           }}

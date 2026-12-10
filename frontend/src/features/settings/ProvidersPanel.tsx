@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import { Check, Cloud, KeyRound, Plus, RefreshCw, Trash2, WifiOff } from 'lucide-react';
 import { api } from '../../api/client';
 import type { AppConfig, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
+import { confirmDialog } from '../../ui/dialog';
 
 interface Props {
   config: AppConfig;
@@ -283,8 +284,8 @@ export function ProvidersPanel({ config, providers, presets, models, onConfigSav
           onToast={onToast}
           onModelsChange={onModelsChange}
           onKeyChanged={(has) => onProvidersChange(providers.map((x) => (x.id === p.id ? { ...x, has_key: has } : x)))}
-          onRemove={() => {
-            if (window.confirm(`Remove ${p.label}? Its saved key is deleted too. Its models stay in the list.`)) {
+          onRemove={async () => {
+            if (await confirmDialog({ title: `Remove ${p.label}?`, body: 'Its saved key is deleted too. Its models stay in the list.', confirmLabel: 'Remove', danger: true })) {
               void save(providers.filter((x) => x.id !== p.id));
             }
           }}

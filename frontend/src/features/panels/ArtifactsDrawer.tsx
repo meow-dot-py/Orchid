@@ -21,6 +21,7 @@ import { LinkedFolder } from './LinkedFolder';
 import { TasksPanel } from './TasksPanel';
 import { Splitter, usePanelWidth } from '../../ui/Splitter';
 import { ContextMenu, RenameInput } from '../../ui/ContextMenu';
+import { confirmDialog } from '../../ui/dialog';
 
 interface ArtifactsDrawerProps {
   open: boolean;
@@ -92,7 +93,7 @@ export function ArtifactsDrawer({
   const [renamingFile, setRenamingFile] = useState<string | null>(null);
   const refreshFiles = (sid: string) => api.listFiles(sid).then((r) => onFilesUpdated(r.files)).catch(() => {});
   const trashFile = async (sid: string, name: string) => {
-    if (!window.confirm(`Move files/${name} to the Recycle Bin?`)) return;
+    if (!(await confirmDialog({ title: `Move files/${name} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin', danger: true }))) return;
     try {
       await api.trashInTree(sid, 'files', name);
       if (selectedFile === name) setSelectedFile(null);

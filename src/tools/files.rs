@@ -103,6 +103,41 @@ fn roots(paths: &RuntimePaths, meta: &SessionMeta) -> Vec<(&'static str, std::pa
 
 const LIST_CAP: usize = 400;
 
+/// The `path` argument of list/search as a folder under the root: models
+/// write the root itself many ways ("@", "files", ".", "@/./src", quoted).
+fn norm_start(path: Option<&str>) -> String {
+    let mut s = path.unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').trim().replace('\\', "/");
+    for root in ["@/", "files/"] {
+        if let Some(rest) = s.strip_prefix(root) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if s == "@" || s == "files" {
+        s.clear();
+    }
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    parts.join("/")
+}
+
+/// Names of git-ignored entries directly in `start` (at most 20).
+fn ignored_here(root_dir: &std::path::Path, gi: &GitIgnore, start: &str) -> Vec<String> {
+    let base = if start.is_empty() { root_dir.to_path_buf() } else { root_dir.join(start) };
+    let Ok(rd) = fs::read_dir(&base) else { return Vec::new() };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let is_dir = e.file_type().ok()?.is_dir();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if start.is_empty() { name.clone() } else { format!("{start}/{name}") };
+            (name != ".git" && gi.is_ignored(&rel, is_dir)).then(|| if is_dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    names.sort();
+    names.truncate(20);
+    names
+}
+
 pub fn run_list_files(
     paths: &RuntimePaths,
     session_id: &str,
@@ -123,7 +158,8 @@ pub fn run_list_files(
     };
     let mut sections = Vec::new();
     for (prefix, dir, gi) in roots(paths, &meta).into_iter().filter(|(p, _, _)| want(p)) {
-        let start = path.unwrap_or("").trim().trim_start_matches("@/").trim_start_matches("files/").trim_matches('/');
+        let start = norm_start(path);
+        let start = start.as_str();
         if start.split('/').any(|p| p == "..") {
             return Err("path can't go above the root".into());
         }
@@ -143,13 +179,20 @@ pub fn run_list_files(
         // The glob filters while walking: the cap counts matches only.
         let keep = |rel: &str| glob_re.as_ref().is_none_or(|re| re.is_match(rel));
         let all = walk_filtered(&dir, &gi, LIST_CAP + 1, start, max_depth, &keep);
+        // Ignored entries aren't walked, but the model may still be asked to
+        // act on one (delete scratch.tmp): name the ones right here.
+        let hidden = ignored_here(&dir, &gi, start);
         let matched: Vec<&(String, std::path::PathBuf, u64)> = all.iter().collect();
         let mut lines: Vec<String> = matched.iter().take(LIST_CAP).map(|(rel, _, size)| format!("- {prefix}/{rel} ({size} bytes)")).collect();
         if matched.len() > LIST_CAP {
             lines.push(format!("… more than {LIST_CAP}; narrow it with path, max_depth or a glob"));
         }
         let label = if prefix == "@" { "@/ (linked folder)" } else { "files/" };
-        sections.push(if lines.is_empty() { format!("{label}: no matching files.") } else { format!("{label}:\n{}", lines.join("\n")) });
+        let mut section = if lines.is_empty() { format!("{label}: no matching files.") } else { format!("{label}:\n{}", lines.join("\n")) };
+        if !hidden.is_empty() && glob_re.is_none() {
+            section.push_str(&format!("\nHidden by .gitignore (still usable by path): {}", hidden.join(", ")));
+        }
+        sections.push(section);
     }
     if sections.is_empty() {
         return Err("No such root: use files/ or @/ (when a folder is linked).".into());
@@ -726,7 +769,8 @@ pub fn run_search_files_opts(paths: &RuntimePaths, session_id: &str, pattern: &s
         Some(r) if r.starts_with("files") => prefix == "files",
         _ => true,
     };
-    let start = o.path.unwrap_or("").trim().trim_start_matches("@/").trim_start_matches("files/").trim_matches('/');
+    let start = norm_start(o.path);
+    let start = start.as_str();
     if start.split('/').any(|p| p == "..") {
         return Err("path can't go above the root".into());
     }

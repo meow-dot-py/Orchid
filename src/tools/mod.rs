@@ -69,13 +69,13 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "run_command",
             group: "shell",
-            description: "Execute a PowerShell command in the workspace root: the linked folder if any, else files/ (30s timeout).",
+            description: "Execute a PowerShell command (30s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (python app.py, not python files/app.py). $env:ORCHID_FILES is the full path of files/.",
             is_subprocess: true,
         },
         ToolDef {
             name: "run_python",
             group: "run_python",
-            description: "Run Python code in the workspace root: the linked folder if any, else files/ (20s timeout).",
+            description: "Run Python code (20s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (open('app.py'), not open('files/app.py')). os.environ['ORCHID_FILES'] is the full path of files/.",
             is_subprocess: true,
         },
         ToolDef {

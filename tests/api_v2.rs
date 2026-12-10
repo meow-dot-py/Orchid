@@ -1243,4 +1243,16 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
     assert_eq!(rounds.last().unwrap()["content"], "All three chores are done.", "{fin}");
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
+
+    // 4. Same, but "user" is followed by a tool schema the leak marker cuts.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::Text("user\n<tools>\n{\"type\": \"function\", \"function\": {}}"),
+        Script::Text("Done, all three."),
+    ]);
+    let t4 = h.send(&sid, "chores again", json!([])).await;
+    let fin = h.finished(&t4).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.last().unwrap()["content"], "Done, all three.", "{fin}");
+    assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

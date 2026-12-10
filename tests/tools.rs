@@ -431,3 +431,47 @@ async fn test_run_command_starts_in_files_even_with_brackets_in_the_title() {
     assert_eq!(out["exit_code"], 0, "{out}");
     assert!(out["output"].as_str().unwrap().contains("hi"), "{out}");
 }
+
+/// Live test 2026-12-10 (Inkling, Qwen3.5): the root written as "@", "files"
+/// or "."; git-ignored files the user names; shell paths with files/ or @/.
+#[tokio::test]
+async fn test_live_paths_roots_ignored_files_and_command_hints() {
+    use orchid::tools::files::{run_list_files, run_search_files_opts, SearchOpts};
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    let s = create_session(&paths, NewSession { title: Some("live-paths"), preset: "code", model_id: None, ctx: None }).unwrap();
+    let sid = s.id;
+    write_file_text(&paths, &sid, "app.py", "print('ok')").unwrap();
+    let ctrl = ExecutionController::new();
+
+    // No linked folder: commands run inside files/, so files/app.py fails
+    // and says why; ORCHID_FILES points at files/.
+    let out = run_python_tool(&paths, &sid, "print(open('files/app.py').read())", &ctrl).await.unwrap();
+    assert!(out["output"].as_str().unwrap().contains("drop the files/ prefix"), "{out}");
+    let out = run_python_tool(&paths, &sid, "import os; print(open(os.path.join(os.environ['ORCHID_FILES'], 'app.py')).read())", &ctrl).await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    let out = run_list_files(&paths, &sid, Some("files"), None, Some("files"), None).unwrap()["output"].as_str().unwrap().to_string();
+    assert!(out.contains("files/app.py"), "{out}");
+
+    // Linked folder with a .gitignore.
+    let repo = TempDir::new().unwrap();
+    let r = repo.path();
+    std::fs::write(r.join(".gitignore"), "*.tmp\nbuild_junk/\n").unwrap();
+    std::fs::write(r.join("notes.txt"), "hello scratch").unwrap();
+    std::fs::write(r.join("scratch.tmp"), "x").unwrap();
+    std::fs::create_dir_all(r.join("build_junk")).unwrap();
+    orchid::library::update_meta(&paths, &sid, &serde_json::json!({ "workspace": { "linked_folder": r.to_string_lossy() } })).unwrap();
+
+    for root_path in ["@", ".", "@/.", "\"@/\""] {
+        let out = run_list_files(&paths, &sid, Some("@"), None, Some(root_path), None).unwrap()["output"].as_str().unwrap().to_string();
+        assert!(out.contains("- @/notes.txt"), "{root_path}: {out}");
+        assert!(!out.contains("@/./"), "{root_path}: {out}");
+        assert!(out.contains("Hidden by .gitignore (still usable by path): build_junk/, scratch.tmp"), "{root_path}: {out}");
+        let found = run_search_files_opts(&paths, &sid, "scratch", &SearchOpts { root: Some("@"), path: Some(root_path), ..SearchOpts::default() }).unwrap();
+        assert!(found["output"].as_str().unwrap().contains("@/notes.txt"), "{root_path}: {found}");
+    }
+    let out = run_python_tool(&paths, &sid, "open('@/notes.txt')", &ctrl).await.unwrap();
+    assert!(out["output"].as_str().unwrap().contains("drop the @/ prefix"), "{out}");
+    let out = run_python_tool(&paths, &sid, "print(open('notes.txt').read())", &ctrl).await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+}

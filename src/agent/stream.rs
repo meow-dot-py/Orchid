@@ -266,8 +266,12 @@ pub(crate) async fn stream_llm_once(
     }
     clock.stop(round);
     // A reply that is only a role name ("user"): the model began a fake next
-    // turn and the stream ended there (live test, 2026-12-10).
-    if end == StreamEnd::Done && tool_calls_map.is_empty() && guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w)) {
+    // turn and stopped, or a leak marker cut the rest of it ("user" + a tool
+    // schema; live test, 2026-12-10).
+    if matches!(end, StreamEnd::Done | StreamEnd::Leak)
+        && tool_calls_map.is_empty()
+        && guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w))
+    {
         round.content.clear();
         end = StreamEnd::Leak;
     }

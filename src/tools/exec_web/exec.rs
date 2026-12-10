@@ -94,6 +94,10 @@ pub(crate) async fn exec_subprocess(
         .unwrap_or_default();
 
     let mut cmd = tokio::process::Command::new(exe);
+    // Commands in the linked folder still reach the chat's files/ this way.
+    if let Ok(files) = files_dir_for(paths, session_id) {
+        cmd.env("ORCHID_FILES", strip_verbatim(&files));
+    }
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -303,8 +307,9 @@ pub async fn run_python_tool(
     let (rc, out, changed) = res?;
     let timed_out = rc == -1 && out.starts_with("Timed out");
     let display_out = if out.is_empty() { "(no output)" } else { &out };
+    let hint = prefix_hint(paths, session_id, code, rc);
     Ok(json!({
-        "output": format!("Exit code: {rc}\n{display_out}"),
+        "output": format!("Exit code: {rc}\n{display_out}{hint}"),
         "exit_code": rc,
         "error": rc != 0,
         "timed_out": timed_out,
@@ -341,8 +346,9 @@ pub async fn run_command_tool(
     let (rc, out, changed) = exec_subprocess(paths, exe, &args, &cwd, limits.run_command_timeout_s, session_id, ctrl).await?;
     let timed_out = rc == -1 && out.starts_with("Timed out");
     let display_out = if out.is_empty() { "(no output)" } else { &out };
+    let hint = prefix_hint(paths, session_id, command, rc);
     Ok(json!({
-        "output": format!("Exit code: {rc}\n{display_out}"),
+        "output": format!("Exit code: {rc}\n{display_out}{hint}"),
         "exit_code": rc,
         "error": rc != 0,
         "timed_out": timed_out,
@@ -352,6 +358,24 @@ pub async fn run_command_tool(
 
 /// Working directory of subprocess tools (spec 05 §5): the linked folder when
 /// one is set, else the session's files/.
+/// A failed command that names a file tools' path (files/… or @/…) gets told
+/// where it ran: models keep that prefix in shell paths (live test, 2026-12-10).
+fn prefix_hint(paths: &RuntimePaths, session_id: &str, code: &str, rc: i32) -> String {
+    if rc == 0 {
+        return String::new();
+    }
+    let linked = get_meta(paths, session_id).ok().and_then(|m| workspace::linked_dir(&m)).is_some();
+    if linked && (code.contains("@/") || code.contains("\"@\"") || code.contains("'@'")) {
+        "\n(Note: commands run in the linked folder itself: drop the @/ prefix. files/ is at $ORCHID_FILES.)".into()
+    } else if !linked && code.contains("files/") {
+        "\n(Note: commands run inside files/ already: drop the files/ prefix.)".into()
+    } else if linked && code.contains("files/") {
+        "\n(Note: commands run in the linked folder; files/ is at $ORCHID_FILES, e.g. os.environ['ORCHID_FILES'].)".into()
+    } else {
+        String::new()
+    }
+}
+
 fn workspace_cwd(paths: &RuntimePaths, session_id: &str) -> Result<std::path::PathBuf, String> {
     if let Ok(meta) = get_meta(paths, session_id) {
         if let Some(dir) = workspace::linked_dir(&meta) {

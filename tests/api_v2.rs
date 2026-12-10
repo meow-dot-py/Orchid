@@ -457,6 +457,10 @@ async fn test_cancel_and_mid_stream_drop() {
     assert_eq!(fin["data"]["stop_reason"], "user");
     assert!(fin["data"]["error"].is_null(), "a user stop is not an error");
 
+    // On a slow runner Stop can land before the request reaches the mock,
+    // leaving the Hang step queued for the next turn: start clean.
+    h.mock.script.lock().unwrap().clear();
+
     // An answer left inside the reasoning channel is shown as the answer.
     h.mock.script.lock().unwrap().push_back(Script::ReasoningOnly("The product is 42."));
     let t3 = h.send(&sid, "reasoning only", json!([])).await;

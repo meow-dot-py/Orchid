@@ -194,9 +194,15 @@ pub fn effort_fields(wire: &Map<String, Value>, local: bool) -> Map<String, Valu
 pub fn apply_to_payload(r: &Resolved, payload: &mut Map<String, Value>, local: bool, ctx_len: u32, thinking_budget_field: &str) {
     let s = &r.samplers;
     payload.insert("temperature".into(), json!(s.temperature));
-    payload.insert("top_p".into(), json!(s.top_p));
-    payload.insert("presence_penalty".into(), json!(s.presence_penalty));
     payload.insert("max_tokens".into(), json!(r.max_tokens));
+    // Cloud APIs reject fields they don't know or ranges they don't allow
+    // (Gemini answers 400): send only what changes something (Phase 7.7).
+    if local || s.top_p < 1.0 {
+        payload.insert("top_p".into(), json!(s.top_p));
+    }
+    if local || s.presence_penalty != 0.0 {
+        payload.insert("presence_penalty".into(), json!(s.presence_penalty));
+    }
     if local {
         payload.insert("top_k".into(), json!(s.top_k));
         payload.insert("min_p".into(), json!(s.min_p));

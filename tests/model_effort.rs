@@ -60,3 +60,34 @@ fn test_max_tokens_stays_inside_the_context() {
     let r = resolve(ResolveInput { families: &families, model: &model, effort: Effort::High, custom: None, ctx_len: 8192, prompt_tokens_estimate: 3000 });
     assert_eq!(r.max_tokens, 8192 - 3000 - 256);
 }
+
+/// Phase 7.7: a cloud request carries no sampling field at its neutral value
+/// (Gemini rejects unknown or out-of-range fields); local ones carry all.
+#[test]
+fn test_cloud_payload_sends_only_what_changes_something() {
+    let families = Families::shipped();
+    let model = ModelProfile { id: "g".into(), label: "Cloud".into(), provider: "gemini".into(), ..Default::default() };
+    let mut r = resolve(ResolveInput { families: &families, model: &model, effort: Effort::Med, custom: None, ctx_len: 65536, prompt_tokens_estimate: 1000 });
+    r.samplers.top_p = 1.0;
+    r.samplers.presence_penalty = 0.0;
+    let mut p = Map::new();
+    apply_to_payload(&r, &mut p, false, 65536, "thinking_budget_tokens");
+    for gone in ["top_p", "presence_penalty", "frequency_penalty", "top_k", "min_p", "repeat_penalty", "chat_template_kwargs"] {
+        assert!(!p.contains_key(gone), "{gone} sent to the cloud: {p:?}");
+    }
+    assert!(p.contains_key("temperature") && p.contains_key("max_tokens"));
+
+    // Set by the user (or the anti-repeat retry): sent.
+    let mut r2 = r.clone();
+    r2.samplers.top_p = 0.9;
+    r2.samplers.presence_penalty = 0.5;
+    let mut p2 = Map::new();
+    apply_to_payload(&r2, &mut p2, false, 65536, "thinking_budget_tokens");
+    assert_eq!(p2["top_p"], json!(0.9));
+    assert_eq!(p2["presence_penalty"], json!(0.5));
+
+    // Local: everything, neutral or not.
+    let mut p3 = Map::new();
+    apply_to_payload(&r, &mut p3, true, 65536, "thinking_budget_tokens");
+    assert!(p3.contains_key("top_p") && p3.contains_key("presence_penalty") && p3.contains_key("min_p"));
+}

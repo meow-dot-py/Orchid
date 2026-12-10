@@ -58,11 +58,14 @@ jobs:
           - os: windows-latest
             browsers: msedge
             advisory: false
-          - os: ubuntu-latest
+          # Pinned: on ubuntu-latest (26.04 since 2026-12) Playwright's
+          # --with-deps can't find the font packages it installs. Move back
+          # once Playwright supports 26.04.
+          - os: ubuntu-24.04
             browsers: chromium
             advisory: false
           # WebKit is the Safari engine: an early warning for macOS, not a gate.
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             browsers: webkit
             advisory: true
     runs-on: ${{ matrix.os }}

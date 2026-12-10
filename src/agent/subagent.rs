@@ -405,7 +405,7 @@ async fn agent_rounds(
         let round = rounds.last_mut().expect("just pushed");
         child.send("turn.round_started", json!({ "round": r, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
         let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| b + 96.max(b / 4));
-        let mut guard = StreamGuard::new(resolved.loop_guard, think_limit);
+        let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone());
         let res = match stream_llm_once(&http, ep, &Value::Object(payload), stop, &child.emit, r, round, &mut guard).await {
             Ok(res) => res,
             Err(e) => {
@@ -428,7 +428,8 @@ async fn agent_rounds(
                 stop_reason = StopReason::ThinkingBudget;
                 break;
             }
-            StreamEnd::Done => {}
+            // Template text was cut off: the round ends like a normal one.
+            StreamEnd::Leak | StreamEnd::Done => {}
         }
         if res.tool_calls.is_empty() && round.content.trim().is_empty() && !round.thinking.trim().is_empty() {
             round.content = std::mem::take(&mut round.thinking);

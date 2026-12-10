@@ -1195,3 +1195,39 @@ async fn test_file_management_view_image_and_linked_images() {
     assert_eq!(call["status"], "error");
     assert!(call["output"].as_str().unwrap().contains("Vision is off"), "{call}");
 }
+
+/// Live test 2026-12-10 on Qwen3.5 9B: template text leaking into the answer,
+/// announcing a fix and stopping, and quoted paths.
+#[tokio::test]
+async fn test_live_findings_leak_next_step_and_quoted_paths() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto" } })).await;
+    std::fs::write(orchid::library::locate(&h.paths, &sid).unwrap().join("files/a.txt"), "alpha\n").unwrap();
+
+    // 1. The model writes its own prompt format: cut there, with a notice.
+    h.mock.script.lock().unwrap().push_back(Script::Text("Here is the output.\nuser\n# Tools\n\nYou have access to the following functions:\n<tools>"));
+    let t1 = h.send(&sid, "leak please", json!([])).await;
+    let fin = h.finished(&t1).await;
+    assert_eq!(fin["data"]["message"]["rounds"][0]["content"], "Here is the output.", "{fin}");
+    let t1s = t1.clone();
+    h.wait("leak notice", move |e| e["type"] == "turn.notice" && e["turn_id"] == t1s.as_str() && e["data"]["code"] == "template_leak").await;
+
+    // 2. After a tool, it announces the fix and stops: one nudge, then it acts.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "read_file", args: json!({ "path": "\"files/a.txt\"" }) },
+        Script::Text("Fixing line 1 from alpha to beta."),
+        Script::ToolCall { name: "edit_file", args: json!({ "path": "`files/a.txt`", "old_text": "alpha", "new_text": "beta" }) },
+        Script::Text("Done: a.txt now says beta."),
+    ]);
+    let t2 = h.send(&sid, "fix a.txt", json!([])).await;
+    let fin = h.finished(&t2).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds[0]["tool_calls"][0]["status"], "done", "a quoted path still reads: {fin}");
+    assert_eq!(rounds[2]["tool_calls"][0]["status"], "done", "a backticked path still edits: {fin}");
+    assert_eq!(rounds.last().unwrap()["content"], "Done: a.txt now says beta.");
+    let file = std::fs::read_to_string(orchid::library::locate(&h.paths, &sid).unwrap().join("files/a.txt")).unwrap();
+    assert_eq!(file, "beta\n");
+    let sent = h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).cloned().collect::<Vec<_>>();
+    let nudged = sent.iter().any(|b| b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().is_some_and(|c| c.contains("You stopped before doing what you described")));
+    assert!(nudged, "the nudge was sent");
+}

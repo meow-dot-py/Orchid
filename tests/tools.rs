@@ -404,3 +404,15 @@ fn test_multi_edit_append_and_scoped_search() {
     let out = run_search_files_opts(&paths, &sid, "MATCH", &o(None, Some("elsewhere"), false, 0)).unwrap()["output"].as_str().unwrap().to_string();
     assert!(out.starts_with("No matches"), "path narrows the search: {out}");
 }
+
+/// Live test 2026-12-10: Qwen3.5 sent "a; b", add(...) and .add_days(...).
+/// calc now evaluates parts separated by ';' and every error shows the syntax.
+#[test]
+fn test_calc_parts_and_syntax_hint() {
+    let out = run_calc_sync("16384 * 27 + 4291; date(2026, 12, 10) + timedelta(days=90)").unwrap()["output"].as_str().unwrap().to_string();
+    assert!(out.contains("= 446659") && out.contains("= 2027-03-10"), "{out}");
+    let err = run_calc_sync("add(0, datetime('2026-12-10'), days=90)").unwrap_err();
+    assert!(err.contains("Syntax:") && err.contains("timedelta(days=90)"), "{err}");
+    let err = run_calc_sync("datetime('2026-12-10').add_days(90)").unwrap_err();
+    assert!(err.contains("Syntax:"), "{err}");
+}

@@ -34,7 +34,7 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let access = if crate::library::workspace::linked_read_only(session) { "read-only" } else { "read-write" };
         parts.push(format!(
-            "<workspace>\nA folder is linked as @/ (\"{name}\"), {access}. Session files are files/… (no @).\n</workspace>"
+            "<workspace>\nA folder is linked as @/ (\"{name}\"), {access}. Its paths start at @/, e.g. @/README.md (the folder's name is not part of the path). Session files are files/… (no @).\n</workspace>"
         ));
     }
     // 4. About me snapshot

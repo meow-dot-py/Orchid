@@ -53,7 +53,8 @@ pub fn resolve(paths: &RuntimePaths, meta: &SessionMeta, raw: &str, allow_root: 
     if raw.contains('\0') {
         return Err("Invalid path".into());
     }
-    let clean = raw.trim().replace('\\', "/");
+    // Models sometimes wrap paths in quotes or backticks ("@/shop.py"): drop them.
+    let clean = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').trim().replace('\\', "/");
     let (root, rest, root_dir) = if let Some(rest) = clean.strip_prefix("@/").or_else(|| (clean == "@").then_some("")) {
         let dir = linked_dir(meta).ok_or("No folder is linked to this session (paths starting with @/ need one).")?;
         ("linked", rest.to_string(), dir)

@@ -154,6 +154,7 @@ fn outcome_name(end: &StreamEnd) -> &'static str {
         StreamEnd::Length => "length",
         StreamEnd::Loop { .. } => "loop_guard",
         StreamEnd::ThinkingBudget => "thinking_budget",
+        StreamEnd::Leak => "template_leak",
     }
 }
 
@@ -282,6 +283,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let mut ctx_used: Option<u32> = None;
         let mut added_since: Vec<Value> = Vec::new();
         let mut nudges = 0usize;
+        let mut step_nudges = 0usize;
         if ctx.mode == TurnMode::RetryAntiRepeat {
             resolved.samplers = anti_repeat(resolved.samplers);
         }
@@ -349,12 +351,13 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 payload.insert("tool_choice".into(), json!("auto"));
             }
 
+            let used_tools_before = rounds.iter().any(|r| !r.tool_calls.is_empty());
             rounds.push(Round::default());
             let round = rounds.last_mut().expect("just pushed");
             ctx.send("turn.round_started", json!({ "round": round_idx, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
 
             let mut payload = Value::Object(payload);
-            let mut guard = StreamGuard::new(resolved.loop_guard, think_limit);
+            let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone());
             let mut res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard).await;
             log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard, load_ms.take());
 
@@ -365,7 +368,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 let mut msgs = payload["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, round.thinking.trim(), resolved.think_close) }));
                 payload["messages"] = Value::Array(msgs);
-                let mut guard2 = StreamGuard::new(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK));
+                let mut guard2 = StreamGuard::with_leaks(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK), resolved.leak_markers.clone());
                 res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
                 log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard2, None);
             }
@@ -418,6 +421,9 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     ctx.notice("thinking_budget", "The model kept thinking past its budget.", Some("continue")).await;
                     break;
                 }
+                StreamEnd::Leak => {
+                    ctx.send("turn.notice", json!({ "level": "info", "code": "template_leak", "message": "The model started writing its own prompt format; Orchid cut that part off." })).await;
+                }
                 StreamEnd::Done => {}
             }
 
@@ -451,6 +457,26 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     added_since.push(said);
                     added_since.push(asked);
                     ctx.send("turn.notice", json!({ "level": "info", "code": "open_tasks", "message": "Tasks were still open, so Orchid asked the model to keep going." })).await;
+                    continue;
+                }
+            }
+            // Announced a step but didn't take it (or said nothing) after using
+            // tools in this turn: one nudge (05 §1 item 8; live test 2026-12-10).
+            if res.tool_calls.is_empty() && !stop.is_cancelled() && tools_allowed && step_nudges < cfg.limits.next_step_nudges {
+                let used_tools = used_tools_before;
+                let text = round.content.trim().to_string();
+                let tail: String = text.chars().rev().take(240).collect::<Vec<_>>().into_iter().rev().collect();
+                let announces = text.ends_with(':') || cfg.next_step_cues.iter().any(|c| tail.contains(c.as_str()));
+                if used_tools && (text.is_empty() || (text.chars().count() < 600 && announces)) {
+                    step_nudges += 1;
+                    let nudge = crate::profile::defaults::text("prompts/continue-next-step.md").trim().to_string();
+                    let said = json!({ "role": "assistant", "content": text });
+                    let asked = json!({ "role": "user", "content": nudge });
+                    wire.push(said.clone());
+                    wire.push(asked.clone());
+                    added_since.push(said);
+                    added_since.push(asked);
+                    ctx.send("turn.notice", json!({ "level": "info", "code": "next_step", "message": "The model stopped before doing what it described, so Orchid asked it to carry on." })).await;
                     continue;
                 }
             }

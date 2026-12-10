@@ -51,6 +51,10 @@ pub struct Family {
     pub thinking_budget: Option<PerEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_guard: Option<LoopGuardCfg>,
+    /// Chat-template text a model sometimes writes as plain text (a fake next
+    /// turn, its own tool list). The round is cut at the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leak_markers: Option<Vec<String>>,
     /// DRY used when a sampler profile has none (local models only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry: Option<DrySettings>,

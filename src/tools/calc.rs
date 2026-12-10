@@ -10,7 +10,28 @@ use parser::Parser;
 
 use serde_json::{json, Value};
 
+/// Shown with every calc error, so a model can fix its call (live test,
+/// 2026-12-10: Qwen3.5 guessed add(...) and .add_days(...)).
+const CALC_SYNTAX: &str = "Syntax: one expression per part, e.g. 2**10 + sqrt(2), round(19.99 * 3, 2), date(2026, 12, 10) + timedelta(days=90); separate parts with ';'.";
+
 pub fn run_calc_sync(expression: &str) -> Result<Value, String> {
+    // Several expressions separated by ';': each is evaluated on its own.
+    let parts: Vec<&str> = expression.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 {
+        if parts.len() > 10 {
+            return Err(format!("At most 10 expressions per call. {CALC_SYNTAX}"));
+        }
+        let mut out = Vec::new();
+        for part in parts {
+            let v = run_calc_one(part).map_err(|e| format!("{part}: {e}"))?;
+            out.push(format!("{part} = {}", v["output"].as_str().unwrap_or_default()));
+        }
+        return Ok(json!({ "output": out.join("\n") }));
+    }
+    run_calc_one(expression).map_err(|e| if e.contains("Syntax:") { e } else { format!("{e}. {CALC_SYNTAX}") })
+}
+
+fn run_calc_one(expression: &str) -> Result<Value, String> {
     let expr_str = expression.trim();
     if expr_str.is_empty() || expr_str.len() > 1000 {
         return Err("Expression must be 1..1000 characters".to_string());

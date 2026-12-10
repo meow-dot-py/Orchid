@@ -27,7 +27,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "calc",
             group: "calc",
-            description: "Evaluate exact arithmetic, rationals, scientific math, or date offsets (delegate symbolic algebra to run_python).",
+            description: "Exact math and dates. Operators + - * / ** % and parentheses; sqrt, pow, factorial, sin, cos, tan, asin, acos, atan, log, ln, exp, floor, ceil, round, min, max, sum, pi. Dates: date(2026, 12, 10) + timedelta(days=90) (also weeks, hours, minutes, seconds). Separate several expressions with ';'. Symbolic algebra: use run_python.",
             is_subprocess: false,
         },
         ToolDef {

@@ -51,6 +51,7 @@
     "max_tool_rounds": 12,
     "min_answer_tokens": 1024,
     "open_tasks_nudges": 1,
+    "next_step_nudges": 1,
     "tool_output_max_chars": 11000,
     "inline_mention_max_lines": 150,
     "inline_mention_max_chars": 6000,
@@ -76,6 +77,22 @@
     "subagent_timeout_s": 600,
     "queue_max_per_chat": 5
   },
+  "next_step_cues": [
+    "I'll ",
+    "I will ",
+    "Let me ",
+    "Now I",
+    "Next, I",
+    "Next I",
+    "Fixing ",
+    "Updating ",
+    "Creating ",
+    "Writing ",
+    "Running ",
+    "Voy a ",
+    "Ahora ",
+    "Primero "
+  ],
   "helper": {
     "temperature": 0.3,
     "max_tokens": 1024

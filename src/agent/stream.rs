@@ -29,6 +29,9 @@ pub(crate) enum StreamEnd {
     Loop { channel: &'static str, hit: LoopHit },
     /// Orchid aborted reasoning past its budget (the engine ignored it).
     ThinkingBudget,
+    /// The model wrote chat-template text (a fake next turn); the content
+    /// was cut there and the round ends as if done.
+    Leak,
 }
 
 /// Per-request watch over the stream: loop detection, the thinking-budget
@@ -41,11 +44,13 @@ pub(crate) struct StreamGuard {
     pub(crate) think_tokens: u32,
     pub(crate) first_think_ms: Option<u64>,
     pub(crate) first_content_ms: Option<u64>,
+    leak_markers: Vec<String>,
 }
 
 impl StreamGuard {
-    pub(crate) fn new(cfg: LoopGuardCfg, think_limit: Option<u32>) -> Self {
+    pub(crate) fn with_leaks(cfg: LoopGuardCfg, think_limit: Option<u32>, leak_markers: Vec<String>) -> Self {
         Self {
+            leak_markers,
             think_loop: LoopDetector::new(cfg),
             content_loop: LoopDetector::new(cfg),
             think_limit,
@@ -214,6 +219,14 @@ pub(crate) async fn stream_llm_once(
                         end = StreamEnd::Loop { channel: "content", hit };
                         break 'outer;
                     }
+                    // Chat-template text: cut it off and end the round.
+                    if let Some(pos) = guard.leak_markers.iter().filter(|m| !m.is_empty()).filter_map(|m| round.content.find(m.as_str())).min() {
+                        round.content.truncate(pos);
+                        let kept = round.content.trim_end().len();
+                        round.content.truncate(kept);
+                        end = StreamEnd::Leak;
+                        break 'outer;
+                    }
                 }
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -251,7 +264,7 @@ pub(crate) async fn stream_llm_once(
     }
     clock.stop(round);
 
-    let aborted = matches!(end, StreamEnd::Loop { .. } | StreamEnd::ThinkingBudget);
+    let aborted = matches!(end, StreamEnd::Loop { .. } | StreamEnd::ThinkingBudget | StreamEnd::Leak);
     if !saw_done && !aborted && !cancel.is_cancelled() {
         return Err(ProviderError::new(
             if ep.local { "error" } else { "provider" },

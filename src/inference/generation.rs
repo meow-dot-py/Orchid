@@ -65,6 +65,7 @@ pub struct Resolved {
     /// the model does not think.
     pub thinking_budget: Option<u32>,
     pub loop_guard: LoopGuardCfg,
+    pub leak_markers: Vec<String>,
     pub think_open: String,
     pub think_close: String,
     pub effort_wire: Map<String, Value>,
@@ -133,6 +134,7 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
         max_tokens,
         thinking_budget,
         loop_guard: model.loop_guard.unwrap_or_else(|| pick(families, fam, |f| f.loop_guard)),
+        leak_markers: pick(families, fam, |f| f.leak_markers.clone()),
         think_open: pick(families, fam, |f| f.think_open.clone()),
         think_close: pick(families, fam, |f| f.think_close.clone()),
         effort_wire,

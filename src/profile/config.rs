@@ -33,6 +33,9 @@ pub struct Limits {
     /// Nudges per turn when a round ends with text while tasks are open
     /// (05-agent §1 item 8).
     pub open_tasks_nudges: usize,
+    /// Nudges per turn when, after using tools, a round ends empty or only
+    /// announcing its next step (05-agent §1 item 8).
+    pub next_step_nudges: usize,
     pub tool_output_max_chars: usize,
     pub inline_mention_max_lines: usize,
     pub inline_mention_max_chars: usize,
@@ -114,6 +117,8 @@ pub struct AppConfig {
     pub notifications: bool,
     /// Ask before a chat's first cloud message (04-inference §1, decision 0027).
     pub confirm_cloud: bool,
+    /// Phrases that mark an announced-but-not-taken next step (05-agent §1 item 8).
+    pub next_step_cues: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }

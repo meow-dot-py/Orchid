@@ -325,8 +325,9 @@ export function useChatTurn({
 
   /** Continue a cut answer, or retry a looping one with stronger
    *  anti-repetition (spec 04 §4.3–4.4). No user message is added. */
-  const handleTurnAction = async (action: TurnAction) => {
-    if (!activeSession || liveRef.current || sending.current) return;
+  /** Returns true when a `compact` action compacted the chat. */
+  const handleTurnAction = async (action: TurnAction): Promise<boolean> => {
+    if (!activeSession || liveRef.current || sending.current) return false;
     sending.current = true;
     const id = activeSession.id;
     let mode: TurnMode = action === 'compact_continue' || action === 'compact' ? 'continue' : action;
@@ -336,13 +337,13 @@ export function useChatTurn({
         const r = await api.compactSession(id);
         if (!r.compacted) {
           showToast(r.reason || 'Nothing to compact yet.');
-          return;
+          return false;
         }
         if (action === 'compact') {
-          showToast('Compacted. Retry, or send a message.');
+          showToast('Compacted.');
           const fresh = await api.getSession(id);
           if (visibleSession.current === id) setActiveSession(fresh.session);
-          return;
+          return true;
         }
         mode = 'continue';
       }
@@ -364,6 +365,7 @@ export function useChatTurn({
     } finally {
       sending.current = false;
     }
+    return false;
   };
 
   const handleCancelRun = () => {

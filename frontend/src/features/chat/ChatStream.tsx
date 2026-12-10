@@ -69,7 +69,7 @@ interface ChatStreamProps {
   onEditMessage: (index: number, newText: string, mentions: string[]) => void;
   onRegenerate: (index: number) => void;
   /** Continue a cut answer or retry a looping one (last message only). */
-  onTurnAction: (mode: TurnAction) => void;
+  onTurnAction: (mode: TurnAction) => void | Promise<boolean>;
   /** Open Settings → Providers (cloud key or quota errors). */
   onOpenProviders: () => void;
   /** New session from the conversation up to this message (05 §11). */
@@ -706,10 +706,13 @@ export function ChatStream({
                             {msg.error_code === 'context_full' ? (
                               <button
                                 type="button"
-                                onClick={() => onTurnAction('compact')}
+                                onClick={async () => {
+                                  // Summarize older messages, then ask again (Phase 7.7).
+                                  if (await onTurnAction('compact')) onRegenerate(idx);
+                                }}
                                 className="px-2 py-0.5 rounded-md border border-obsidian-border bg-obsidian-surface hover:bg-obsidian-elevated text-obsidian-text text-[11px] transition"
                               >
-                                Compact
+                                Compact &amp; retry
                               </button>
                             ) : (
                               <>

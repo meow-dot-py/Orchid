@@ -1557,3 +1557,18 @@ async fn test_message_order_always_alternates() {
     turn("after compaction").await;
     check("after compaction");
 }
+
+/// Phase 7.7: a prompt too big for the local model's context (as after a
+/// switch from a large cloud context) ends as context_full with the
+/// server's own numbers, not a raw error.
+#[tokio::test]
+async fn test_too_big_for_this_model_says_so_with_numbers() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::HttpError(400, r#"{"error":{"code":400,"type":"exceed_context_size_error","message":"the request exceeds the available context size, try increasing it","n_prompt_tokens":30123,"n_ctx":16384}}"#));
+    let t = h.send(&sid, "long history", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["error_code"], "context_full", "{fin}");
+    let msg = fin["data"]["error"].as_str().unwrap();
+    assert!(msg.contains("needs 30123 tokens") && msg.contains("holds 16384"), "{msg}");
+}

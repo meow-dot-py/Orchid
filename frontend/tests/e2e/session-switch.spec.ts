@@ -78,8 +78,11 @@ test('while a turn runs: Enter queues (capped), the queue sends itself, Ctrl+Ent
   await busy.fill('actually, a correction');
   await busy.press('Control+Enter');
   await expect(page.getByText('· Stopped by user').first()).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText('Answer to: actually, a correction')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('Answer to: long question')).toHaveCount(0);
+  // The stopped question had no answer, so the model gets it and the
+  // correction as one message (roles alternate, Phase 7.7): the mock
+  // echoes both, the correction as its own paragraph.
+  await expect(page.getByText('Answer to: long question')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('actually, a correction', { exact: true })).toHaveCount(2);
 
   // Up arrow in an empty box recalls the last message; Esc only stops.
   await composer.press('ArrowUp');
@@ -545,4 +548,20 @@ test('agent settings: shipped values, save, inline range error, reset, no-limit 
   await page.getByLabel('Stop repeating answers').check();
   await page.getByRole('button', { name: 'Reset Tool rounds per turn to default' }).click();
   await expect(page.getByRole('note')).toHaveCount(0);
+});
+
+test('too big for the model: the card says why and Compact & retry recovers', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Big chat' } })).json();
+  const id: string = created.session.id;
+  const count = async () => (await (await request.get(`/api/sessions/${id}`)).json()).messages.length;
+  // Enough turns that there is something to compact, then one that doesn't fit.
+  for (const [i, text] of ['one', 'two', 'three', 'four', 'five', 'TOOBIG question'].entries()) {
+    await request.post(`/api/sessions/${id}/turns`, { data: { text, mentions: [] } });
+    await expect.poll(count, { timeout: 30_000 }).toBe((i + 1) * 2);
+  }
+  await page.goto('/');
+  await page.getByText('Big chat', { exact: true }).click();
+  await expect(page.getByText("needs 30123 tokens, but this model's context holds 16384")).toBeVisible();
+  await page.getByRole('button', { name: 'Compact & retry' }).click();
+  await expect(page.getByText('Answer to: TOOBIG question')).toBeVisible({ timeout: 30_000 });
 });

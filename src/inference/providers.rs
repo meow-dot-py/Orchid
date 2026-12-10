@@ -193,6 +193,20 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
 }
 
 /// Map an HTTP failure from a provider to an error code.
+/// "Too big for this model", with llama-server's own counts when it gives
+/// them (e.g. after switching from a large cloud context to a small local
+/// model; Phase 7.7).
+fn context_full_message(body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let err = if v.get("error").is_some() { &v["error"] } else { &v };
+    match (err["n_prompt_tokens"].as_u64(), err["n_ctx"].as_u64()) {
+        (Some(p), Some(c)) => format!(
+            "This conversation needs {p} tokens, but this model's context holds {c}. Compact it (older messages become a summary) and retry, or raise the context in the model's settings."
+        ),
+        _ => "The conversation no longer fits in this model's context. Compact it (older messages become a summary) and retry.".to_string(),
+    }
+}
+
 pub fn http_error(ep: &Endpoint, status: u16, body: &str) -> ProviderError {
     let clipped: String = body.chars().take(400).collect();
     let low = body.to_ascii_lowercase();
@@ -209,7 +223,7 @@ pub fn http_error(ep: &Endpoint, status: u16, body: &str) -> ProviderError {
     let what = match code {
         "auth" => format!("{} rejected the API key (HTTP {status}).", ep.label),
         "quota" => format!("{} says the quota or rate limit is used up (HTTP {status}).", ep.label),
-        "context_full" => return ProviderError::new(code, "The conversation no longer fits in this model's context. Compact it, then retry.".to_string()),
+        "context_full" => return ProviderError::new(code, context_full_message(body)),
         _ => format!("{} HTTP {status}", ep.label),
     };
     ProviderError::new(code, if clipped.is_empty() { what } else { format!("{what} {clipped}") })

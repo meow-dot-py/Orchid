@@ -137,6 +137,13 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
         let done = body["messages"].as_array().map(|m| m.iter().filter(|x| x["role"] == "tool").count()).unwrap_or(0);
         return demo_turn(done);
     }
+    // "TOOBIG": the prompt doesn't fit this model's context, as llama-server
+    // reports it, until the chat has been compacted (Phase 7.7).
+    let compacted = body["messages"][0]["content"].as_str().is_some_and(|s| s.contains("<earlier_conversation>"));
+    if last_user.contains("TOOBIG") && !compacted {
+        let err = json!({ "error": { "code": 400, "type": "exceed_context_size_error", "message": "the request exceeds the available context size, try increasing it", "n_prompt_tokens": 30123, "n_ctx": 16384 } });
+        return Response::builder().status(400).header("Content-Type", "application/json").body(Body::from(err.to_string())).unwrap();
+    }
     // A sub-agent (its own system prompt) answers from its task.
     if body["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent")) {
         let task = body["messages"][1]["content"].as_str().unwrap_or("").to_string();

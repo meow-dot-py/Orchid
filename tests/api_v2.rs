@@ -1491,3 +1491,69 @@ async fn test_file_in_use_on_undo_and_tools() {
     assert_eq!(restored, vec!["b.txt"], "{body}");
     assert!(!files().join("b.txt").exists());
 }
+
+/// Phase 7.7: never two user (or two plain assistant) messages in a row,
+/// whatever happened before: a turn stopped before any output, edit and
+/// resend, rewind to a prompt, compaction.
+#[tokio::test]
+async fn test_message_order_always_alternates() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    let check = |what: &str| {
+        let last = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+        let msgs: Vec<Value> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] != "system").cloned().collect();
+        assert_eq!(msgs[0]["role"], "user", "{what}: first message: {msgs:?}");
+        for w in msgs.windows(2) {
+            let plain = |m: &Value| m["role"] == "user" || (m["role"] == "assistant" && m.get("tool_calls").is_none());
+            assert!(!(w[0]["role"] == w[1]["role"] && plain(&w[0]) && plain(&w[1])), "{what}: {} twice in a row: {msgs:?}", w[0]["role"]);
+        }
+        msgs
+    };
+    let turn = |text: &'static str| {
+        let h = &h;
+        let sid = sid.clone();
+        async move {
+            h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+            let t = h.send(&sid, text, json!([])).await;
+            h.finished(&t).await;
+        }
+    };
+    turn("first").await;
+
+    // 1. Stopped before any output: its prompt and the next one are merged.
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let t = h.send(&sid, "stopped one", json!([])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    h.finished(&t).await;
+    h.mock.script.lock().unwrap().clear();
+    turn("after the stop").await;
+    let msgs = check("after a stop");
+    let last_user = msgs.iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last_user.contains("stopped one") && last_user.contains("after the stop"), "nothing lost: {last_user}");
+
+    // 2. Edit and resend: keep up to a prompt, drop its answer, send again.
+    let detail = h.get(&format!("/sessions/{sid}")).await;
+    let n = detail["messages"].as_array().unwrap().len();
+    h.post(&format!("/sessions/{sid}/truncate"), json!({ "keep_count": n - 1 })).await;
+    turn("edited").await;
+    check("after edit and resend");
+
+    // 3. Rewind to a prompt (its answer dropped), then a new message.
+    let detail = h.get(&format!("/sessions/{sid}")).await;
+    let users: Vec<String> = detail["messages"].as_array().unwrap().iter().filter(|m| m["type"] == "user").map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": users[1] })).await;
+    turn("after the rewind").await;
+    check("after a rewind");
+
+    // 4. Compaction, then a new message.
+    for i in 0..4 {
+        h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+        let t = h.send(&sid, &format!("more {i}"), json!([])).await;
+        h.finished(&t).await;
+    }
+    let res: Value = h.post(&format!("/sessions/{sid}/compact"), json!({})).await.json().await.unwrap();
+    assert_eq!(res["compacted"], true, "{res}");
+    turn("after compaction").await;
+    check("after compaction");
+}

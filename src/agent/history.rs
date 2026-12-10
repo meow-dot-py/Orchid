@@ -119,6 +119,8 @@ pub(crate) fn history_to_wire(
         }
     }
 
+    alternate(&mut wire);
+
     // The current task list, after the last user message (spec 05 §8).
     if let Some(note) = crate::library::tasks::tasks_note(&crate::library::tasks::read_tasks(paths, &session.id)) {
         append_to_last_user(&mut wire, &note);
@@ -127,6 +129,47 @@ pub(crate) fn history_to_wire(
         append_to_last_user(&mut wire, PLAN_NOTE);
     }
     wire
+}
+
+/// Never two user messages, or two plain assistant messages, in a row
+/// (Phase 7.7): Gemini rejects it, and it happens after a turn stopped
+/// before any output or one that never got an answer saved. Neighbours are
+/// merged, so nothing anyone wrote is lost.
+pub(crate) fn alternate(wire: &mut Vec<Value>) {
+    let mut out: Vec<Value> = Vec::with_capacity(wire.len());
+    for m in wire.drain(..) {
+        let mergeable = |x: &Value| {
+            (x["role"] == "user") || (x["role"] == "assistant" && x.get("tool_calls").is_none())
+        };
+        match out.last_mut() {
+            Some(prev) if prev["role"] == m["role"] && mergeable(prev) && mergeable(&m) => merge_into(prev, m),
+            _ => out.push(m),
+        }
+    }
+    *wire = out;
+}
+
+/// Join `m`'s content onto `prev`'s: text with a blank line between, parts
+/// (text + images) concatenated.
+fn merge_into(prev: &mut Value, m: Value) {
+    let as_parts = |c: &Value| -> Vec<Value> {
+        match c {
+            Value::Array(a) => a.clone(),
+            Value::String(t) => vec![json!({ "type": "text", "text": t })],
+            _ => Vec::new(),
+        }
+    };
+    match (&prev["content"], &m["content"]) {
+        (Value::String(a), Value::String(b)) => {
+            let joined = format!("{}\n\n{}", a.trim_end(), b.trim_start());
+            prev["content"] = Value::String(joined);
+        }
+        (a, b) => {
+            let mut parts = as_parts(a);
+            parts.extend(as_parts(b));
+            prev["content"] = Value::Array(parts);
+        }
+    }
 }
 
 fn append_to_last_user(wire: &mut [Value], note: &str) {

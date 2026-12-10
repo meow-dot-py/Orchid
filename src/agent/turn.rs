@@ -462,7 +462,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 }
             }
             // Announced a step but didn't take it (or said nothing) after using
-            // tools in this turn: one nudge (05 §1 item 8; live test 2026-12-10).
+            // tools in this turn: one nudge (05 §1 item 9; live test 2026-12-10).
             if res.tool_calls.is_empty() && !stop.is_cancelled() && tools_allowed && step_nudges < cfg.limits.next_step_nudges {
                 let used_tools = used_tools_before;
                 let text = round.content.trim().to_string();
@@ -484,6 +484,11 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             if res.tool_calls.is_empty() || stop.is_cancelled() {
                 if !tools_allowed {
                     stop_reason = StopReason::MaxRounds;
+                }
+                // Work done, nudges spent, and still no closing words: say so
+                // rather than leave a blank reply (live test, 2026-12-10).
+                if !stop.is_cancelled() && used_tools_before && round.content.trim().is_empty() && round.thinking.trim().is_empty() {
+                    ctx.send("turn.notice", json!({ "level": "info", "code": "no_answer", "message": "The model finished without a final answer. What it did is in the tool calls and the Changes panel." })).await;
                 }
                 break;
             }

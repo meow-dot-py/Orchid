@@ -1313,5 +1313,15 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
     assert_eq!(rounds.last().unwrap()["content"], "The page is checked.", "{fin}");
     assert!(!fin.to_string().contains("<function=read_file>"), "{fin}");
+
+    // 10. Tools used, nudge spent, still nothing to say: a notice, not a blank.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::ReasoningOnly(""),
+        Script::ReasoningOnly(""),
+    ]);
+    let t10 = h.send(&sid, "quiet one", json!([])).await;
+    let t10s = t10.clone();
+    h.wait("no-answer notice", move |e| e["type"] == "turn.notice" && e["turn_id"] == t10s.as_str() && e["data"]["code"] == "no_answer").await;
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

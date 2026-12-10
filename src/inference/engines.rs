@@ -31,6 +31,10 @@ pub struct Engine {
     /// Build number from `--version`, when it prints one.
     pub build: Option<String>,
     pub devices: Vec<Device>,
+    /// `--help` lists `--fit`: llama.cpp can fit the model to free memory
+    /// (04-inference §2.2).
+    #[serde(default)]
+    pub fit: bool,
     /// Why the probe failed; such an engine is never picked automatically.
     pub error: Option<String>,
 }
@@ -44,6 +48,8 @@ pub struct Selection {
     pub device: Option<String>,
     /// `-ngl 0`: the user chose the CPU.
     pub cpu: bool,
+    /// The engine understands `--fit` (04-inference §2.2).
+    pub fit: bool,
 }
 
 pub const AUTO: &str = "auto";
@@ -157,7 +163,7 @@ fn run_probe(paths: &RuntimePaths, exe: &Path, arg: &str) -> Result<String, Stri
 }
 
 pub fn probe(paths: &RuntimePaths, name: &str, exe: &Path) -> Engine {
-    let mut e = Engine { name: name.to_string(), path: exe.to_path_buf(), build: None, devices: Vec::new(), error: None };
+    let mut e = Engine { name: name.to_string(), path: exe.to_path_buf(), build: None, devices: Vec::new(), fit: false, error: None };
     match run_probe(paths, exe, "--version") {
         Ok(v) => e.build = parse_build(&v),
         Err(err) => {
@@ -169,7 +175,14 @@ pub fn probe(paths: &RuntimePaths, name: &str, exe: &Path) -> Engine {
         Ok(d) => e.devices = parse_devices(&d),
         Err(err) => e.error = Some(err),
     }
+    // A build without `--fit` simply loads the old way.
+    e.fit = run_probe(paths, exe, "--help").is_ok_and(|h| supports_fit(&h));
     e
+}
+
+/// `--help` text lists the `--fit` flag (not only `--fit-target`).
+pub fn supports_fit(help: &str) -> bool {
+    help.contains("--fit ") || help.contains("--fit,") || help.contains("--fit\t")
 }
 
 type CacheKey = (PathBuf, String);
@@ -221,7 +234,7 @@ pub fn select(engines: &[Engine], cfg: &AppConfig) -> Result<Selection, String> 
             .ok_or_else(|| format!("Engine '{want_engine}' is not in Home/engine/. Pick another in Settings → Engine."))?;
         vec![e]
     };
-    let pick = |e: &Engine, device: Option<String>, cpu: bool| Selection { engine: e.name.clone(), exe: e.path.clone(), device, cpu };
+    let pick = |e: &Engine, device: Option<String>, cpu: bool| Selection { engine: e.name.clone(), exe: e.path.clone(), device, cpu, fit: e.fit };
 
     if want_device.eq_ignore_ascii_case(CPU) {
         let e = pool.iter().find(|e| e.error.is_none()).or(pool.first()).unwrap();
@@ -270,7 +283,7 @@ mod tests {
     const MIXED: &str = "ggml_vulkan: Found 1 Vulkan devices:\nggml_vulkan: 0 = Example GPU (proprietary driver) | uma: 0 | fp16: 1\nload_backend: loaded CUDA backend from ggml-cuda.dll\nAvailable devices:\n  CUDA0: NVIDIA GeForce RTX 4070 (12281 MiB, 11000 MiB free)\n  ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)\n  SYCL0: Intel(R) Arc(TM) A770 Graphics (16225 MiB, 15000 MiB free)\n  MTL0: Apple M2 Pro (21845 MiB, 21845 MiB free)\n";
 
     fn eng(name: &str, devs: &str) -> Engine {
-        Engine { name: name.into(), path: PathBuf::from(name), build: Some("1".into()), devices: parse_devices(devs), error: None }
+        Engine { name: name.into(), path: PathBuf::from(name), build: Some("1".into()), devices: parse_devices(devs), fit: false, error: None }
     }
 
     fn cfg(engine: &str, device: &str) -> AppConfig {

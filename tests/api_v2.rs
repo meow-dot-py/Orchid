@@ -1700,3 +1700,51 @@ async fn test_anthropic_native_adapter() {
     let text = local.to_string();
     assert!(!text.contains("_signed_thinking") && !text.contains("SIG-abc"), "{text}");
 }
+
+/// Phase 7.8 gate (04-inference §2.3, decision 0033): a turn whose model
+/// fails to load ends with `error_code: engine` and the diagnosis, the
+/// engine status keeps it, and each fix changes the setting it names.
+#[tokio::test]
+async fn test_failed_load_says_why_and_fixes_apply() {
+    let h = H::with_model(|m| {
+        m.extra_args = vec!["--fake-crash-with".into(), "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory".into()];
+        m.default_ctx = 32768;
+        m.gpu_layers = Some(40);
+        m.default_cpu_moe = Some(5);
+    })
+    .await;
+    let sid = h.new_session(json!({})).await;
+    let turn = h.send(&sid, "hello", json!([])).await;
+    let fin = h.finished(&turn).await;
+    assert_eq!(fin["data"]["error_code"], "engine", "{fin}");
+    assert_eq!(fin["data"]["model_id"], "m");
+    let d = &fin["data"]["diagnosis"];
+    assert_eq!(d["id"], "out_of_memory", "{fin}");
+    // The model pinned its layers, so fit can still help.
+    assert_eq!(d["fixes"], json!(["fit", "lower_context", "cpu"]));
+    let st = h.get("/engine").await;
+    assert_eq!(st["state"], "error");
+    assert_eq!(st["placement"], "layers");
+    assert_eq!(st["diagnosis"]["id"], "out_of_memory");
+
+    let fix = |action: &'static str| {
+        let (c, url, sid) = (h.c.clone(), h.url("/engine/fix"), sid.clone());
+        async move { c.post(url).json(&json!({ "action": action, "model_id": "m", "session_id": sid })).send().await.unwrap() }
+    };
+    let model = || orchid::profile::config::load_models(&h.paths).unwrap().models.into_iter().find(|m| m.id == "m").unwrap();
+    let cfg = || orchid::profile::config::load_config(&h.paths).unwrap();
+
+    // Half of the context that failed (the chat's own), on the model and the chat.
+    let failed = st["ctx"].as_u64().unwrap() as u32;
+    assert_eq!(fix("lower_context").await.status(), 200);
+    assert_eq!(model().default_ctx, failed / 2);
+    let meta = h.get(&format!("/sessions/{sid}")).await;
+    let chat_ctx = meta["session"]["model"]["ctx"].as_u64().unwrap_or(0) as u32;
+    assert!(chat_ctx == 0 || chat_ctx == failed / 2, "{meta}");
+    assert_eq!(fix("fit").await.status(), 200);
+    assert_eq!((model().gpu_layers, model().default_cpu_moe), (None, None));
+    assert!(cfg().engine_fit);
+    assert_eq!(fix("cpu").await.status(), 200);
+    assert_eq!(cfg().engine_device, "cpu");
+    assert_eq!(fix("format_disk").await.status(), 400);
+}

@@ -11,7 +11,10 @@
 //!   connection to the test's in-process mock on `<port>` (the engine picks
 //!   a free port of its own, decision 0030, so the mock can't sit on it).
 //! * `--fake-reject-ctk`: exit with an error when `-ctk` is passed.
-//! * `--version` / `--list-devices`: print like a real build (one Vulkan0).
+//! * `--fake-crash-with <text>`: print `<text>` on stderr and exit with
+//!   `--fake-exit-code <n>` (default 1), like a load that fails (04 §2.3).
+//! * `--version` / `--list-devices` / `--help`: print like a real build (one
+//!   Vulkan0; `--help` lists `--fit`).
 //!
 //! Tests obtain its path from cargo (`tests/common/mod.rs`). Never shipped.
 
@@ -50,6 +53,15 @@ fn main() {
         println!("Available devices:
   Vulkan0: Fake GPU (8192 MiB, 7000 MiB free)");
         return;
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("-fit,  --fit [on|off]                   whether to adjust unset arguments to fit in device memory");
+        return;
+    }
+    if let Some(text) = arg_value(&args, "--fake-crash-with") {
+        eprintln!("{text}");
+        let code = arg_value(&args, "--fake-exit-code").and_then(|c| c.parse().ok()).unwrap_or(1);
+        std::process::exit(code);
     }
     // `--fake-reject-ctk`: fail like a backend without quantized KV caches.
     if args.iter().any(|a| a == "--fake-reject-ctk") && args.iter().any(|a| a == "-ctk") {

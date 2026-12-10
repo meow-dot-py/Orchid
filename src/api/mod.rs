@@ -14,7 +14,7 @@ mod turn_routes;
 use auth::verify_auth;
 use checkpoint_routes::{checkpoint_diff_ep, checkpoint_redo_ep, checkpoint_undo_ep, list_checkpoints_ep};
 use engine_routes::{
-    engine_load_ep, engine_logs_ep, engine_memory_ep, engine_requests_ep, engine_status_ep, engine_unload_ep, engines_ep,
+    engine_fix_ep, engine_load_ep, engine_logs_ep, engine_memory_ep, engine_requests_ep, engine_status_ep, engine_unload_ep, engines_ep,
     engines_refresh_ep,
 };
 use file_routes::{
@@ -31,7 +31,7 @@ use session_routes::{
     reload_about_me_ep, rewind_ep, truncate_ep,
 };
 use provider_routes::{
-    add_models_ep, delete_key_ep, fetch_models_ep, get_providers_ep, put_key_ep, put_providers_ep,
+    add_models_ep, delete_key_ep, detect_local_ep, fetch_models_ep, get_providers_ep, put_key_ep, put_providers_ep,
     test_provider_ep,
 };
 use spa::serve_spa;
@@ -195,12 +195,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/instance", get(profile_routes::instance_ep))
         .route("/system/focus", post(profile_routes::focus_ep))
         .route("/providers", get(get_providers_ep).put(put_providers_ep))
+        .route("/providers/detect", post(detect_local_ep))
         .route("/providers/:id/key", axum::routing::put(put_key_ep).delete(delete_key_ep))
         .route("/providers/:id/test", post(test_provider_ep))
         .route("/providers/:id/models/fetch", post(fetch_models_ep))
         .route("/providers/:id/models", post(add_models_ep))
         .route("/engine/load", post(engine_load_ep))
         .route("/engine/unload", post(engine_unload_ep))
+        .route("/engine/fix", post(engine_fix_ep))
         .route("/events", get(events_ep))
         .route("/sessions", get(list_sessions_ep).post(create_session_ep))
         .route(

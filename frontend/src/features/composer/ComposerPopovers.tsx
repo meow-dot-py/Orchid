@@ -480,7 +480,7 @@ export function ModelPopover({
                 Change <ChevronRight className="w-3 h-3" />
               </span>
             </div>
-            {selectedModel && <ModelBadges m={selectedModel} loaded={selectedModel.id === runningModelId} />}
+            {selectedModel && <ModelBadges m={selectedModel} loaded={selectedModel.id === runningModelId} providers={providers} />}
           </button>
         )}
       </div>

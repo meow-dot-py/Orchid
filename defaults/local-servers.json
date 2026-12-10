@@ -1,0 +1,13 @@
+{
+  "_comment": "Ports Settings -> Providers -> Detect local servers asks on 127.0.0.1 (spec 04-inference §1.3, decision 0032). Each entry is asked for <path>/models; only servers that answer are listed. Loopback only, user-started, never in the background.",
+  "servers": [
+    { "label": "Ollama", "port": 11434, "path": "/v1" },
+    { "label": "LM Studio", "port": 1234, "path": "/v1" },
+    { "label": "llama-server / llama-swap", "port": 8080, "path": "/v1" },
+    { "label": "Jan", "port": 1337, "path": "/v1" },
+    { "label": "KoboldCpp", "port": 5001, "path": "/v1" },
+    { "label": "text-generation-webui", "port": 5000, "path": "/v1" },
+    { "label": "GPT4All", "port": 4891, "path": "/v1" },
+    { "label": "vLLM", "port": 8000, "path": "/v1" }
+  ]
+}

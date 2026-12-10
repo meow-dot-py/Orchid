@@ -23,6 +23,21 @@ pub struct ProviderConfig {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub default_headers: Map<String, Value>,
+    /// The server runs on this PC (decision 0032): no key needed, no cloud
+    /// confirmation, allowed with Offline on. Loopback base URLs only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_this_pc: bool,
+}
+
+/// `127.x`, `::1` or `localhost`: an address that never leaves this PC.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -68,6 +83,12 @@ pub fn validate(file: &ProvidersFile) -> Result<(), String> {
         let u = url::Url::parse(&p.base_url).map_err(|_| format!("Provider '{}': base URL is not a URL", p.id))?;
         if u.scheme() != "https" && u.scheme() != "http" {
             return Err(format!("Provider '{}': base URL must be http(s)", p.id));
+        }
+        if p.on_this_pc && !is_loopback_url(&p.base_url) {
+            return Err(format!(
+                "Provider '{}': \"Runs on this PC\" needs a 127.0.0.1, localhost or ::1 address; a server elsewhere is not on this PC",
+                p.id
+            ));
         }
     }
     Ok(())
@@ -128,8 +149,25 @@ impl Endpoint {
     }
 }
 
+/// Served by a provider rather than Orchid's own engine (it may still run on
+/// this PC: see [`leaves_pc`]).
 pub fn is_cloud(model: &ModelProfile) -> bool {
     model.provider != LOCAL && !model.provider.is_empty()
+}
+
+/// The provider entry serving `model`, if it is a configured provider.
+pub fn provider_of(paths: &RuntimePaths, model: &ModelProfile) -> Option<ProviderConfig> {
+    if !is_cloud(model) {
+        return None;
+    }
+    load_providers(paths).ok()?.providers.into_iter().find(|p| p.id == model.provider)
+}
+
+/// Do this model's requests leave the PC? False for the local engine and for
+/// providers marked *runs on this PC* (decision 0032): those need no cloud
+/// confirmation and work with Offline on.
+pub fn leaves_pc(paths: &RuntimePaths, model: &ModelProfile) -> bool {
+    is_cloud(model) && !provider_of(paths, model).is_some_and(|p| p.on_this_pc)
 }
 
 fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError> {
@@ -142,7 +180,9 @@ fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError
     }
     let bad_key = || ProviderError::new("no_key", format!("The key for {} is not a valid header value", p.label));
     if p.kind == "anthropic" {
-        h.insert(HeaderName::from_static("x-api-key"), HeaderValue::from_str(key).map_err(|_| bad_key())?);
+        if !key.is_empty() {
+            h.insert(HeaderName::from_static("x-api-key"), HeaderValue::from_str(key).map_err(|_| bad_key())?);
+        }
         // anthropic-version, the beta list: from the preset unless the
         // provider sets its own.
         for (k, v) in crate::inference::anthropic::preset_headers() {
@@ -155,6 +195,9 @@ fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError
         }
         return Ok(h);
     }
+    if key.is_empty() {
+        return Ok(h);
+    }
     let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| bad_key())?;
     h.insert(AUTHORIZATION, auth);
     Ok(h)
@@ -163,10 +206,12 @@ fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError
 /// A cloud provider's endpoint with its key, for provider-level calls
 /// (test, fetch models).
 pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<Endpoint, ProviderError> {
-    let key = creds
-        .get(&p.id)
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| ProviderError::new("no_key", format!("No API key for {}. Add it in Settings → Providers.", p.label)))?;
+    // A server on this PC may need no key (decision 0032); one is sent if stored.
+    let key = match creds.get(&p.id).filter(|k| !k.is_empty()) {
+        Some(k) => k,
+        None if p.on_this_pc => String::new(),
+        None => return Err(ProviderError::new("no_key", format!("No API key for {}. Add it in Settings → Providers.", p.label))),
+    };
     let base = p.base_url.trim_end_matches('/');
     let anthropic = p.kind == "anthropic";
     Ok(Endpoint {
@@ -199,15 +244,15 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }
-    if cfg.offline {
-        return Err(ProviderError::new("offline", "Offline: cloud models are off. Switch model or go online."));
-    }
     let file = load_providers(paths).map_err(|e| ProviderError::new("provider", format!("providers.json: {e}")))?;
     let p = file
         .providers
         .iter()
         .find(|p| p.id == model.provider)
         .ok_or_else(|| ProviderError::new("provider", format!("Provider '{}' is not configured.", model.provider)))?;
+    if cfg.offline && !p.on_this_pc {
+        return Err(ProviderError::new("offline", "Offline: cloud models are off. Switch model or go online."));
+    }
     let mut ep = provider_endpoint(p, creds)?;
     ep.model_name = model.remote_model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| model.id.clone());
     Ok(ep)

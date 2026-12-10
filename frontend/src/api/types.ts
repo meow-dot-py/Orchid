@@ -11,6 +11,8 @@ export interface AppConfig {
   llama_server_path: string;
   engine: string;
   engine_device: string;
+  /** Let llama.cpp fit models to memory (decision 0033). */
+  engine_fit: boolean;
   engine_preference: string[];
   models_dir: string;
   default_model_id: string;
@@ -67,6 +69,8 @@ export interface ModelProfile {
   mmproj_path: string | null;
   default_ctx: number;
   default_cpu_moe: number | null;
+  /** Pins -ngl; empty lets llama.cpp fit the model (04-inference §2.2). */
+  gpu_layers?: number | null;
   mmproj_cpu_moe_delta: number;
   kv_quant: string | null;
   supports_thinking: boolean;
@@ -113,6 +117,18 @@ export interface EngineStatus {
   engine?: string | null;
   device?: string | null;
   notice?: string | null;
+  /** How the layers were placed (04-inference §2.2). */
+  placement?: 'fit' | 'layers' | 'cpu' | null;
+  /** Why the load failed, with fixes (04-inference §2.3). */
+  diagnosis?: EngineDiagnosis | null;
+}
+
+/** A failed load's cause and the fixes that can help (decision 0033). */
+export interface EngineDiagnosis {
+  id: string;
+  title: string;
+  message: string;
+  fixes: Array<'fit' | 'lower_context' | 'cpu' | 'update_engine' | string>;
 }
 
 /** GET /engine/engines (04-inference §2.1). */
@@ -128,11 +144,13 @@ export interface EngineInfo {
   path: string;
   build: string | null;
   devices: EngineDevice[];
+  /** The build understands `--fit` (04-inference §2.2). */
+  fit?: boolean;
   error: string | null;
 }
 export interface EnginesInfo {
   engines: EngineInfo[];
-  config: { engine: string; device: string };
+  config: { engine: string; device: string; fit?: boolean };
   selected: { engine: string | null; device: string | null; error: string | null };
   guide: { releases_url: string; intro: string; rows: Array<{ gpu: string; zip: string; note: string }> } | null;
 }
@@ -378,6 +396,16 @@ export interface ProviderInfo {
   base_url: string;
   default_headers?: Record<string, string>;
   has_key?: boolean;
+  /** The server runs on this PC (decision 0032): no key needed, works offline. */
+  on_this_pc?: boolean;
+}
+
+/** A server found by Detect local servers (04-inference §1.3). */
+export interface LocalServer {
+  label: string;
+  base_url: string;
+  models: number;
+  added: boolean;
 }
 
 export interface ProviderPreset {

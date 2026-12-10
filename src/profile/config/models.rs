@@ -154,6 +154,10 @@ pub struct ModelProfile {
     pub default_ctx: u32,
     #[serde(default)]
     pub default_cpu_moe: Option<i32>,
+    /// Pins `-ngl`; without it the engine fits the model to memory when it
+    /// can (04-inference §2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_layers: Option<i32>,
     #[serde(default = "default_mmproj_delta")]
     pub mmproj_cpu_moe_delta: i32,
     #[serde(default = "default_kv_quant")]
@@ -193,6 +197,7 @@ impl Default for ModelProfile {
             mmproj_path: None,
             default_ctx: default_ctx(),
             default_cpu_moe: None,
+            gpu_layers: None,
             mmproj_cpu_moe_delta: default_mmproj_delta(),
             kv_quant: default_kv_quant(),
             supports_thinking: default_supports_thinking(),

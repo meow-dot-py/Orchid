@@ -13,6 +13,7 @@ import type {
   SessionDetail,
   SessionFileInfo,
   SessionSummary,
+  LocalServer,
   ProviderInfo,
   ProviderPreset,
   ChangedFile,
@@ -134,6 +135,7 @@ export const api = {
       `/api/providers/${encodeURIComponent(id)}/test`,
       post()
     ),
+  detectLocalServers: () => req<{ servers: LocalServer[] }>('/api/providers/detect', post()),
   fetchProviderModels: (id: string) =>
     req<{ models: string[]; contexts?: Record<string, number> }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
   addProviderModels: (id: string, remoteModels: string[], contexts?: Record<string, number>) =>
@@ -160,8 +162,12 @@ export const api = {
   refreshEngines: () => req<EnginesInfo>('/api/engine/engines/refresh', post()),
   lastRequests: (sessionId: string) =>
     req<{ requests: unknown[] }>(`/api/engine/requests?session_id=${encodeURIComponent(sessionId)}`),
-  engineLoad: (model_id: string, ctx: number, vision: boolean) =>
+  /** `ctx` omitted: the model's own default context. */
+  engineLoad: (model_id: string, ctx: number | undefined, vision: boolean) =>
     req<EngineStatus>('/api/engine/load', post({ model_id, ctx, vision })),
+  /** A one-click fix for a failed load (04-inference §2.3). */
+  engineFix: (action: string, model_id: string, session_id?: string | null) =>
+    req<{ ok: boolean; changed: string }>('/api/engine/fix', post({ action, model_id, session_id: session_id || undefined })),
   engineUnload: () => req<EngineStatus>('/api/engine/unload', post()),
 
   listSessions: () => req<{ sessions: SessionSummary[] }>('/api/sessions'),

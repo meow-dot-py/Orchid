@@ -11,7 +11,7 @@ use super::stream::{stream_llm_once, StreamEnd, StreamGuard};
 use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, ResolveInput};
-use crate::inference::providers::{endpoint_for, is_cloud, load_providers, Endpoint};
+use crate::inference::providers::{endpoint_for, is_cloud, leaves_pc, load_providers, Endpoint};
 use crate::inference::Effort;
 use crate::library::ids::new_ulid;
 use crate::library::schema::ModelRef;
@@ -72,7 +72,7 @@ pub(super) fn needs_cloud_confirmation(ctx: &TurnCtx<'_>, tc: &Value) -> bool {
         return false;
     }
     let Ok(Some(target)) = get_model_by_id(ctx.paths, &target_of(tc)) else { return false };
-    if !is_cloud(&target) {
+    if !leaves_pc(ctx.paths, &target) {
         return false;
     }
     let meta = get_meta(ctx.paths, ctx.session_id).ok();
@@ -100,14 +100,14 @@ pub(super) async fn remember_cloud_confirmation(ctx: &TurnCtx<'_>, plan: &Plan) 
 fn availability(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, target: &ModelProfile) -> Result<(), String> {
     let cfg = load_config(ctx.paths).map_err(|e| e.to_string())?;
     if is_cloud(target) {
-        if cfg.offline {
+        let provider = load_providers(ctx.paths).ok().and_then(|f| f.providers.into_iter().find(|p| p.id == target.provider));
+        let Some(provider) = provider else {
+            return Err(format!("Provider '{}' is not configured.", target.provider));
+        };
+        if cfg.offline && !provider.on_this_pc {
             return Err("Offline: cloud models are off.".into());
         }
-        let has_provider = load_providers(ctx.paths).map(|f| f.providers.iter().any(|p| p.id == target.provider)).unwrap_or(false);
-        if !has_provider {
-            return Err(format!("Provider '{}' is not configured.", target.provider));
-        }
-        if !ctx.creds.has(&target.provider) {
+        if !provider.on_this_pc && !ctx.creds.has(&target.provider) {
             return Err(format!("No API key for provider '{}'.", target.provider));
         }
         return Ok(());

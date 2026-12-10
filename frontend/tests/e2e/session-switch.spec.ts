@@ -565,3 +565,60 @@ test('too big for the model: the card says why and Compact & retry recovers', as
   await page.getByRole('button', { name: 'Compact & retry' }).click();
   await expect(page.getByText('Answer to: TOOBIG question')).toBeVisible({ timeout: 30_000 });
 });
+
+// Phase 7.8 gate (04-inference §1.3, decision 0032): a provider on this PC
+// shows "Local (external)" instead of CLOUD, answers with Offline on and
+// asks no confirmation; Detect lists it as already added.
+test('a provider on this PC: Local (external) badge, works offline, Detect finds it', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'PC box chat', model_id: 'pcbox-m' } })).json();
+  expect(created.session.model.provider).toBe('pcbox');
+  await request.put('/api/config', { data: { offline: true } });
+  try {
+    await page.goto('/');
+    await page.getByText('PC box chat', { exact: true }).click();
+    await expect(page.getByText('Local (external) · PC Box')).toBeVisible();
+    await expect(page.getByText('CLOUD', { exact: true })).toHaveCount(0);
+    page.on('dialog', () => {
+      throw new Error('a native browser dialog appeared');
+    });
+    const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+    await composer.fill('question for the box');
+    await composer.press('Enter');
+    await expect(page.getByText('Cloud answer to: question for the box')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+
+    // Settings → Providers: the badge, and Detect marks the server as added.
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Providers', exact: true }).click();
+    await expect(page.getByText('Local (external)').first()).toBeVisible();
+    await page.getByRole('button', { name: 'Detect local servers' }).click();
+    await expect(page.getByText('PC Box server')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Added' })).toBeDisabled();
+  } finally {
+    await request.put('/api/config', { data: { offline: false } });
+  }
+});
+
+// Phase 7.8 gate (04-inference §2.3, decision 0033): a model that fails to
+// load says why in the chat, a fix applies, and Retry tries again.
+test('a failed load shows the diagnosis with fixes and Retry', async ({ page, request }) => {
+  await request.post('/api/sessions', { data: { title: 'Too big chat', model_id: 'e2e-big' } });
+  await page.goto('/');
+  await page.getByText('Too big chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('will this fit?');
+  await composer.press('Enter');
+  const card = page.getByTestId('engine-diagnosis');
+  await expect(card).toBeVisible({ timeout: 20_000 });
+  await expect(card.getByText('Not enough GPU memory')).toBeVisible();
+  await expect(card.getByRole('button', { name: 'Run on CPU' })).toBeVisible();
+  await card.getByRole('button', { name: 'Lower the context' }).click();
+  await expect(card.getByRole('button', { name: '✓ Lower the context' })).toBeDisabled();
+  const models = (await (await request.get('/api/models')).json()).models as Array<{ id: string; default_ctx: number }>;
+  expect(models.find((m) => m.id === 'e2e-big')!.default_ctx).toBeLessThan(32768);
+  // Retry sends the same message again (and fails again, the mock can't load).
+  await card.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByTestId('engine-diagnosis')).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(page.getByTestId('engine-diagnosis')).toHaveCount(0);
+});

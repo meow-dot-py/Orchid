@@ -3,6 +3,7 @@
 pub mod diagnostics;
 pub mod effort;
 pub mod engine;
+pub mod engine_diagnosis;
 pub mod engines;
 pub mod generation;
 pub mod anthropic;

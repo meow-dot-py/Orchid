@@ -171,3 +171,57 @@ pub(crate) async fn add_models_ep(State(state): State<AppState>, AxumPath(id): A
     let reg = save_models(&state.paths, reg).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()))?;
     Ok(Json(json!({ "models": reg.models, "added": added })))
 }
+
+#[derive(Deserialize)]
+struct LocalServer {
+    label: String,
+    port: u16,
+    #[serde(default)]
+    path: String,
+}
+
+/// Detect local servers (04-inference §1.3, decision 0032): ask each loopback
+/// port of `local-servers.json` (Profile copy, else the shipped one) for
+/// `<path>/models`. User-started,
+/// loopback only, Orchid's own ports skipped.
+pub(crate) async fn detect_local_ep(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    // A copy in Profile/ (more ports, other servers) wins over the shipped list.
+    let parse = |t: &str| serde_json::from_str::<Value>(t).ok().and_then(|d| serde_json::from_value::<Vec<LocalServer>>(d["servers"].clone()).ok());
+    let list = std::fs::read_to_string(state.paths.profile_dir().join("local-servers.json"))
+        .ok()
+        .and_then(|t| parse(&t))
+        .or_else(|| parse(&crate::profile::defaults::text("local-servers.json")))
+        .unwrap_or_default();
+    let cfg = crate::profile::config::load_config(&state.paths).unwrap_or_default();
+    let mut own = vec![cfg.port, cfg.llama_port, state.paths.llama_port(cfg.llama_port)];
+    if let Some(info) = crate::platform::instance::read_info(&state.paths.home) {
+        own.push(info.port);
+    }
+    let existing = load_providers(&state.paths).unwrap_or_default().providers;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .no_proxy()
+        .build()
+        .map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()))?;
+    let mut seen = std::collections::HashSet::new();
+    let probes = list.into_iter().filter(|s| !own.contains(&s.port) && seen.insert(s.port)).map(|s| {
+        let http = http.clone();
+        async move {
+            let base = format!("http://127.0.0.1:{}{}", s.port, s.path.trim_end_matches('/'));
+            let v: Value = http.get(format!("{base}/models")).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+            let models = v["data"].as_array().or_else(|| v["models"].as_array())?.len();
+            Some((s.label, base, models))
+        }
+    });
+    let found = futures_util::future::join_all(probes).await;
+    let norm = |u: &str| u.trim_end_matches('/').replace("://localhost", "://127.0.0.1").to_ascii_lowercase();
+    let servers: Vec<Value> = found
+        .into_iter()
+        .flatten()
+        .map(|(label, base, models)| {
+            let added = existing.iter().any(|p| norm(&p.base_url) == norm(&base));
+            json!({ "label": label, "base_url": base, "models": models, "added": added })
+        })
+        .collect();
+    Ok(Json(json!({ "servers": servers })))
+}

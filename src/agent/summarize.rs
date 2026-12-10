@@ -242,6 +242,11 @@ pub async fn auto_title(
     }
     let records = read_messages(paths, session_id).map_err(|e| e.to_string())?;
     let text: String = transcript(&records).chars().take(2000).collect();
+    // Nothing to title yet (the first turn failed before saving anything,
+    // e.g. its model could not load): don't wake the model for it.
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
     let prompt = defaults::text("prompts/title.md").replace("{transcript}", &text);
     let raw = non_streaming_llm_helper(paths, llm, &session, &prompt).await?;
     let title: String = raw

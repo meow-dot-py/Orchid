@@ -107,7 +107,7 @@ async fn engines_json(state: &AppState, refresh: bool) -> ApiResult<Json<Value>>
     let guide: Value = serde_json::from_str(&crate::profile::defaults::text("engine-guide.json")).unwrap_or(Value::Null);
     Ok(Json(json!({
         "engines": list,
-        "config": { "engine": cfg.engine, "device": cfg.engine_device },
+        "config": { "engine": cfg.engine, "device": cfg.engine_device, "fit": cfg.engine_fit },
         "selected": selected,
         "guide": guide,
     })))
@@ -119,4 +119,64 @@ pub(crate) async fn engines_ep(State(state): State<AppState>) -> ApiResult<Json<
 
 pub(crate) async fn engines_refresh_ep(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     engines_json(&state, true).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FixReq {
+    action: String,
+    model_id: String,
+    session_id: Option<String>,
+}
+
+/// One-click fixes for a failed load (04-inference §2.3, decision 0033).
+/// Each one is a lasting setting change the button names; the next load
+/// (Retry, Load) uses it.
+pub(crate) async fn engine_fix_ep(State(state): State<AppState>, Json(body): Json<FixReq>) -> ApiResult<Json<Value>> {
+    use crate::profile::config::{load_models, save_config, save_models};
+    if state.controller.busy() {
+        return Err(api_code(StatusCode::CONFLICT, "engine_busy", "A chat turn is using the engine"));
+    }
+    let io = |e: std::io::Error| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut cfg = crate::profile::config::load_config(&state.paths).map_err(io)?;
+    let mut reg = load_models(&state.paths).map_err(io)?;
+    let Some(model) = reg.models.iter_mut().find(|m| m.id == body.model_id) else {
+        return Err(api_code(StatusCode::NOT_FOUND, "not_found", format!("No model '{}'", body.model_id)));
+    };
+    let changed = match body.action.as_str() {
+        "fit" => {
+            model.gpu_layers = None;
+            model.default_cpu_moe = None;
+            cfg.engine_fit = true;
+            let label = model.label.clone();
+            save_models(&state.paths, reg).map_err(io)?;
+            save_config(&state.paths, cfg).map_err(io)?;
+            format!("{label} now loads with llama.cpp's fit: its own layer settings were cleared.")
+        }
+        "lower_context" => {
+            let st = state.engine.status();
+            let failed = if st.model_id.as_deref() == Some(model.id.as_str()) { st.ctx } else { model.default_ctx };
+            let ctx = crate::inference::engine_diagnosis::lowered_context(failed);
+            model.default_ctx = model.default_ctx.min(ctx);
+            let label = model.label.clone();
+            save_models(&state.paths, reg).map_err(io)?;
+            if let Some(sid) = body.session_id.as_deref() {
+                let lock = state.session_locks.lock_for(sid);
+                let _g = lock.lock().await;
+                if let Ok(mut meta) = crate::library::get_meta(&state.paths, sid) {
+                    if meta.model.ctx > ctx {
+                        meta.model.ctx = ctx;
+                        crate::library::save_meta(&state.paths, &mut meta).map_err(io)?;
+                    }
+                }
+            }
+            format!("{label} now uses a {}K context.", ctx / 1024)
+        }
+        "cpu" => {
+            cfg.engine_device = crate::inference::engines::CPU.to_string();
+            save_config(&state.paths, cfg).map_err(io)?;
+            "Models now run on the CPU (Settings → Engine changes it back).".to_string()
+        }
+        other => return Err(api_code(StatusCode::BAD_REQUEST, "invalid", format!("Unknown fix '{other}'"))),
+    };
+    Ok(Json(json!({ "ok": true, "changed": changed })))
 }

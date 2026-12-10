@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, ChevronUp, Paperclip, Shield, Square } from 'lucide-react';
 import { api } from '../../api/client';
+import { isOnThisPc, LocalExternalChip } from './ModelList';
 import type {
   CommandData,
   EffortLevel,
@@ -629,7 +630,9 @@ export function Composer(props: ComposerProps) {
                 onClick={() => setPopover((p) => (p === 'model' ? null : 'model'))}
                 className="h-7 px-2.5 rounded-lg hover:bg-obsidian-elevated text-xs text-obsidian-muted hover:text-obsidian-text flex items-center gap-1.5 min-w-0 shrink transition"
               >
-                {activeModelObj?.provider && activeModelObj.provider !== 'local' && (
+                {isOnThisPc(activeModelObj, props.providers) ? (
+                  <LocalExternalChip className="shrink-0" />
+                ) : activeModelObj?.provider && activeModelObj.provider !== 'local' && (
                   <span
                     title="This model runs on a cloud provider: messages and @-mentioned files leave this PC"
                     className="px-1 rounded border border-violet-400/40 bg-violet-400/10 font-mono text-[9.5px] font-semibold tracking-wide text-violet-300 shrink-0"

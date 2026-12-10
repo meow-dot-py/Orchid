@@ -65,6 +65,23 @@ async fn chat(AxumState(st): AxumState<Cloud>, headers: HeaderMap, Json(body): J
     Response::builder().header("Content-Type", "text/event-stream").body(Body::from_stream(stream)).unwrap()
 }
 
+/// A server on this PC (decision 0032): answers only when no key is sent.
+async fn pc_models(headers: HeaderMap) -> Response {
+    if !auth_of(&headers).is_empty() {
+        return (StatusCode::BAD_REQUEST, "no key expected").into_response();
+    }
+    Json(json!({ "data": [{ "id": "pc-model" }] })).into_response()
+}
+
+async fn pc_chat(st: AxumState<Cloud>, headers: HeaderMap, body: Json<Value>) -> Response {
+    if !auth_of(&headers).is_empty() {
+        return (StatusCode::BAD_REQUEST, "no key expected").into_response();
+    }
+    let mut h = HeaderMap::new();
+    h.insert("authorization", "Bearer good".parse().unwrap());
+    chat(st, h, body).await
+}
+
 struct H {
     _tmp: tempfile::TempDir,
     base: String,
@@ -83,6 +100,8 @@ impl H {
         let r = Router::new()
             .route("/v1beta/openai/models", get(models))
             .route("/v1beta/openai/chat/completions", post(chat))
+            .route("/pc/v1/models", get(pc_models))
+            .route("/pc/v1/chat/completions", post(pc_chat))
             .with_state(cloud.clone());
         tokio::spawn(async move { axum::serve(l, r).await.ok() });
 
@@ -245,4 +264,68 @@ async fn test_cloud_provider_flow() {
     h.put("/providers", json!({ "providers": [] })).await;
     let (_, v) = h.put("/providers", json!({ "providers": [{ "id": "gem", "kind": "gemini", "label": "Gem", "base_url": h.cloud_base }] })).await;
     assert_eq!(v["providers"][0]["has_key"], false);
+}
+
+/// Phase 7.8 gate (04-inference §1.3, decision 0032): a provider that runs
+/// on this PC needs no key, works with Offline on, asks no confirmation, is
+/// refused on a non-loopback URL, and Detect finds it.
+#[tokio::test]
+async fn test_provider_on_this_pc() {
+    let h = H::new().await;
+    let pc_base = h.cloud_base.replace("/v1beta/openai", "/pc/v1");
+
+    // Only a loopback address can be "on this PC".
+    let (st, v) = h
+        .put("/providers", json!({ "providers": [{ "id": "far", "kind": "openai", "label": "Far", "base_url": "https://api.example.com/v1", "on_this_pc": true }] }))
+        .await;
+    assert_eq!(st, 400, "{v}");
+    for url in ["http://localhost:1234/v1", "http://[::1]:1234/v1", "http://127.0.0.2:1/v1"] {
+        let (st, v) = h.put("/providers", json!({ "providers": [{ "id": "near", "kind": "openai", "label": "Near", "base_url": url, "on_this_pc": true }] })).await;
+        assert_eq!(st, 200, "{url}: {v}");
+    }
+
+    let (st, v) = h.put("/providers", json!({ "providers": [{ "id": "pc", "kind": "openai", "label": "PC Box", "base_url": pc_base, "on_this_pc": true }] })).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["providers"][0]["on_this_pc"], true);
+    assert_eq!(v["providers"][0]["has_key"], false);
+
+    // No key: test and fetch still work (and send none).
+    let (_, v) = h.post("/providers/pc/test", json!({})).await;
+    assert_eq!(v["ok"], true, "{v}");
+    let (st, v) = h.post("/providers/pc/models", json!({ "remote_models": ["pc-model"] })).await;
+    assert_eq!(st, 200, "{v}");
+    let model_id = v["added"][0].as_str().unwrap().to_string();
+
+    // Offline on: the provider still answers, with no confirmation asked.
+    let (st, v) = h.put("/config", json!({ "offline": true, "confirm_cloud": true })).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, created) = h.post("/sessions", json!({ "title": "pc chat", "model_id": model_id })).await;
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    // (pc_chat answers 400 when a key is sent, so "done" also proves none was.)
+    assert!(!h.cloud.seen.lock().unwrap().is_empty());
+
+    // Unmarked, the same address is treated as a cloud provider again.
+    let (st, _) = h.put("/providers", json!({ "providers": [{ "id": "pc", "kind": "openai", "label": "PC Box", "base_url": pc_base }] })).await;
+    assert_eq!(st, 200);
+    let (st, v) = h.post(&format!("/sessions/{sid}/turns"), json!({ "text": "again", "mentions": [] })).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["error"]["code"], "offline");
+
+    // Detect: a Profile copy of local-servers.json points at the mock; the
+    // provider with that URL shows as added.
+    let port: u16 = url::Url::parse(&pc_base).unwrap().port().unwrap();
+    std::fs::write(
+        h.paths.profile_dir().join("local-servers.json"),
+        json!({ "servers": [{ "label": "Mock server", "port": port, "path": "/pc/v1" }, { "label": "Nobody", "port": 1, "path": "/v1" }] }).to_string(),
+    )
+    .unwrap();
+    let (st, v) = h.post("/providers/detect", json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let servers = v["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1, "{v}");
+    assert_eq!(servers[0]["label"], "Mock server");
+    assert_eq!(servers[0]["models"], 1);
+    assert_eq!(servers[0]["added"], true);
 }

@@ -232,8 +232,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             if let Err(err) = ctx.engine.ensure_loaded(paths, &model.id, ctx_len, vision_on, Some(&stop)).await {
                 if stop.is_cancelled() {
                     let _ = ctx.engine.unload().await;
+                    return Err(err.into());
                 }
-                return Err(err.into());
+                // A load that failed says why, with fixes (04 §2.3).
+                return Err(ProviderError::new("engine", err));
             }
             load_ms = Some(t0.elapsed().as_millis() as u64);
             ctx.send("engine.status", json!(ctx.engine.status())).await;
@@ -604,6 +606,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
     let changed: Vec<Value> = changes.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect();
     let mut finished = json!({ "stop_reason": stop_reason, "message_id": null, "error": error, "error_code": error_code, "changes": changed });
+    if error_code == Some("engine") {
+        finished["diagnosis"] = json!(ctx.engine.status().diagnosis);
+        finished["model_id"] = json!(model.id);
+    }
     // Saved even when it failed with no output, so the error survives a
     // reload; history rebuild skips that pair (05 §1 item 7).
     if user_saved {

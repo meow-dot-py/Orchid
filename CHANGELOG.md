@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**New**
+- **Servers on this PC as providers:** Ollama, LM Studio, another `llama-server` and the like. Mark a provider *Runs on this PC* (loopback addresses only): no key needed, no cloud confirmation, keeps working with Offline on, shown as *Local (external)*. **Detect local servers** in Settings → Providers finds them.
+- **Models fit your GPU by default:** with a llama.cpp build that has `--fit`, a model without its own GPU layers setting loads with as many layers on the GPU as fit, the rest on the CPU, instead of overflowing into shared memory. Settings → Engine → *Fit models to memory*; Settings → Models → *GPU layers* pins it per model.
+- **A model that fails to load says why:** not enough GPU memory, an engine too old for the model, missing engine files, a damaged model file. Each comes with one-click fixes (*Let llama.cpp fit it*, *Lower the context*, *Run on CPU*, *Update the engine*) and **Retry**, in the chat and in Settings → Engine.
+
+**Fixed**
+- A first message whose model failed to load no longer wakes the model again for an auto-title.
+
 ## 0.1.1 — 2026-12-10
 
 Hardening from a day of real use with local models (Qwen3.5 9B, Inkling 2 Mini), plus Claude.

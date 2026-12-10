@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cloud, Minus, PanelLeft, PanelRight, Power, Square, WifiOff, X } from 'lucide-react';
+import { Cloud, Cpu, Minus, PanelLeft, PanelRight, Power, Square, WifiOff, X } from 'lucide-react';
 import type { EngineStatus } from '../../api/types';
 import { OrchidIcon } from '../../ui/OrchidIcon';
 
@@ -8,6 +8,8 @@ interface TopBarProps {
   engine: EngineStatus;
   /** Label of the cloud provider serving the current chat, if any. */
   cloudLabel: string | null;
+  /** The provider runs on this PC: "Local (external)" instead of Cloud. */
+  cloudOnThisPc?: boolean;
   offline: boolean;
   onToggleSidebar: () => void;
   onToggleDrawer: () => void;
@@ -18,6 +20,7 @@ export function TopBar({
   sessionTitle,
   engine,
   cloudLabel,
+  cloudOnThisPc = false,
   offline,
   onToggleSidebar,
   onToggleDrawer,
@@ -113,15 +116,22 @@ export function TopBar({
           className="flex items-center rounded-md bg-obsidian-bg border border-obsidian-border overflow-hidden"
           title={
             cloud
-              ? `This chat runs on ${cloudLabel}`
+              ? `This chat runs on ${cloudLabel}${cloudOnThisPc ? ', another program on this PC' : ''}`
               : engine.error || (engine.model_label ? `${engine.model_label} (-c ${engine.ctx})` : '0 GB VRAM')
           }
         >
           {cloud ? (
-            <div className="flex items-center gap-1.5 px-2 h-7 font-mono text-[11px] text-violet-400">
-              <Cloud className="w-3 h-3" />
-              <span>Cloud · {cloudLabel}</span>
-            </div>
+            cloudOnThisPc ? (
+              <div className="flex items-center gap-1.5 px-2 h-7 font-mono text-[11px] text-orchid-emerald">
+                <Cpu className="w-3 h-3" />
+                <span>Local (external) · {cloudLabel}</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 px-2 h-7 font-mono text-[11px] text-violet-400">
+                <Cloud className="w-3 h-3" />
+                <span>Cloud · {cloudLabel}</span>
+              </div>
+            )
           ) : (
             <div className={`flex items-center gap-1.5 px-2 h-7 font-mono text-[11px] ${pillColor}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />

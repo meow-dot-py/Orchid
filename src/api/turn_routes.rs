@@ -8,7 +8,7 @@ use crate::agent::{auto_title, stream_chat_turn, EmitFn, TurnCtx, TurnMode};
 use crate::events::Event as BusEvent;
 use crate::library::ids::new_ulid;
 use crate::library::{get_meta, update_meta};
-use crate::inference::providers::{is_cloud, load_providers};
+use crate::inference::providers::{is_cloud, leaves_pc, load_providers};
 use crate::profile::config::{get_model_by_id, load_config};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -51,7 +51,8 @@ pub(crate) async fn start_turn_ep(
     let model_id = if meta.model.model_id.is_empty() { cfg.default_model_id.clone() } else { meta.model.model_id.clone() };
     let model = get_model_by_id(&state.paths, &model_id).ok().flatten();
     let cloud = model.as_ref().is_some_and(is_cloud);
-    if cloud {
+    // A provider on this PC needs no confirmation and works offline (0032).
+    if model.as_ref().is_some_and(|m| leaves_pc(&state.paths, m)) {
         if cfg.offline {
             return Err(api_code(StatusCode::CONFLICT, "offline", "Offline: cloud models are off. Switch model or go online."));
         }

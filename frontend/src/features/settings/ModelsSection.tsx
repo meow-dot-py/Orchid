@@ -185,7 +185,7 @@ export function ModelsSection({
           ) : (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <ModelBadges m={current} loaded={current.id === loadedModelId} />
+                <ModelBadges m={current} loaded={current.id === loadedModelId} providers={providers} />
                 <button
                   type="button"
                   title="Remove from the list (files stay on disk)"
@@ -236,6 +236,9 @@ export function ModelsSection({
                         <input type="number" className={inputCls} value={current.default_cpu_moe ?? ''} onChange={(e) => update({ default_cpu_moe: e.target.value === '' ? null : Number(e.target.value) })} />
                       </Field>
                     )}
+                    <Field label="GPU layers" hint="Empty: llama.cpp fits the model to memory">
+                      <input type="number" min={0} placeholder="auto" className={inputCls} value={current.gpu_layers ?? ''} onChange={(e) => update({ gpu_layers: e.target.value === '' ? null : Number(e.target.value) })} />
+                    </Field>
                     <Field label="KV cache">
                       <select className={inputCls} value={current.kv_quant || ''} onChange={(e) => update({ kv_quant: e.target.value || null })}>
                         <option value="">f16 (default)</option>

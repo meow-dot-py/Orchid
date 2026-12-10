@@ -21,6 +21,7 @@ import type {
   EditionInfo,
 } from './api/types';
 import { ChatStream } from './features/chat/ChatStream';
+import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
 import { Composer } from './features/composer/Composer';
 import { ArtifactsDrawer } from './features/panels/ArtifactsDrawer';
 import { SettingsModal, type SettingsTab } from './features/settings/SettingsModal';
@@ -108,6 +109,12 @@ export default function App() {
     const m = models.find((x) => x.id === id);
     if (!m || !m.provider || m.provider === 'local') return null;
     return providers.find((p) => p.id === m.provider)?.label || m.provider;
+  }, [activeSession?.model_id, drafts.modelId, models, providers]);
+  /** The chat's provider runs on this PC (decision 0032). */
+  const cloudOnThisPc = useMemo(() => {
+    const id = activeSession?.model_id || drafts.modelId;
+    const m = models.find((x) => x.id === id);
+    return Boolean(m && providers.find((p) => p.id === m.provider)?.on_this_pc);
   }, [activeSession?.model_id, drafts.modelId, models, providers]);
 
   const chat = useChatTurn({
@@ -498,6 +505,7 @@ export default function App() {
         sessionTitle={activeSession ? activeSession.title : sessionDefaults?.title || ''}
         engine={engine}
         cloudLabel={cloudLabel}
+        cloudOnThisPc={cloudOnThisPc}
         offline={Boolean(config?.offline)}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
@@ -602,6 +610,26 @@ export default function App() {
             }}
             onToast={showToast}
           />
+
+          {chat.loadFailure && (
+            <div className="px-4 pb-2">
+              <div className="max-w-3xl mx-auto">
+                <EngineDiagnosisCard
+                  diagnosis={chat.loadFailure.diagnosis}
+                  error={chat.loadFailure.error}
+                  modelId={chat.loadFailure.modelId}
+                  sessionId={chat.loadFailure.sessionId}
+                  onRetry={() => void chat.retryLoadFailure()}
+                  onDismiss={chat.dismissLoadFailure}
+                  onOpenEngine={() => {
+                    setSettingsTab('engine');
+                    setSettingsOpen(true);
+                  }}
+                  onToast={showToast}
+                />
+              </div>
+            </div>
+          )}
 
           <Composer
             isEmptyState={isEmptyState}

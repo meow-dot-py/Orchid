@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Why one launch attempt ended without a ready engine.
 enum LoadFail {
-    /// The process exited before `/health`: retryable once without KV quant.
-    Exited(String),
+    /// The process exited before `/health` (message, exit code): retryable
+    /// once without KV quant.
+    Exited(String, i64),
     Cancelled,
     Other(String),
 }
@@ -57,6 +58,10 @@ pub struct EngineStatus {
     pub device: Option<String>,
     /// What the load changed on its own, e.g. KV quantization dropped.
     pub notice: Option<String>,
+    /// How the layers were placed: `fit`, `layers` or `cpu` (04 §2.2).
+    pub placement: Option<String>,
+    /// Why the load failed or the engine exited, with fixes (04 §2.3).
+    pub diagnosis: Option<crate::inference::engine_diagnosis::Diagnosis>,
 }
 
 impl Default for EngineStatus {
@@ -72,7 +77,48 @@ impl Default for EngineStatus {
             engine: None,
             device: None,
             notice: None,
+            placement: None,
+            diagnosis: None,
         }
+    }
+}
+
+/// How a load places the model's layers (04-inference §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    /// llama.cpp's `--fit` planner: as many layers as fit in free memory.
+    Fit,
+    /// A fixed `-ngl` (the model's `gpu_layers`, or 99).
+    Layers,
+    /// `-ngl 0`: the user chose the CPU.
+    Cpu,
+}
+
+impl Placement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Placement::Fit => "fit",
+            Placement::Layers => "layers",
+            Placement::Cpu => "cpu",
+        }
+    }
+}
+
+/// Flags in `extra_args` that set the layers or the planner themselves.
+fn pins_layers(extra: &[String]) -> bool {
+    extra.iter().any(|a| matches!(a.as_str(), "-ngl" | "--n-gpu-layers" | "--gpu-layers" | "-fit" | "--fit"))
+}
+
+/// Fit when the engine can, the user leaves it on, and nothing pins the
+/// layers: the model's `gpu_layers`, a tier override or `extra_args`.
+pub fn placement(model: &ModelProfile, cfg: &AppConfig, sel: &Selection, overrides: Option<&HardwareTierOverrides>) -> Placement {
+    if sel.cpu {
+        Placement::Cpu
+    } else if sel.fit && cfg.engine_fit && model.gpu_layers.is_none() && overrides.and_then(|o| o.ngl).is_none() && !pins_layers(&model.extra_args) {
+        Placement::Fit
+    } else {
+        Placement::Layers
     }
 }
 
@@ -95,7 +141,7 @@ pub fn build_llama_args(
     let exe = &plan.sel.exe;
     let gguf = paths.resolve_project_path(&model.gguf_path);
     let target_ctx = overrides.and_then(|o| o.ctx).unwrap_or(ctx).max(1024);
-    let ngl = if plan.sel.cpu { 0 } else { overrides.and_then(|o| o.ngl).unwrap_or(99) };
+    let place = placement(model, cfg, plan.sel, overrides);
 
     let mut args = vec![
         exe.to_string_lossy().to_string(),
@@ -105,8 +151,6 @@ pub fn build_llama_args(
         cfg.llama_port.to_string(),
         "-m".to_string(),
         gguf.to_string_lossy().to_string(),
-        "-ngl".to_string(),
-        ngl.to_string(),
         "-c".to_string(),
         target_ctx.to_string(),
         "-fa".to_string(),
@@ -115,6 +159,22 @@ pub fn build_llama_args(
         "--reasoning-format".to_string(),
         "auto".to_string(),
     ];
+
+    match place {
+        Placement::Fit => args.extend(["--fit".to_string(), "on".to_string()]),
+        Placement::Cpu => args.extend(["-ngl".to_string(), "0".to_string()]),
+        Placement::Layers => {
+            if !pins_layers(&model.extra_args) {
+                let ngl = overrides.and_then(|o| o.ngl).or(model.gpu_layers).unwrap_or(99);
+                args.extend(["-ngl".to_string(), ngl.to_string()]);
+            }
+            // A build that knows `--fit` would otherwise still adjust what
+            // Orchid left unset.
+            if plan.sel.fit && !pins_layers(&model.extra_args) {
+                args.extend(["--fit".to_string(), "off".to_string()]);
+            }
+        }
+    }
 
     if let Some(dev) = &plan.sel.device {
         args.push("--device".to_string());
@@ -193,6 +253,10 @@ struct EngineInner {
     engine: Option<String>,
     device: Option<String>,
     notice: Option<String>,
+    placement: Option<Placement>,
+    /// The running engine understands `--fit`.
+    fit_supported: bool,
+    diagnosis: Option<crate::inference::engine_diagnosis::Diagnosis>,
     logs: VecDeque<String>,
     child: Option<Child>,
     job: Option<WindowsJobObject>,
@@ -216,6 +280,9 @@ impl Default for EngineInner {
             engine: None,
             device: None,
             notice: None,
+            placement: None,
+            fit_supported: false,
+            diagnosis: None,
             logs: VecDeque::new(),
             child: None,
             job: None,
@@ -286,6 +353,8 @@ impl LlamaEngine {
             engine: g.engine.clone(),
             device: g.device.clone(),
             notice: g.notice.clone(),
+            placement: g.placement.map(|p| p.as_str().to_string()),
+            diagnosis: if g.state == EngineState::Error { g.diagnosis.clone() } else { None },
         }
     }
 
@@ -320,6 +389,8 @@ impl LlamaEngine {
         g.state = EngineState::Error;
         g.loaded_at = None;
         g.error = Some(msg.clone());
+        let (fit, ctx) = (g.fit_supported, g.ctx);
+        Self::diagnose_locked(g, Some(exit_code as i64), fit, ctx);
         if g.logs.len() >= g.log_cap {
             g.logs.pop_front();
         }
@@ -479,6 +550,9 @@ impl LlamaEngine {
             g.engine = Some(sel.engine.clone());
             g.device = if sel.cpu { Some(engines::CPU.to_string()) } else { sel.device.clone() };
             g.notice = None;
+            g.placement = Some(placement(&model, &cfg, &sel, None));
+            g.fit_supported = sel.fit;
+            g.diagnosis = None;
         }
 
         let has_kv = model.kv_quant.as_ref().is_some_and(|k| !k.is_empty());
@@ -488,7 +562,7 @@ impl LlamaEngine {
             match self.spawn_and_wait(paths, &cfg, &cmd_args, target_ctx, cancel).await {
                 Ok(()) => return Ok(self.status()),
                 // Some backends reject a quantized KV cache: once, without it.
-                Err(LoadFail::Exited(msg)) if attempt == 0 && has_kv => {
+                Err(LoadFail::Exited(msg, _)) if attempt == 0 && has_kv => {
                     let q = model.kv_quant.clone().unwrap_or_default();
                     self.append_log(&format!("[orchid] Load failed with -ctk/-ctv {q}; retrying without KV cache quantization."));
                     let mut g = self.inner.lock().unwrap();
@@ -504,7 +578,12 @@ impl LlamaEngine {
                     g.loaded_at = None;
                     return Err("Stopped by user".to_string());
                 }
-                Err(LoadFail::Exited(msg)) | Err(LoadFail::Other(msg)) => return Err(self.fail(msg)),
+                Err(LoadFail::Exited(msg, code)) => {
+                    let msg = self.fail(msg);
+                    self.diagnose(Some(code), &sel, target_ctx);
+                    return Err(msg);
+                }
+                Err(LoadFail::Other(msg)) => return Err(self.fail(msg)),
             }
         }
         Err(self.fail("llama-server failed to load".into()))
@@ -523,6 +602,25 @@ impl LlamaEngine {
             // Can't tell: keep what runs.
             _ => true,
         }
+    }
+
+    /// Match the log of the last launch against the known causes (04 §2.3)
+    /// and keep the diagnosis on the status.
+    fn diagnose(&self, exit_code: Option<i64>, sel: &Selection, ctx: u32) {
+        let mut g = self.inner.lock().unwrap();
+        Self::diagnose_locked(&mut g, exit_code, sel.fit, ctx);
+    }
+
+    fn diagnose_locked(g: &mut EngineInner, exit_code: Option<i64>, fit_supported: bool, ctx: u32) {
+        let start = g.logs.iter().rposition(|l| l.starts_with("[orchid] Spawning")).unwrap_or(0);
+        let launch: Vec<String> = g.logs.iter().skip(start).cloned().collect();
+        let attempt = crate::inference::engine_diagnosis::Attempt {
+            fit_supported,
+            used_fit: g.placement == Some(Placement::Fit),
+            on_cpu: g.placement == Some(Placement::Cpu),
+            ctx,
+        };
+        g.diagnosis = crate::inference::engine_diagnosis::diagnose(&launch, exit_code, attempt);
     }
 
     /// Mark the engine as failed with `msg` and hand `msg` back.
@@ -661,7 +759,7 @@ impl LlamaEngine {
                     .collect();
                 let msg = format!("llama-server exited ({code}): {}", tail.join("\n"));
                 self.stop_process().await;
-                return Err(LoadFail::Exited(msg));
+                return Err(LoadFail::Exited(msg, code as i64));
             }
 
             if let Ok(resp) = self.http.get(&health_url).send().await {

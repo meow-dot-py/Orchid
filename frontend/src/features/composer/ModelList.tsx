@@ -25,21 +25,42 @@ export function isCloudModel(m: ModelProfile) {
   return Boolean(m.provider && m.provider !== 'local');
 }
 
+/** Served by a provider marked "runs on this PC" (decision 0032): nothing
+ *  leaves the machine, so no CLOUD chip, no key needed, works offline. */
+export function isOnThisPc(m: ModelProfile | null | undefined, providers: ProviderInfo[]) {
+  return Boolean(m && isCloudModel(m) && providers.find((p) => p.id === m.provider)?.on_this_pc);
+}
+
 /** Why a model cannot be used right now, or null. */
 export function unavailableReason(m: ModelProfile, providers: ProviderInfo[], offline: boolean): string | null {
   if (!isCloudModel(m)) return null;
-  if (offline) return 'Offline';
   const p = providers.find((x) => x.id === m.provider);
   if (!p) return 'Provider not configured';
+  if (p.on_this_pc) return null;
+  if (offline) return 'Offline';
   if (!p.has_key) return 'No API key';
   return null;
 }
 
-export function ModelBadges({ m, loaded }: { m: ModelProfile; loaded: boolean }) {
+/** The "Local (external)" chip for a model served by a provider on this PC. */
+export function LocalExternalChip({ className = '' }: { className?: string }) {
+  return (
+    <span
+      title="Served by another program on this PC: nothing leaves the machine"
+      className={`px-1 rounded border border-orchid-emerald/40 text-orchid-emerald font-mono text-[9.5px] ${className}`}
+    >
+      Local (external)
+    </span>
+  );
+}
+
+export function ModelBadges({ m, loaded, providers = [] }: { m: ModelProfile; loaded: boolean; providers?: ProviderInfo[] }) {
   const cloud = isCloudModel(m);
   return (
     <span className="flex items-center gap-1 font-mono text-[9.5px] text-obsidian-muted">
-      {cloud ? (
+      {isOnThisPc(m, providers) ? (
+        <LocalExternalChip />
+      ) : cloud ? (
         <span className="px-1 rounded border border-violet-400/40 text-violet-300">CLOUD</span>
       ) : (
         <span className="px-1 rounded border border-obsidian-border">{m.type === 'moe' ? 'MoE' : 'local'}</span>
@@ -163,7 +184,7 @@ export function ModelList({
                       <span className="text-xs font-medium text-obsidian-text truncate">{m.label}</span>
                       {reason && <span className="font-mono text-[10px] text-orchid-amber shrink-0">{reason}</span>}
                     </div>
-                    <ModelBadges m={m} loaded={m.id === loadedModelId} />
+                    <ModelBadges m={m} loaded={m.id === loadedModelId} providers={providers} />
                   </button>
                 );
               })}

@@ -74,6 +74,17 @@ export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppCo
             </select>
           </label>
         </div>
+        {engines.some((e) => e.fit) && (
+          <label className="flex items-start gap-2 text-obsidian-muted">
+            <input type="checkbox" aria-label="Fit models to memory" checked={config.engine_fit} onChange={(e) => void save({ engine_fit: e.target.checked })} className="mt-0.5" />
+            <span>
+              <span className="text-obsidian-text">Fit models to memory</span>
+              <span className="block text-[11px]">
+                llama.cpp puts as many layers on the GPU as fit and keeps the rest on the CPU. A model with its own GPU layers setting keeps it.
+              </span>
+            </span>
+          </label>
+        )}
         {info?.selected.error ? (
           <div className="text-[11.5px] text-orchid-amber">{info.selected.error}</div>
         ) : info?.selected.engine ? (
@@ -95,7 +106,7 @@ export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppCo
           ))}
         </div>
         {info?.guide && (
-          <details className="group pt-1 border-t border-obsidian-border">
+          <details id="engine-download-guide" className="group pt-1 border-t border-obsidian-border">
             <summary className="flex items-center gap-1 cursor-pointer list-none text-obsidian-text select-none">
               <ChevronRight className="w-3 h-3 transition-transform group-open:rotate-90" /> Which download?
             </summary>

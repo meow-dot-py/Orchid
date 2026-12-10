@@ -165,6 +165,9 @@ pub struct AppConfig {
     pub engine: String,
     /// Device ID (`Vulkan0`, `CUDA0`, …), `cpu`, or `auto`.
     pub engine_device: String,
+    /// Let llama.cpp fit models to memory (`--fit`) when the engine supports
+    /// it and the model pins no layers (04-inference §2.2, decision 0033).
+    pub engine_fit: bool,
     /// Backends in order, for ties in `auto`.
     pub engine_preference: Vec<String>,
     pub models_dir: String,

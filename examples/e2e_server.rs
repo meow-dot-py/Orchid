@@ -224,6 +224,16 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
 }
 
 /// A mock OpenAI-compatible cloud provider: only the key `good` works.
+/// A server on this PC: no key is sent, and none is needed.
+async fn pcbox_chat(headers: axum::http::HeaderMap, body: Json<Value>) -> Response {
+    if headers.contains_key("authorization") {
+        return Response::builder().status(400).body(Body::from("no key expected")).unwrap();
+    }
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("authorization", "Bearer good".parse().unwrap());
+    cloud_chat(h, body).await
+}
+
 async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer good") {
         return Response::builder().status(401).body(Body::from("bad key")).unwrap();
@@ -278,6 +288,16 @@ async fn main() {
   Vulkan0: Mock GPU (8192 MiB, 6144 MiB free)");
         return;
     }
+    if args.iter().any(|a| a == "--help") {
+        println!("-fit,  --fit [on|off]                   whether to adjust unset arguments to fit in device memory");
+        return;
+    }
+    // A model whose extra_args carry `--e2e-crash-with <text>` fails to load
+    // with that log line (04 §2.3, the diagnosis card).
+    if let Some(i) = args.iter().position(|a| a == "--e2e-crash-with") {
+        eprintln!("{}", args.get(i + 1).cloned().unwrap_or_default());
+        std::process::exit(1);
+    }
     // Spawned by the engine as "llama-server": listen on the port the engine
     // chose (decision 0030) and relay to the mock, which answers HTTP.
     if let Some(i) = args.iter().position(|a| a == "--fake-forward-to") {
@@ -298,6 +318,13 @@ async fn main() {
         .route("/v1/chat/completions", post(mock_chat))
         .route("/cloud/v1/chat/completions", post(cloud_chat));
     tokio::spawn(async move { axum::serve(llama, mock).await.ok() });
+    // "A server on this PC" on its own port: Detect skips Orchid's own ports.
+    let pcbox = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pcbox_port = pcbox.local_addr().unwrap().port();
+    let pcbox_routes = Router::new()
+        .route("/pcbox/v1/chat/completions", post(pcbox_chat))
+        .route("/pcbox/v1/models", get(|| async { Json(json!({ "data": [{ "id": "m" }] })) }));
+    tokio::spawn(async move { axum::serve(pcbox, pcbox_routes).await.ok() });
 
     // Demo mode shows a realistic model id in the answer footer.
     let local_id = if demo() { "qwen3.5-9b" } else { "e2e" };
@@ -331,6 +358,21 @@ async fn main() {
                 remote_model: Some("m".into()),
                 default_ctx: 1_048_576,
                 ..ModelProfile::default()
+            }, ModelProfile {
+                id: "pcbox-m".into(),
+                label: "PC Box Model".into(),
+                provider: "pcbox".into(),
+                remote_model: Some("m".into()),
+                default_ctx: 32_768,
+                ..ModelProfile::default()
+            }, ModelProfile {
+                // Fails to load like a model too big for the GPU (04 §2.3).
+                id: "e2e-big".into(),
+                label: "E2E Too Big".into(),
+                gguf_path: "e2e.gguf".into(),
+                default_ctx: 32_768,
+                extra_args: vec!["--e2e-crash-with".into(), "ggml_vulkan: Device memory allocation of size 1 failed. ErrorOutOfDeviceMemory".into()],
+                ..ModelProfile::default()
             }],
         },
     )
@@ -356,8 +398,25 @@ async fn main() {
                 label: if demo() { "Gemini".into() } else { "Mock Cloud".into() },
                 base_url: format!("http://127.0.0.1:{llama_port}/cloud/v1"),
                 default_headers: Default::default(),
+                on_this_pc: false,
+            }, ProviderConfig {
+                // A server on this PC (decision 0032): no key, works offline.
+                id: "pcbox".into(),
+                kind: "openai".into(),
+                label: "PC Box".into(),
+                base_url: format!("http://127.0.0.1:{pcbox_port}/pcbox/v1"),
+                default_headers: Default::default(),
+                on_this_pc: true,
             }],
         },
+    )
+    .unwrap();
+    // Detect local servers asks only this mock (a Profile copy of the list
+    // wins over the shipped ports, 04 §1.3).
+    std::fs::create_dir_all(paths.profile_dir()).unwrap();
+    std::fs::write(
+        paths.profile_dir().join("local-servers.json"),
+        json!({ "servers": [{ "label": "PC Box server", "port": pcbox_port, "path": "/pcbox/v1" }] }).to_string(),
     )
     .unwrap();
     let creds = CredentialStore::new(true);

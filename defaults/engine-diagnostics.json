@@ -1,0 +1,34 @@
+{
+  "_comment": "Why a llama-server load failed or the engine exited (spec 04-inference §2.3, decision 0033). The first entry whose patterns (case-insensitive substrings of the log since the launch) or exit_codes match wins. fixes: fit, lower_context, cpu, update_engine; a fix that can't help this load is left out (fit when it already used fit, lower_context at 4096, cpu on the CPU).",
+  "causes": [
+    {
+      "id": "missing_libraries",
+      "title": "The engine is missing files",
+      "message": "llama-server couldn't start because a library it needs is missing, such as the GPU runtime or the Visual C++ runtime. Download the full release zip for your GPU again, or run on the CPU.",
+      "patterns": ["error while loading shared libraries", "cannot open shared object file", "library not loaded", "the code execution cannot proceed"],
+      "exit_codes": [-1073741515, 3221225781],
+      "fixes": ["cpu", "update_engine"]
+    },
+    {
+      "id": "old_engine",
+      "title": "This engine is too old for the model",
+      "message": "This llama.cpp build doesn't know the model's architecture. Download a newer release into the engine folder (Settings → Engine → Which download?).",
+      "patterns": ["unknown model architecture", "unknown architecture"],
+      "fixes": ["update_engine"]
+    },
+    {
+      "id": "damaged_model",
+      "title": "The model file is damaged",
+      "message": "The .gguf file is incomplete or damaged; an interrupted download is the usual cause. Download it again.",
+      "patterns": ["invalid magic", "failed to read magic", "not within the file bounds", "failed to read tensor", "invalid gguf"],
+      "fixes": []
+    },
+    {
+      "id": "out_of_memory",
+      "title": "Not enough GPU memory",
+      "message": "The model and its context don't fit in the GPU's free memory. Let llama.cpp keep some layers on the CPU, use a smaller context, or run on the CPU.",
+      "patterns": ["erroroutofdevicememory", "out of memory", "failed to allocate", "unable to allocate", "cudamalloc failed", "not enough memory"],
+      "fixes": ["fit", "lower_context", "cpu"]
+    }
+  ]
+}

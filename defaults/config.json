@@ -5,6 +5,7 @@
   "llama_server_path": "",
   "engine": "auto",
   "engine_device": "auto",
+  "engine_fit": true,
   "engine_preference": [
     "CUDA",
     "ROCm",

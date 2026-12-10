@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
 import { withFileRetry } from '../ui/retry';
-import type { ChatMessage, MentionItem, SessionDetail, SessionFileInfo, SessionSummary } from '../api/types';
+import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo, SessionSummary } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
 import { confirmDialog } from '../ui/dialog';
@@ -30,6 +30,18 @@ export interface QueuedMessage {
   id: string;
   text: string;
   mentions: string[];
+}
+
+/** A turn that could not load its local model (04-inference §2.3): the
+ *  card offers the diagnosis' fixes, then Retry sends the same message. */
+export interface LoadFailure {
+  sessionId: string;
+  modelId: string;
+  error: string;
+  diagnosis: EngineDiagnosis | null;
+  text: string;
+  mentions: string[];
+  mode?: TurnMode;
 }
 
 interface LiveTurn {
@@ -70,6 +82,9 @@ export function useChatTurn({
   const liveRef = useRef<LiveTurn | null>(null);
   liveRef.current = live;
   const sending = useRef(false);
+  const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
+  /** What the last turn start sent, for Retry after a failed load. */
+  const lastSent = useRef<{ sessionId: string; text: string; mentions: string[]; mode?: TurnMode } | null>(null);
 
   const refreshSessions = useCallback(() => {
     api.listSessions().then((r) => setSessions(r.sessions)).catch(() => {});
@@ -101,7 +116,18 @@ export function useChatTurn({
               : prev
           );
         }
-        if (ev.data.error && ev.data.stop_reason !== 'user') showToast(String(ev.data.error));
+        if (ev.data.error_code === 'engine') {
+          const last = lastSent.current?.sessionId === cur.sessionId ? lastSent.current : null;
+          setLoadFailure({
+            sessionId: cur.sessionId,
+            modelId: String(ev.data.model_id || ''),
+            error: String(ev.data.error || ''),
+            diagnosis: (ev.data.diagnosis as EngineDiagnosis | null) ?? null,
+            text: last?.text ?? '',
+            mentions: last?.mentions ?? [],
+            mode: last?.mode,
+          });
+        } else if (ev.data.error && ev.data.stop_reason !== 'user') showToast(String(ev.data.error));
         setLive(null);
         // The next queued message starts before React re-renders: the ref
         // must already say no turn is running.
@@ -172,6 +198,8 @@ export function useChatTurn({
   /** Start a turn; the first cloud send of a session asks before anything
    *  leaves the machine (spec 04 §1.1, decision 0014). */
   const startTurnConfirmingCloud = async (id: string, text: string, ments: string[], mode?: TurnMode) => {
+    lastSent.current = { sessionId: id, text, mentions: ments, mode };
+    setLoadFailure(null);
     try {
       return await api.startTurn(id, text, ments, mode);
     } catch (err) {
@@ -380,7 +408,29 @@ export function useChatTurn({
     await api.approveTool(turnId, approvalId, approved);
   };
 
+  /** Send the turn whose model failed to load again (after a fix). */
+  const retryLoadFailure = async () => {
+    const f = loadFailure;
+    if (!f) return;
+    setLoadFailure(null);
+    if (!f.mode || f.mode === 'normal') {
+      await startOnRef.current(f.sessionId, f.text, f.mentions);
+      return;
+    }
+    try {
+      setLive({ sessionId: f.sessionId, turnId: null, draft: emptyDraft('pending'), startedAt: null, status: null });
+      const { turn_id } = await startTurnConfirmingCloud(f.sessionId, f.text, f.mentions, f.mode);
+      setLive((prev) => (prev && prev.sessionId === f.sessionId ? { ...prev, turnId: turn_id } : prev));
+    } catch (err) {
+      setLive(null);
+      showToast(String(err instanceof Error ? err.message : err));
+    }
+  };
+
   return {
+    loadFailure: loadFailure && activeSession && loadFailure.sessionId === activeSession.id ? loadFailure : null,
+    retryLoadFailure,
+    dismissLoadFailure: () => setLoadFailure(null),
     turnSession: live?.sessionId ?? null,
     streamingActive: live !== null,
     streamingMsg: live?.draft ?? null,

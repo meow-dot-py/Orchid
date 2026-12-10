@@ -4,8 +4,12 @@ import { RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
 import type { AppConfig, EditionInfo, EngineStatus, PermissionLevel } from '../../api/types';
 import { EngineChoice } from './EngineChoice';
+import { EngineDiagnosisCard } from '../chat/EngineDiagnosisCard';
 import { LastRequests } from './LastRequests';
 import { btnCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
+
+/** How the loaded model's layers were placed (04-inference §2.2). */
+const PLACEMENT: Record<string, string> = { fit: 'fit by llama.cpp', layers: 'fixed GPU layers', cpu: 'CPU only' };
 
 export function ProfileSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
   const [which, setWhich] = useState<'instructions' | 'about'>('instructions');
@@ -117,7 +121,22 @@ export function EngineSection({
             <div className="font-mono text-[11px] text-obsidian-muted">
               on {engine.engine}
               {engine.device ? ` · ${engine.device}` : ''}
+              {engine.placement ? ` · ${PLACEMENT[engine.placement] || engine.placement}` : ''}
             </div>
+          )}
+          {engine.state === 'error' && engine.model_id && (
+            <EngineDiagnosisCard
+              diagnosis={engine.diagnosis}
+              error={engine.error}
+              modelId={engine.model_id}
+              retryLabel="Load again"
+              onRetry={() => {
+                // The model's own context: a fix may have lowered it.
+                api.engineLoad(engine.model_id!, undefined, engine.vision).catch((e) => onToast(String(e instanceof Error ? e.message : e)));
+              }}
+              onOpenEngine={() => document.getElementById('engine-download-guide')?.setAttribute('open', '')}
+              onToast={onToast}
+            />
           )}
           {engine.notice && <div className="text-[11.5px] text-orchid-amber">{engine.notice}</div>}
           {mem?.loaded && !mem.unavailable && (

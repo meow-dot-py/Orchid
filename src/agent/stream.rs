@@ -63,6 +63,13 @@ impl StreamGuard {
     }
 }
 
+/// The content starts with one of `roles` alone on its first line.
+fn opens_with_role(content: &str, roles: &[String]) -> bool {
+    let t = content.trim_start();
+    let Some((first, _)) = t.split_once('\n') else { return false };
+    roles.iter().any(|r| first.trim().eq_ignore_ascii_case(r))
+}
+
 /// Thinking time bookkeeping for one round: starts at the first thinking
 /// delta, stops at the first content delta (or the end of the round).
 struct ThinkClock {
@@ -226,6 +233,15 @@ pub(crate) async fn stream_llm_once(
                         round.content.truncate(pos);
                         let kept = round.content.trim_end().len();
                         round.content.truncate(kept);
+                        end = StreamEnd::Leak;
+                        break 'outer;
+                    }
+                    // A reply that opens with a role-name line ("user\n…"):
+                    // the template's turn header with its special token
+                    // stripped, then a fake user turn (often the last nudge,
+                    // repeated). Nothing of it is the answer.
+                    if opens_with_role(&round.content, &guard.leak_replies) {
+                        round.content.clear();
                         end = StreamEnd::Leak;
                         break 'outer;
                     }

@@ -1254,5 +1254,17 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let fin = h.finished(&t4).await;
     let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
     assert_eq!(rounds.last().unwrap()["content"], "Done, all three.", "{fin}");
+
+    // 5. "user" + a repeat of Orchid's last nudge: a fake user turn.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::Text("user\n\nYour task list still has open items: \"x\". Continue with the next step now."),
+        Script::Text("The page is written."),
+    ]);
+    let t5 = h.send(&sid, "landing page", json!([])).await;
+    let fin = h.finished(&t5).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.last().unwrap()["content"], "The page is written.", "{fin}");
+    assert!(!fin.to_string().contains("still has open items"), "{fin}");
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

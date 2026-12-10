@@ -1403,3 +1403,42 @@ async fn test_agent_settings_phase_7_6() {
     assert_eq!(last["resolved"]["loop_guard_on"], false, "{last}");
     assert_eq!(last["resolved"]["output_cleanup"], false, "{last}");
 }
+
+/// Phase 7.7: task-list-only rounds don't use up the round limit, but a
+/// model that only updates its list is still stopped.
+#[tokio::test]
+async fn test_task_list_rounds_are_free_but_capped() {
+    let h = H::new().await;
+    let ok = h.c.put(h.url("/config")).json(&json!({ "limits": { "max_tool_rounds": 3 } })).send().await.unwrap();
+    assert!(ok.status().is_success());
+    let sid = h.new_session(json!({})).await;
+    let tasks = |s: &'static str| Script::ToolCall { name: "update_tasks", args: json!({ "items": [{ "text": "Build it", "status": s }] }) };
+
+    // 2 list rounds + 2 work rounds with a limit of 3: finishes normally.
+    h.mock.script.lock().unwrap().extend([
+        tasks("pending"),
+        Script::ToolCall { name: "calc", args: json!({ "expression": "1+1" }) },
+        tasks("in_progress"),
+        Script::ToolCall { name: "calc", args: json!({ "expression": "2+2" }) },
+        Script::ToolCall { name: "update_tasks", args: json!({ "items": [{ "text": "Build it", "status": "done" }] }) },
+        Script::Text("Built."),
+    ]);
+    let t = h.send(&sid, "build", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    assert_eq!(fin["data"]["message"]["rounds"].as_array().unwrap().last().unwrap()["content"], "Built.");
+
+    // Only list updates: free up to 3, then 3 counted, then the summary round.
+    {
+        let mut q = h.mock.script.lock().unwrap();
+        for i in 0..6 {
+            q.push_back(Script::ToolCall { name: "update_tasks", args: json!({ "items": [{ "text": format!("Step {i}"), "status": "pending" }] }) });
+        }
+        q.push_back(Script::Text("Stopped here."));
+    }
+    let t = h.send(&sid, "plan forever", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "max_rounds", "{fin}");
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.iter().filter(|r| !r["tool_calls"].as_array().unwrap().is_empty()).count(), 6, "{fin}");
+}

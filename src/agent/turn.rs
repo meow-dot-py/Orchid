@@ -310,11 +310,15 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         // model can say where it stopped (spec 05 §1).
         // 0 = no limit (05-agent §14): the turn runs until the model stops.
         let max_rounds = if cfg.limits.max_tool_rounds == 0 { usize::MAX } else { cfg.limits.max_tool_rounds };
-        for round_idx in 0..=max_rounds {
+        // Rounds that only update the task list don't count (Phase 7.7), up
+        // to as many as the limit itself, so a list-only loop still ends.
+        let free_cap = max_rounds;
+        let mut free_rounds = 0usize;
+        for round_idx in 0..=max_rounds.saturating_add(free_cap) {
             if stop.is_cancelled() {
                 break;
             }
-            let tools_allowed = round_idx < max_rounds;
+            let tools_allowed = round_idx - free_rounds < max_rounds;
             // Plan mode keeps the same list: templates render tools into the
             // prompt prefix, and changing it re-reads the whole prompt. A
             // locked tool called anyway is refused in authorize_tool.
@@ -559,6 +563,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             if !images.is_empty() {
                 wire.push(json!({ "role": "user", "content": images }));
             }
+            let only_tasks = rounds[round_idx].tool_calls.iter().all(|c| FREE_ROUND_TOOLS.contains(&c.name.as_str()));
+            if only_tasks && !rounds[round_idx].tool_calls.is_empty() && free_rounds < free_cap {
+                free_rounds += 1;
+            }
         }
         Ok(())
     }
@@ -698,6 +706,10 @@ fn canonical_args(raw: &str) -> String {
         .map(|v| v.to_string())
         .unwrap_or_else(|_| raw.trim().to_string())
 }
+
+/// Tools whose rounds don't count toward the round limit: bookkeeping that
+/// does no work of its own (05-agent §1 item 4).
+const FREE_ROUND_TOOLS: &[&str] = &["update_tasks"];
 
 /// The 4th identical call in a turn: not run, and the model is told why.
 async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> ToolCallRecord {

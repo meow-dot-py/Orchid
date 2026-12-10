@@ -8,6 +8,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # macOS only runs here and by hand: GitHub's hosted macOS arm64 pool keeps
+  # running short of runners, and a job that never gets one is cancelled after
+  # ~15 min, which fails the whole run.
+  schedule:
+    - cron: '0 9 * * 1'   # Mondays 09:00 UTC
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -19,8 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS (browser beta) is off the push/PR gate; see `on.schedule`.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["windows-latest","ubuntu-latest","macos-latest"]' || '["windows-latest","ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

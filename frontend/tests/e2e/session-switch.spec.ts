@@ -306,6 +306,8 @@ test('settings: sections, search, models validation, Esc', async ({ page }) => {
 test('palette, pins, find, zoom and the shortcut list', async ({ page, request }) => {
   await request.post('/api/sessions', { data: { title: 'Palette target' } });
   await page.goto('/');
+  // The shortcuts listen once the app has rendered (WebKit was quicker to the key).
+  await expect(page.getByPlaceholder('Ask anything, @ to mention, / for commands')).toBeVisible();
 
   // Ctrl+K: search a chat and open it.
   await page.keyboard.press('Control+k');

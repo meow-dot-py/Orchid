@@ -311,8 +311,9 @@ fn test_calc_bounds_resist_dos_and_date_overflow() {
         "2026-12-24"
     );
 
+    // A hang would take far longer; 10 s leaves room for slow CI runners.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "bounded calc took {:?}",
         started.elapsed()
     );

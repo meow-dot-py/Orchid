@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, File, Folder, FolderOpen, Link2, Unlink } from 'lucide-react';
 import { api } from '../../api/client';
+import { withFileRetry } from '../../ui/retry';
 import type { SessionDetail, TreeEntry } from '../../api/types';
 import { ContextMenu, RenameInput } from '../../ui/ContextMenu';
 import { confirmDialog, promptDialog } from '../../ui/dialog';
@@ -106,16 +107,14 @@ export function LinkedFolder({
     onRename: (from, newName) => {
       setRenaming(null);
       const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/') + 1) : '';
-      api
-        .renameInTree(session.id, 'linked', from, dir + newName)
+      withFileRetry(() => api.renameInTree(session.id, 'linked', from, dir + newName))
         .then(() => setBump((b) => b + 1))
         .catch(fail);
     },
   };
   const trash = async (path: string) => {
     if (!(await confirmDialog({ title: `Move @/${path} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin', danger: true }))) return;
-    api
-      .trashInTree(session.id, 'linked', path)
+    withFileRetry(() => api.trashInTree(session.id, 'linked', path))
       .then(() => {
         setBump((b) => b + 1);
         onToast(`Moved ${path} to the Recycle Bin`);

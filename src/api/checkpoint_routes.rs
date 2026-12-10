@@ -68,8 +68,7 @@ pub(crate) async fn checkpoint_undo_ep(
     }
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
-    let restored = checkpoints::undo(&state.paths, &id, &turn_id, body.paths.as_deref())
-        .map_err(|e| api_code(StatusCode::NOT_FOUND, "not_found", e.to_string()))?;
+    let restored = checkpoints::undo(&state.paths, &id, &turn_id, body.paths.as_deref()).map_err(|e| super::io_api_err(&e))?;
     let files: Vec<Value> = restored.iter().map(entry_json).collect();
     state.publish("checkpoint.undone", Some(&id), json!({ "turn_id": turn_id, "files": files }));
     Ok(Json(json!({ "restored": files })))
@@ -86,8 +85,7 @@ pub(crate) async fn checkpoint_redo_ep(
     }
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
-    let reapplied = checkpoints::redo(&state.paths, &id, &turn_id, body.paths.as_deref())
-        .map_err(|e| api_code(StatusCode::NOT_FOUND, "not_found", e.to_string()))?;
+    let reapplied = checkpoints::redo(&state.paths, &id, &turn_id, body.paths.as_deref()).map_err(|e| super::io_api_err(&e))?;
     let files: Vec<Value> = reapplied.iter().map(entry_json).collect();
     state.publish("checkpoint.redone", Some(&id), json!({ "turn_id": turn_id, "files": files }));
     Ok(Json(json!({ "reapplied": files })))

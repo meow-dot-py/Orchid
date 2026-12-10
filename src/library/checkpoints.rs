@@ -326,6 +326,11 @@ fn restore(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)], 
     put_state(paths, session_id, roots, e, &e.before)
 }
 
+/// How a file is named in errors: `@/x` for the linked folder, `files/x`.
+fn shown(e: &Entry) -> String {
+    if e.root == "linked" { format!("@/{}", e.path) } else { format!("{}/{}", e.root, e.path) }
+}
+
 /// Write a file back to one recorded state (`None` = absent).
 fn put_state(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)], e: &Entry, state: &Option<String>) -> io::Result<()> {
     let Some(dir) = root_dir(roots, &e.root) else {
@@ -357,10 +362,15 @@ pub fn undo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
         only.is_none_or(|o| o.iter().any(|x| *x == e.path || *x == format!("{}:{}", e.root, e.path)))
     };
     let mut done = Vec::new();
-    for e in m.entries.iter_mut().filter(|e| !e.undone && wanted(e)) {
-        restore(paths, session_id, &roots, e)?;
-        e.undone = true;
-        done.push(e.clone());
+    let todo: Vec<usize> = (0..m.entries.len()).filter(|&i| !m.entries[i].undone && wanted(&m.entries[i])).collect();
+    for i in todo {
+        if let Err(err) = restore(paths, session_id, &roots, &m.entries[i]) {
+            // Keep what was put back, so Retry carries on from here.
+            save_manifest(&dir, &m)?;
+            return Err(crate::platform::in_use::explain(err, &shown(&m.entries[i])));
+        }
+        m.entries[i].undone = true;
+        done.push(m.entries[i].clone());
     }
     save_manifest(&dir, &m)?;
     Ok(done)
@@ -376,11 +386,15 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
         only.is_none_or(|o| o.iter().any(|x| *x == e.path || *x == format!("{}:{}", e.root, e.path)))
     };
     let mut done = Vec::new();
-    for e in m.entries.iter_mut().filter(|e| e.undone && wanted(e)) {
-        let after = e.after.clone();
-        put_state(paths, session_id, &roots, e, &after)?;
-        e.undone = false;
-        done.push(e.clone());
+    let todo: Vec<usize> = (0..m.entries.len()).filter(|&i| m.entries[i].undone && wanted(&m.entries[i])).collect();
+    for i in todo {
+        let after = m.entries[i].after.clone();
+        if let Err(err) = put_state(paths, session_id, &roots, &m.entries[i], &after) {
+            save_manifest(&dir, &m)?;
+            return Err(crate::platform::in_use::explain(err, &shown(&m.entries[i])));
+        }
+        m.entries[i].undone = false;
+        done.push(m.entries[i].clone());
     }
     save_manifest(&dir, &m)?;
     Ok(done)
@@ -394,10 +408,19 @@ pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) ->
     let mut dropped: Vec<Manifest> = list(paths, session_id).into_iter().filter(|m| !keep.contains(&m.turn_id)).collect();
     dropped.sort_by(|a, b| b.turn_id.cmp(&a.turn_id));
     let mut restored = Vec::new();
-    for m in dropped {
-        for e in m.entries.iter().filter(|e| !e.undone) {
-            restore(paths, session_id, &roots, e)?;
-            restored.push(e.clone());
+    for mut m in dropped {
+        for i in 0..m.entries.len() {
+            if m.entries[i].undone {
+                continue;
+            }
+            if let Err(err) = restore(paths, session_id, &roots, &m.entries[i]) {
+                // This turn keeps its manifest with what's done marked, so
+                // a retry restores only the rest.
+                save_manifest(&dir, &m)?;
+                return Err(crate::platform::in_use::explain(err, &shown(&m.entries[i])));
+            }
+            m.entries[i].undone = true;
+            restored.push(m.entries[i].clone());
         }
         let _ = fs::remove_file(manifest_path(&dir, &m.turn_id));
     }

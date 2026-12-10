@@ -131,6 +131,16 @@ pub(crate) fn api_code(status: StatusCode, code: &str, msg: impl Into<String>) -
     (status, Json(json!({ "error": { "code": code, "message": msg.into() } })))
 }
 
+/// A file operation's error for the UI: a file open in another program is
+/// `409 file_in_use` (the UI offers Retry), a missing one `404`.
+pub(crate) fn io_api_err(e: &std::io::Error) -> ApiError {
+    match e.kind() {
+        std::io::ErrorKind::ResourceBusy => api_code(StatusCode::CONFLICT, "file_in_use", e.to_string()),
+        std::io::ErrorKind::NotFound => api_code(StatusCode::NOT_FOUND, "not_found", e.to_string()),
+        _ => api_code(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
 /// Error whose code follows from the HTTP status.
 pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> ApiError {
     let code = match status {

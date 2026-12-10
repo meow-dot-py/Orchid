@@ -257,7 +257,13 @@ pub(crate) async fn tree_rename_ep(
     if let Some(parent) = to.abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     }
-    std::fs::rename(&from.abs, &to.abs).map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Could not rename: {e}")))?;
+    std::fs::rename(&from.abs, &to.abs).map_err(|e| {
+        if crate::platform::in_use::is_in_use(&e) {
+            super::io_api_err(&crate::platform::in_use::explain(e, &from.display()))
+        } else {
+            api_err(StatusCode::BAD_REQUEST, format!("Could not rename: {e}"))
+        }
+    })?;
     state.publish("files.changed", Some(&id), json!({ "root": from.root, "paths": [from.rel, to.rel] }));
     Ok(Json(json!({ "root": from.root, "from": from.rel, "to": to.rel })))
 }
@@ -279,7 +285,7 @@ pub(crate) async fn tree_trash_ep(
     tokio::task::spawn_blocking(move || if recycle { trash::move_to_trash(&abs) } else { trash::remove_now(&abs) })
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| super::io_api_err(&crate::platform::in_use::explain(e, &w.display())))?;
     state.publish("files.changed", Some(&id), json!({ "root": w.root, "paths": [w.rel] }));
     Ok(Json(json!({ "root": w.root, "trashed": w.rel, "recycle_bin": recycle })))
 }

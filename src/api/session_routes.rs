@@ -250,8 +250,7 @@ fn rewind_files(state: &AppState, id: &str, kept: &[MessageRecord]) -> ApiResult
             _ => None,
         })
         .collect();
-    let restored = crate::library::checkpoints::rewind(&state.paths, id, &keep)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not restore files: {e}")))?;
+    let restored = crate::library::checkpoints::rewind(&state.paths, id, &keep).map_err(|e| super::io_api_err(&e))?;
     Ok(restored.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect())
 }
 

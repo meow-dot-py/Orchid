@@ -2,10 +2,11 @@
 //! delete from the Files panel can be undone from Windows. Drives without a
 //! Recycle Bin (some USB sticks) delete for good, as Explorer does.
 
+use std::io;
 use std::path::Path;
 
 #[cfg(windows)]
-pub fn move_to_trash(path: &Path) -> Result<(), String> {
+pub fn move_to_trash(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{
@@ -23,20 +24,23 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
     // SAFETY: `from` outlives the call and is double-NUL terminated.
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 || op.fAnyOperationsAborted.as_bool() {
-        return Err(format!("Could not move {} to the Recycle Bin (code {rc:#x})", path.display()));
+        // 32 / 33: open in another program (sharing / lock violation).
+        if rc == 32 || rc == 33 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        return Err(io::Error::other(format!("Could not move it to the Recycle Bin (code {rc:#x})")));
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn move_to_trash(path: &Path) -> Result<(), String> {
+pub fn move_to_trash(path: &Path) -> io::Result<()> {
     remove_now(path)
 }
 
 /// Delete for good (tests, and platforms without a trash).
-pub fn remove_now(path: &Path) -> Result<(), String> {
-    let r = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
-    r.map_err(|e| format!("Could not delete {}: {e}", path.display()))
+pub fn remove_now(path: &Path) -> io::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
 }
 
 #[cfg(test)]

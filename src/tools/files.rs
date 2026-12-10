@@ -45,6 +45,16 @@ fn not_found(meta: &SessionMeta, w: &WsPath) -> String {
     format!("File not found: {}", w.display())
 }
 
+/// A file error for the model: "open in another program" said plainly
+/// (tell the user, or retry later), anything else as `what path: error`.
+fn busy_or(e: &std::io::Error, shown: &str, what: &str) -> String {
+    if crate::platform::in_use::is_in_use(e) {
+        format!("{} Tell the user, or try again later.", crate::platform::in_use::message(shown))
+    } else {
+        format!("{what} {shown}: {e}")
+    }
+}
+
 /// Refuse writes into a read-only linked folder.
 fn check_writable(meta: &SessionMeta, w: &WsPath) -> Result<(), String> {
     if w.root == "linked" && linked_read_only(meta) {
@@ -673,7 +683,7 @@ fn write_bytes(w: &WsPath, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = w.abs.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating folders for {}: {e}", w.display()))?;
     }
-    fs::write(&w.abs, bytes).map_err(|e| format!("Failed writing {}: {e}", w.display()))
+    fs::write(&w.abs, bytes).map_err(|e| busy_or(&e, &w.display(), "Failed writing"))
 }
 
 /// The two ends of a move or copy, checked: the source is a file, the target
@@ -709,17 +719,21 @@ pub fn run_delete_file(paths: &RuntimePaths, session_id: &str, rel_path: &str) -
         return Err(not_found(&meta, &w));
     }
     let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
-    fs::remove_file(&w.abs).map_err(|e| format!("Failed deleting {}: {e}", w.display()))?;
+    fs::remove_file(&w.abs).map_err(|e| busy_or(&e, &w.display(), "Failed deleting"))?;
     Ok(json!({ "output": format!("Deleted {} ({size} bytes). Undo in the Changes panel brings it back.", w.display()), "artifacts_changed": true }))
 }
 
 /// `move_file`: rename or move a file, across `files/` and `@/` too.
 pub fn run_move_file(paths: &RuntimePaths, session_id: &str, from: &str, to: &str) -> Result<Value, String> {
     let (a, b) = two_paths(paths, session_id, from, to, true)?;
-    if fs::rename(&a.abs, &b.abs).is_err() {
+    if let Err(e) = fs::rename(&a.abs, &b.abs) {
+        // Open elsewhere: stop here (a copy would leave it in both places).
+        if crate::platform::in_use::is_in_use(&e) {
+            return Err(busy_or(&e, &a.display(), "Failed moving"));
+        }
         // Another drive: copy, then remove.
-        fs::copy(&a.abs, &b.abs).map_err(|e| format!("Failed moving {}: {e}", a.display()))?;
-        fs::remove_file(&a.abs).map_err(|e| format!("Copied, but failed removing {}: {e}", a.display()))?;
+        fs::copy(&a.abs, &b.abs).map_err(|e| busy_or(&e, &a.display(), "Failed moving"))?;
+        fs::remove_file(&a.abs).map_err(|e| busy_or(&e, &a.display(), "Copied, but failed removing"))?;
     }
     Ok(json!({ "output": format!("Moved {} to {}.", a.display(), b.display()), "artifacts_changed": true }))
 }

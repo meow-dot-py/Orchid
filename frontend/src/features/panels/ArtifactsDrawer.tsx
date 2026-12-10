@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { withMeta } from '../../api/adapter';
 import { api } from '../../api/client';
+import { withFileRetry } from '../../ui/retry';
 import type { PresetData, SessionDetail, SessionFileInfo, TaskList } from '../../api/types';
 import { MarkdownView } from '../chat/MarkdownView';
 import { ChangesPanel } from './ChangesPanel';
@@ -95,7 +96,7 @@ export function ArtifactsDrawer({
   const trashFile = async (sid: string, name: string) => {
     if (!(await confirmDialog({ title: `Move files/${name} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin', danger: true }))) return;
     try {
-      await api.trashInTree(sid, 'files', name);
+      await withFileRetry(() => api.trashInTree(sid, 'files', name));
       if (selectedFile === name) setSelectedFile(null);
       await refreshFiles(sid);
       onToast(`Moved ${name} to the Recycle Bin`);
@@ -107,7 +108,7 @@ export function ArtifactsDrawer({
     setRenamingFile(null);
     const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/') + 1) : '';
     try {
-      const r = await api.renameInTree(sid, 'files', from, dir + newName);
+      const r = await withFileRetry(() => api.renameInTree(sid, 'files', from, dir + newName));
       if (selectedFile === from) setSelectedFile(r.to);
       await refreshFiles(sid);
     } catch (e) {

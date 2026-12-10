@@ -1442,3 +1442,52 @@ async fn test_task_list_rounds_are_free_but_capped() {
     let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
     assert_eq!(rounds.iter().filter(|r| !r["tool_calls"].as_array().unwrap().is_empty()).count(), 6, "{fin}");
 }
+
+/// Phase 7.7: a file another program holds open. Undo says so (409
+/// file_in_use, never "not found"), keeps what it already put back, and a
+/// retry after the file is closed finishes the rest. The agent's delete
+/// tool says it plainly too.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_file_in_use_on_undo_and_tools() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto" } })).await;
+    // Looked up each time: auto-title renames the session's folder.
+    let files = || orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "a.txt", "content": "one" }) },
+        Script::ToolCall { name: "write_file", args: json!({ "path": "b.txt", "content": "two" }) },
+        Script::Text("Wrote both."),
+    ]);
+    let t = h.send(&sid, "write two files", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert!(files().join("b.txt").exists(), "{fin}");
+
+    // b.txt held open with no sharing, as an editor would.
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(files().join("b.txt")).unwrap();
+
+    // The agent's delete tool names the problem.
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "delete_file", args: json!({ "path": "b.txt" }) }, Script::Text("ok")]);
+    let t2 = h.send(&sid, "delete b", json!([])).await;
+    let fin = h.finished(&t2).await;
+    let out = fin["data"]["message"]["rounds"][0]["tool_calls"][0]["output"].as_str().unwrap().to_string();
+    assert!(out.contains("files/b.txt is open in another program"), "{out}");
+
+    let r = h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(r.status(), 409);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "file_in_use", "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("files/b.txt is open in another program"), "{body}");
+    assert!(!files().join("a.txt").exists(), "a.txt was undone before b.txt failed");
+    assert!(files().join("b.txt").exists());
+
+    // Closed: the retry undoes only what's left.
+    drop(lock);
+    let r = h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    let restored: Vec<&str> = body["restored"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(restored, vec!["b.txt"], "{body}");
+    assert!(!files().join("b.txt").exists());
+}

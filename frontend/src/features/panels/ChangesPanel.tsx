@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, RotateCcw, RotateCw } from 'lucide-react';
 import { api } from '../../api/client';
+import { withFileRetry } from '../../ui/retry';
 import type { ChangedFile, CheckpointTurn } from '../../api/types';
 
 const STATUS_COLOR: Record<string, string> = {
@@ -166,7 +167,7 @@ export function ChangesPanel({
   // Undo needs no confirmation: the banner offers Redo.
   const undo = async (turnId: string, paths?: string[]) => {
     try {
-      const r = await api.undoCheckpoint(sessionId, turnId, paths);
+      const r = await withFileRetry(() => api.undoCheckpoint(sessionId, turnId, paths));
       setLastUndo({ turnId, paths, count: r.restored.length });
       setDiffs((x) => ({ ...x, [turnId]: undefined as unknown as ChangedFile[] }));
       await load();
@@ -177,7 +178,7 @@ export function ChangesPanel({
   };
   const redo = async (turnId: string, paths?: string[]) => {
     try {
-      const r = await api.redoCheckpoint(sessionId, turnId, paths);
+      const r = await withFileRetry(() => api.redoCheckpoint(sessionId, turnId, paths));
       setLastUndo(null);
       onToast(`Redid ${r.reapplied.length} file(s)`);
       setDiffs((x) => ({ ...x, [turnId]: undefined as unknown as ChangedFile[] }));

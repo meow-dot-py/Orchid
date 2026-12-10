@@ -1,0 +1,246 @@
+// Settings → Agent (05-agent §14, decision 0029): every limit and guard of
+// the turn loop. Shipped values and ranges come from GET /config/agent, so
+// no number is written here; this file only names and explains the rows.
+import { useEffect, useState } from 'react';
+import { RotateCcw } from 'lucide-react';
+import { api } from '../../api/client';
+import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
+import { inputCls, SectionTitle, Toggle } from './parts';
+
+type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup';
+
+interface NumberRow {
+  field: string; // "limits.x" or "guards.x"
+  label: string;
+  hint?: string;
+}
+
+const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: Array<{ key: GuardFlag; label: string; on: string; off: string }> }> = [
+  {
+    title: 'Turn',
+    rows: [
+      { field: 'limits.max_tool_rounds', label: 'Tool rounds per turn', hint: 'At the limit the model writes a summary of where it stopped.' },
+      { field: 'limits.open_tasks_nudges', label: 'Nudges while tasks are open', hint: 'When the model stops with tasks still open, Orchid asks it to keep going.' },
+      { field: 'limits.next_step_nudges', label: 'Nudges after an announced step', hint: 'When the model says what it will do and stops, Orchid asks it to do it.' },
+    ],
+  },
+  {
+    title: 'Loop guard',
+    hint: 'Stops a model that keeps repeating itself. Empty thresholds use each model’s own (Settings → Models).',
+    flags: [
+      { key: 'loop_guard', label: 'Stop repeating answers', on: 'A repeating answer is stopped and can be retried with stronger anti-repetition.', off: 'Off: a repeating model runs until its token budget or until you press Stop.' },
+      { key: 'repeat_call_block', label: 'Block the same tool call made 3 times', on: 'The 4th identical call in a turn is not run, and the model is told why.', off: 'Off: a model stuck on one call repeats it until the round limit.' },
+    ],
+    rows: [
+      { field: 'guards.loop_span_chars', label: 'Repeated span, characters', hint: 'How long a repeated piece must be to count.' },
+      { field: 'guards.loop_repeats', label: 'Repeats in a row', hint: 'How many back-to-back repeats count as a loop.' },
+    ],
+  },
+  {
+    title: 'Output cleanup',
+    flags: [
+      {
+        key: 'output_cleanup',
+        label: 'Clean up model output',
+        on: 'Cuts chat-template text and fake next turns from answers, and refuses or cleans tool calls with format markup in them.',
+        off: 'Off: answers keep template text, and a call with markup in its arguments runs as written.',
+      },
+    ],
+    rows: [],
+  },
+  {
+    title: 'Sub-agents',
+    rows: [
+      { field: 'limits.subagent_max_rounds', label: 'Rounds per sub-agent', hint: 'The sub-agent timeout still applies with no limit.' },
+      { field: 'limits.max_parallel_subagents', label: 'Sub-agents at once' },
+      { field: 'limits.subagent_timeout_s', label: 'Sub-agent timeout, seconds' },
+    ],
+  },
+  {
+    title: 'Tools',
+    rows: [
+      { field: 'limits.run_python_timeout_s', label: 'Python timeout, seconds' },
+      { field: 'limits.run_command_timeout_s', label: 'Command timeout, seconds' },
+      { field: 'limits.web_timeout_s', label: 'Web timeout, seconds' },
+      { field: 'limits.calc_timeout_s', label: 'Calc timeout, seconds' },
+      { field: 'limits.tool_output_max_chars', label: 'Tool output the model sees, characters', hint: 'Longer output is cut in the middle, with a note.' },
+      { field: 'limits.read_file_max_lines', label: 'File lines per read' },
+    ],
+  },
+];
+
+function read(cfg: AppConfig, field: string): number | null | undefined {
+  const [group, key] = field.split('.');
+  const obj = (group === 'limits' ? cfg.limits : cfg.guards) as Record<string, unknown> | undefined;
+  const v = obj?.[key];
+  return typeof v === 'number' ? v : v === null ? null : undefined;
+}
+
+function shipped(info: AgentConfigInfo, field: string): number | null {
+  const [group, key] = field.split('.');
+  const v = (group === 'limits' ? info.defaults.limits : info.defaults.guards) as unknown as Record<string, unknown>;
+  return typeof v[key] === 'number' ? (v[key] as number) : null;
+}
+
+function rangeText(r: AgentRange): string {
+  return `${r.min}–${r.max}${r.zero ? `, or 0 (${r.zero})` : ''}${r.nullable ? ', or empty' : ''}`;
+}
+
+/** Parse a typed value against its range: a number, null (empty), or an error. */
+function check(text: string, r: AgentRange): { value: number | null } | { error: string } {
+  const t = text.trim();
+  if (t === '') return r.nullable ? { value: null } : { error: `Required: ${rangeText(r)}` };
+  if (!/^\d+$/.test(t)) return { error: `A whole number: ${rangeText(r)}` };
+  const n = Number(t);
+  if ((n >= r.min && n <= r.max) || (n === 0 && r.zero)) return { value: n };
+  return { error: `Out of range: ${rangeText(r)}` };
+}
+
+function patchFor(field: string, value: unknown): Record<string, unknown> {
+  const [group, key] = field.split('.');
+  return { [group]: { [key]: value } };
+}
+
+export function AgentSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
+  const [info, setInfo] = useState<AgentConfigInfo | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  // A switch flips at once; it goes back if saving fails.
+  const [flipped, setFlipped] = useState<Partial<AgentGuards>>({});
+
+  useEffect(() => {
+    api.getAgentConfig().then(setInfo).catch((e) => onToast(String(e)));
+    // Once per opening: the shipped values and ranges don't change.
+  }, []);
+
+  if (!info) return <div className="text-xs text-obsidian-muted">Loading…</div>;
+  const ranges = new Map(info.ranges.map((r) => [r.field, r]));
+  const guards: AgentGuards = { ...(config.guards ?? info.defaults.guards), ...flipped };
+
+  const flip = async (key: GuardFlag, value: boolean) => {
+    setFlipped((f) => ({ ...f, [key]: value }));
+    try {
+      onConfigSaved(await api.patchConfig(patchFor(`guards.${key}`, value)));
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFlipped(({ [key]: _, ...rest }) => rest);
+    }
+  };
+
+  const save = async (field: string, value: unknown) => {
+    try {
+      onConfigSaved(await api.patchConfig(patchFor(field, value)));
+      setErrors((e) => ({ ...e, [field]: '' }));
+      setDraft((d) => {
+        const { [field]: _, ...rest } = d;
+        return rest;
+      });
+    } catch (e) {
+      setErrors((x) => ({ ...x, [field]: e instanceof Error ? e.message : String(e) }));
+    }
+  };
+
+  const commit = (field: string) => {
+    const r = ranges.get(field);
+    const text = draft[field];
+    if (!r || text === undefined) return;
+    const res = check(text, r);
+    if ('error' in res) {
+      setErrors((e) => ({ ...e, [field]: res.error }));
+      return;
+    }
+    if (res.value === read(config, field)) {
+      setDraft(({ [field]: _, ...rest }) => rest);
+      setErrors((e) => ({ ...e, [field]: '' }));
+      return;
+    }
+    void save(field, res.value);
+  };
+
+  const rounds = read(config, 'limits.max_tool_rounds');
+  const unbounded = rounds === 0 && !guards.loop_guard;
+
+  return (
+    <div className="space-y-6">
+      <SectionTitle
+        title="Agent"
+        hint="The limits and guards of each turn. They ship on with values that suit small local models; change them for stronger models or longer jobs."
+      />
+      {GROUPS.map((g) => (
+        <section key={g.title} aria-label={g.title} className="space-y-2">
+          <h4 className="font-mono text-[10px] uppercase tracking-wider text-obsidian-muted">{g.title}</h4>
+          {g.hint && <p className="text-[11px] text-obsidian-muted -mt-1">{g.hint}</p>}
+          {g.flags?.map((f) => (
+            <div key={f.key} className="rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
+              <Toggle checked={guards[f.key]} onChange={(v) => void flip(f.key, v)} label={f.label} hint={guards[f.key] ? f.on : f.off} />
+            </div>
+          ))}
+          {g.rows.map((row) => {
+            const r = ranges.get(row.field);
+            if (!r) return null;
+            const current = read(config, row.field);
+            const def = shipped(info, row.field);
+            const text = draft[row.field] ?? (current === null || current === undefined ? '' : String(current));
+            const err = errors[row.field];
+            const isDefault = (current ?? null) === def;
+            const zeroOn = current === 0 && r.zero;
+            return (
+              <div key={row.field} className="grid grid-cols-[1fr_auto] items-start gap-3 rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
+                <div className="min-w-0">
+                  <span className="block text-xs text-obsidian-text">{row.label}</span>
+                  {err ? (
+                    <span role="alert" className="block text-[11px] text-orchid-crimson">{err}</span>
+                  ) : (
+                    <span className="block text-[11px] text-obsidian-muted">
+                      {zeroOn ? `${r.zero![0].toUpperCase()}${r.zero!.slice(1)}. ` : ''}
+                      {row.hint ? `${row.hint} ` : ''}
+                      {rangeText(r)}; default {def ?? 'the model’s'}.
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    aria-label={row.label}
+                    inputMode="numeric"
+                    className={`${inputCls} w-24 text-right ${err ? 'border-orchid-crimson/70' : ''}`}
+                    value={text}
+                    placeholder={def === null ? 'model' : String(def)}
+                    onChange={(e) => setDraft((d) => ({ ...d, [row.field]: e.target.value }))}
+                    onBlur={() => commit(row.field)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commit(row.field);
+                      if (e.key === 'Escape') {
+                        setDraft(({ [row.field]: _, ...rest }) => rest);
+                        setErrors((x) => ({ ...x, [row.field]: '' }));
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    title="Reset to default"
+                    aria-label={`Reset ${row.label} to default`}
+                    disabled={isDefault && !draft[row.field]}
+                    onClick={() => save(row.field, def)}
+                    className="p-1.5 rounded-md text-obsidian-muted hover:text-obsidian-text hover:bg-obsidian-elevated disabled:opacity-30 disabled:pointer-events-none"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      ))}
+      {unbounded && (
+        <p role="note" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11.5px] text-obsidian-text">
+          No round limit and no loop guard: a turn runs until the model stops on its own or you press Stop.
+        </p>
+      )}
+      <p className="text-[11px] text-obsidian-muted leading-relaxed">
+        Not settings: tools can’t reach outside the chat’s files and the linked folder (approvals and read-only folders depend on it), API keys never go
+        into settings files, and calc’s work stays bounded whatever its timeout.
+      </p>
+    </div>
+  );
+}

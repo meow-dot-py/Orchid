@@ -10,7 +10,7 @@ use super::stream::{compute_telemetry, stream_llm_once, StreamEnd, StreamGuard};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
 use crate::inference::engine::{EngineState, LlamaEngine};
-use crate::inference::generation::{anti_repeat, apply_to_payload, resolve, ResolveInput, Resolved};
+use crate::inference::generation::{anti_repeat, apply_guards, apply_to_payload, resolve, ResolveInput, Resolved};
 use crate::inference::providers::{endpoint_for, Endpoint, ProviderError};
 use crate::platform::credentials::CredentialStore;
 use crate::library::checkpoints;
@@ -144,6 +144,8 @@ fn resolved_json(r: &Resolved, mode: TurnMode) -> Value {
         "max_tokens": r.max_tokens,
         "thinking_budget": r.thinking_budget,
         "loop_guard": r.loop_guard,
+        "loop_guard_on": r.loop_guard_on,
+        "output_cleanup": !r.leak_markers.is_empty() || !r.leak_replies.is_empty(),
         "mode": format!("{mode:?}"),
     })
 }
@@ -277,6 +279,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             // Clamped to the context left before every round (below).
             prompt_tokens_estimate: 0,
         });
+        apply_guards(&mut resolved, &cfg.guards);
         let max_tokens_cap = resolved.max_tokens;
         // Context used so far: the last round's prompt + completion tokens
         // from the server, plus what was appended since (estimated).
@@ -305,7 +308,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
         // 3. Round loop. The final allowed round runs without tools so the
         // model can say where it stopped (spec 05 §1).
-        let max_rounds = cfg.limits.max_tool_rounds.max(1);
+        // 0 = no limit (05-agent §14): the turn runs until the model stops.
+        let max_rounds = if cfg.limits.max_tool_rounds == 0 { usize::MAX } else { cfg.limits.max_tool_rounds };
         for round_idx in 0..=max_rounds {
             if stop.is_cancelled() {
                 break;
@@ -357,7 +361,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             ctx.send("turn.round_started", json!({ "round": round_idx, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
 
             let mut payload = Value::Object(payload);
-            let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone(), resolved.leak_replies.clone());
+            let mut guard = StreamGuard::for_round(&resolved, think_limit);
             let mut res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard).await;
             log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard, load_ms.take());
 
@@ -368,7 +372,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 let mut msgs = payload["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, round.thinking.trim(), resolved.think_close) }));
                 payload["messages"] = Value::Array(msgs);
-                let mut guard2 = StreamGuard::with_leaks(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK), resolved.leak_markers.clone(), resolved.leak_replies.clone());
+                let mut guard2 = StreamGuard::for_round(&resolved, Some(THINK_WATCHDOG_SLACK));
                 res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
                 log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard2, None);
             }
@@ -511,7 +515,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 );
                 let seen = identical_calls.entry(key).or_insert(0);
                 *seen += 1;
-                if *seen > MAX_IDENTICAL_TOOL_CALLS {
+                if cfg.guards.repeat_call_block && *seen > MAX_IDENTICAL_TOOL_CALLS {
                     slots[i] = Some(blocked_repeat(&ctx, tc, round_idx).await);
                     continue;
                 }
@@ -814,7 +818,9 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     // Some tool-call parsers leave the format's closing tag on a value
     // ("@/brand.docx</parameter>"; live test, 2026-12-10): drop it.
     let mut args = parsed.clone().unwrap_or_else(|_| json!({}));
-    strip_trailers(&mut args, &cfg.call_arg_trailers);
+    if cfg.guards.output_cleanup {
+        strip_trailers(&mut args, &cfg.call_arg_trailers);
+    }
     let def = find_tool_def(&name);
     let group = def.as_ref().map(|d| d.group).unwrap_or("unknown");
     let mut rec = ToolCallRecord {
@@ -837,7 +843,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     }
     // Tool-call markup inside the arguments: several calls written into one
     // (seen live: a garbled PowerShell line was run). Refuse it.
-    if has_markup(&args, &cfg.call_markup_markers) {
+    if cfg.guards.output_cleanup && has_markup(&args, &cfg.call_markup_markers) {
         rec.status = ToolStatus::Error;
         rec.output = format!("The arguments for {name} contain tool-call markup (several calls written into one), so it was not run. Make one call per tool, each with plain arguments.");
         return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);

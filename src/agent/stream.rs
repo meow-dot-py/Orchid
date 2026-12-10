@@ -2,7 +2,6 @@
 
 use super::loop_guard::{LoopDetector, LoopHit};
 use super::think_split::ThinkStreamSplitter;
-use crate::inference::generation::LoopGuardCfg;
 use crate::inference::providers::{http_error, Endpoint, ProviderError};
 use super::{now_millis, EmitFn};
 use crate::library::Round;
@@ -46,21 +45,25 @@ pub(crate) struct StreamGuard {
     pub(crate) first_content_ms: Option<u64>,
     leak_markers: Vec<String>,
     leak_replies: Vec<String>,
+    /// Off when the user turned the loop guard off (05-agent §14).
+    loops: bool,
 }
 
 impl StreamGuard {
-    pub(crate) fn with_leaks(cfg: LoopGuardCfg, think_limit: Option<u32>, leak_markers: Vec<String>, leak_replies: Vec<String>) -> Self {
+    pub(crate) fn for_round(resolved: &crate::inference::generation::Resolved, think_limit: Option<u32>) -> Self {
         Self {
-            leak_markers,
-            leak_replies,
-            think_loop: LoopDetector::new(cfg),
-            content_loop: LoopDetector::new(cfg),
+            leak_markers: resolved.leak_markers.clone(),
+            leak_replies: resolved.leak_replies.clone(),
+            loops: resolved.loop_guard_on,
+            think_loop: LoopDetector::new(resolved.loop_guard),
+            content_loop: LoopDetector::new(resolved.loop_guard),
             think_limit,
             think_tokens: 0,
             first_think_ms: None,
             first_content_ms: None,
         }
     }
+
 }
 
 /// The content starts with one of `roles` alone on its first line.
@@ -213,7 +216,7 @@ pub(crate) async fn stream_llm_once(
                     guard.first_think_ms.get_or_insert_with(|| ms(&started_at));
                     guard.think_tokens += 1;
                     emit_think(emit, round_idx, round, &mut clock, &piece).await;
-                    if let Some(hit) = guard.think_loop.feed(&piece) {
+                    if let Some(hit) = guard.think_loop.feed(&piece).filter(|_| guard.loops) {
                         end = StreamEnd::Loop { channel: "thinking", hit };
                         break 'outer;
                     }
@@ -224,7 +227,7 @@ pub(crate) async fn stream_llm_once(
                 } else {
                     guard.first_content_ms.get_or_insert_with(|| ms(&started_at));
                     emit_content(emit, round_idx, round, &mut clock, &piece).await;
-                    if let Some(hit) = guard.content_loop.feed(&piece) {
+                    if let Some(hit) = guard.content_loop.feed(&piece).filter(|_| guard.loops) {
                         end = StreamEnd::Loop { channel: "content", hit };
                         break 'outer;
                     }

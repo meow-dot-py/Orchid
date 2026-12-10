@@ -90,11 +90,21 @@ pub(crate) async fn put_cfg_ep(
     let mut merged = serde_json::to_value(current)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     merge_json(&mut merged, body);
+    crate::profile::config::check_agent_ranges(&merged).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let cfg = AppConfig::from_partial(merged)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid config: {e}")))?;
     save_config(&state.paths, cfg)
         .map(Json)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Shipped agent limits and guards, and each field's range (05-agent §14).
+pub(crate) async fn get_agent_cfg_ep() -> Json<Value> {
+    let shipped = AppConfig::default();
+    Json(serde_json::json!({
+        "defaults": { "limits": shipped.limits, "guards": shipped.guards },
+        "ranges": crate::profile::config::AGENT_RANGES,
+    }))
 }
 
 pub(crate) async fn get_models_ep(

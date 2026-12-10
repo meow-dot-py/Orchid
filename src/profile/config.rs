@@ -14,6 +14,86 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 
+/// Guards of the turn loop the user can turn off or tune (05-agent §14,
+/// decision 0029). Each ships on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Guards {
+    /// Stop a repeating stream (04-inference §4.4).
+    pub loop_guard: bool,
+    /// Overrides every model's loop-guard span (chars); `None` = the model's.
+    pub loop_span_chars: Option<usize>,
+    /// Overrides every model's loop-guard repeats; `None` = the model's.
+    pub loop_repeats: Option<usize>,
+    /// Block the 4th identical tool call in a turn (04 §4.4 item 3).
+    pub repeat_call_block: bool,
+    /// Cut template leaks and fake turns; refuse or clean garbled calls.
+    pub output_cleanup: bool,
+}
+
+impl Default for Guards {
+    fn default() -> Self {
+        AppConfig::default().guards
+    }
+}
+
+/// An agent setting's allowed values (05-agent §14): `min..=max`, plus `0`
+/// when `zero` names what 0 means ("no limit", "off"), plus empty when
+/// `nullable`. The UI reads these from `GET /config/agent`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Range {
+    pub field: &'static str,
+    pub min: u64,
+    pub max: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero: Option<&'static str>,
+    pub nullable: bool,
+}
+
+const fn r(field: &'static str, min: u64, max: u64, zero: Option<&'static str>, nullable: bool) -> Range {
+    Range { field, min, max, zero, nullable }
+}
+
+pub const AGENT_RANGES: &[Range] = &[
+    r("limits.max_tool_rounds", 1, 200, Some("no limit"), false),
+    r("limits.open_tasks_nudges", 1, 5, Some("off"), false),
+    r("limits.next_step_nudges", 1, 5, Some("off"), false),
+    r("guards.loop_span_chars", 24, 2000, None, true),
+    r("guards.loop_repeats", 2, 20, None, true),
+    r("limits.subagent_max_rounds", 1, 100, Some("no limit"), false),
+    r("limits.max_parallel_subagents", 1, 8, None, false),
+    r("limits.subagent_timeout_s", 10, 7200, None, false),
+    r("limits.run_python_timeout_s", 1, 3600, None, false),
+    r("limits.run_command_timeout_s", 1, 3600, None, false),
+    r("limits.web_timeout_s", 1, 120, None, false),
+    r("limits.calc_timeout_s", 1, 60, None, false),
+    r("limits.tool_output_max_chars", 1000, 50000, None, false),
+    r("limits.read_file_max_lines", 20, 5000, None, false),
+];
+
+/// Check every agent field of a (merged) config against `AGENT_RANGES`.
+/// The error names the field and its range.
+pub fn check_agent_ranges(cfg: &Value) -> Result<(), String> {
+    for rg in AGENT_RANGES {
+        let ptr = format!("/{}", rg.field.replace('.', "/"));
+        let v = cfg.pointer(&ptr).unwrap_or(&Value::Null);
+        if v.is_null() {
+            if rg.nullable {
+                continue;
+            }
+            return Err(format!("{} is required", rg.field));
+        }
+        let Some(n) = v.as_u64() else {
+            return Err(format!("{} must be a whole number", rg.field));
+        };
+        let ok = (rg.min..=rg.max).contains(&n) || (n == 0 && rg.zero.is_some());
+        if !ok {
+            let zero = rg.zero.map(|z| format!(", or 0 ({z})")).unwrap_or_default();
+            return Err(format!("{} must be {}–{}{zero}", rg.field, rg.min, rg.max));
+        }
+    }
+    Ok(())
+}
+
 /// Defaults for a session created without explicit values.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionDefaults {
@@ -109,6 +189,7 @@ pub struct AppConfig {
     pub permission_defaults: PermissionMap,
     pub session_defaults: SessionDefaults,
     pub limits: Limits,
+    pub guards: Guards,
     pub auto_title: bool,
     /// Offline switch (spec 04 §1.1): cloud providers, web tools and remote
     /// access off together.

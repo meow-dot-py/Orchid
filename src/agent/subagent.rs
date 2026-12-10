@@ -370,12 +370,14 @@ async fn agent_rounds(
         .collect();
 
     let families = load_families(paths);
-    let resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: (user_text.len() / 3) as u32 });
+    let mut resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: (user_text.len() / 3) as u32 });
     let http = match reqwest::Client::builder().no_proxy().build() {
         Ok(c) => c,
         Err(e) => return (StopReason::Error, String::new(), Some(e.to_string())),
     };
-    let max_rounds = cfg.limits.subagent_max_rounds.max(1);
+    crate::inference::generation::apply_guards(&mut resolved, &cfg.guards);
+    // 0 = no limit (05-agent §14); the sub-agent timeout still applies.
+    let max_rounds = if cfg.limits.subagent_max_rounds == 0 { usize::MAX } else { cfg.limits.subagent_max_rounds };
     let mut rounds: Vec<Round> = Vec::new();
     let mut stop_reason = StopReason::Done;
     let mut error: Option<String> = None;
@@ -405,7 +407,7 @@ async fn agent_rounds(
         let round = rounds.last_mut().expect("just pushed");
         child.send("turn.round_started", json!({ "round": r, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
         let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| b + 96.max(b / 4));
-        let mut guard = StreamGuard::with_leaks(resolved.loop_guard, think_limit, resolved.leak_markers.clone(), resolved.leak_replies.clone());
+        let mut guard = StreamGuard::for_round(&resolved, think_limit);
         let res = match stream_llm_once(&http, ep, &Value::Object(payload), stop, &child.emit, r, round, &mut guard).await {
             Ok(res) => res,
             Err(e) => {

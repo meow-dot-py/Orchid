@@ -1325,3 +1325,80 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     h.wait("no-answer notice", move |e| e["type"] == "turn.notice" && e["turn_id"] == t10s.as_str() && e["data"]["code"] == "no_answer").await;
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }
+
+/// Phase 7.6 gates (05-agent §14, decision 0029): every limit and guard is a
+/// setting; ranges come from the API; turning a guard off really turns it off.
+#[tokio::test]
+async fn test_agent_settings_phase_7_6() {
+    let h = H::new().await;
+
+    // Shipped values and ranges come from the API, matching defaults/config.json.
+    let agent = h.get("/config/agent").await;
+    let shipped: Value = serde_json::from_str(include_str!("../defaults/config.json")).unwrap();
+    assert_eq!(agent["defaults"]["limits"], shipped["limits"]);
+    assert_eq!(agent["defaults"]["guards"], shipped["guards"]);
+    let rounds = agent["ranges"].as_array().unwrap().iter().find(|r| r["field"] == "limits.max_tool_rounds").unwrap();
+    assert_eq!(rounds["zero"], "no limit");
+
+    // Out of range: 400 naming the field; nothing saved.
+    let put = |body: Value| {
+        let c = h.c.clone();
+        let url = h.url("/config");
+        async move { c.put(url).json(&body).send().await.unwrap() }
+    };
+    let bad = put(json!({ "limits": { "max_tool_rounds": 500 } })).await;
+    assert_eq!(bad.status(), 400);
+    assert!(bad.text().await.unwrap().contains("limits.max_tool_rounds"));
+    let bad = put(json!({ "guards": { "loop_repeats": 1 } })).await;
+    assert_eq!(bad.status(), 400);
+    assert_eq!(h.get("/config").await["limits"]["max_tool_rounds"], 12);
+
+    // No limit on rounds, no repeated-call block, loop guard off with
+    // overrides, output cleanup off.
+    let ok = put(json!({
+        "limits": { "max_tool_rounds": 0 },
+        "guards": { "loop_guard": false, "loop_span_chars": 500, "loop_repeats": 7, "repeat_call_block": false, "output_cleanup": false }
+    })).await;
+    assert!(ok.status().is_success(), "{}", ok.text().await.unwrap());
+    let sid = h.new_session(json!({})).await;
+
+    // 15 rounds of tools (past the shipped 12), 5 of them identical.
+    {
+        let mut q = h.mock.script.lock().unwrap();
+        for i in 0..10 {
+            q.push_back(Script::ToolCall { name: "calc", args: json!({ "expression": format!("{i} + 1") }) });
+        }
+        for _ in 0..5 {
+            q.push_back(Script::ToolCall { name: "calc", args: json!({ "expression": "2 + 2" }) });
+        }
+        q.push_back(Script::Text("All done."));
+    }
+    let t = h.send(&sid, "count", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    let calls: Vec<&Value> = rounds.iter().flat_map(|r| r["tool_calls"].as_array().unwrap()).collect();
+    assert_eq!(calls.len(), 15, "{fin}");
+    assert!(calls.iter().all(|c| c["status"] == "done"), "the 4th and 5th identical calls ran: {fin}");
+
+    // Loop guard off: a repeating stream runs to its end.
+    h.mock.script.lock().unwrap().push_back(Script::Repeat("Hi is a greeting. "));
+    let t = h.send(&sid, "hi", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    assert!(fin["data"]["message"]["rounds"][0]["loop_guard"].is_null(), "{fin}");
+
+    // Output cleanup off: template text stays.
+    h.mock.script.lock().unwrap().push_back(Script::Text("Answer.<|im_end|>\n<|im_start|>user\nmore"));
+    let t = h.send(&sid, "leak", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert!(fin["data"]["message"]["rounds"][0]["content"].as_str().unwrap().contains("<|im_start|>user"), "{fin}");
+
+    // The overrides reach the request.
+    let reqs = h.get(&format!("/engine/requests?session_id={sid}")).await;
+    let last = reqs["requests"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["resolved"]["loop_guard"]["span_chars"], 500, "{last}");
+    assert_eq!(last["resolved"]["loop_guard"]["repeats"], 7, "{last}");
+    assert_eq!(last["resolved"]["loop_guard_on"], false, "{last}");
+    assert_eq!(last["resolved"]["output_cleanup"], false, "{last}");
+}

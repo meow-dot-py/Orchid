@@ -67,6 +67,8 @@ pub struct Resolved {
     pub loop_guard: LoopGuardCfg,
     pub leak_markers: Vec<String>,
     pub leak_replies: Vec<String>,
+    /// Settings → Agent can turn the loop guard off (05-agent §14).
+    pub loop_guard_on: bool,
     pub think_open: String,
     pub think_close: String,
     pub effort_wire: Map<String, Value>,
@@ -97,6 +99,22 @@ pub struct ResolveInput<'a> {
     pub ctx_len: u32,
     /// Rough size of the prompt, to keep `max_tokens` inside the context.
     pub prompt_tokens_estimate: u32,
+}
+
+/// The user's guard settings over the resolved values (05-agent §14): the
+/// loop guard's switch and threshold overrides, and output cleanup.
+pub fn apply_guards(resolved: &mut Resolved, g: &crate::profile::config::Guards) {
+    resolved.loop_guard_on = g.loop_guard;
+    if let Some(span) = g.loop_span_chars {
+        resolved.loop_guard.span_chars = span;
+    }
+    if let Some(n) = g.loop_repeats {
+        resolved.loop_guard.repeats = n;
+    }
+    if !g.output_cleanup {
+        resolved.leak_markers.clear();
+        resolved.leak_replies.clear();
+    }
 }
 
 pub fn resolve(input: ResolveInput<'_>) -> Resolved {
@@ -137,6 +155,7 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
         loop_guard: model.loop_guard.unwrap_or_else(|| pick(families, fam, |f| f.loop_guard)),
         leak_markers: pick(families, fam, |f| f.leak_markers.clone()),
         leak_replies: pick(families, fam, |f| f.leak_replies.clone()),
+        loop_guard_on: true,
         think_open: pick(families, fam, |f| f.think_open.clone()),
         think_close: pick(families, fam, |f| f.think_close.clone()),
         effort_wire,

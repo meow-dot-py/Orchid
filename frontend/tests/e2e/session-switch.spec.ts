@@ -512,3 +512,37 @@ test("in Orchid's window the browser's right-click menu and reload/print keys st
   expect(await prevented('main', 'keydown', { key: 'p', ctrlKey: true })).toBe(true);
   expect(await prevented('main', 'keydown', { key: 'k', ctrlKey: true })).toBe(true);
 });
+
+test('agent settings: shipped values, save, inline range error, reset, no-limit warning', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.locator('nav').getByRole('button', { name: 'Agent', exact: true }).click();
+
+  const rounds = page.getByLabel('Tool rounds per turn', { exact: true });
+  await expect(rounds).toHaveValue('12');
+  await expect(page.getByText('1–200, or 0 (no limit); default 12.')).toBeVisible();
+
+  // Out of range: shown at the field, nothing saved.
+  await rounds.fill('500');
+  await rounds.press('Enter');
+  await expect(page.getByRole('alert')).toHaveText('Out of range: 1–200, or 0 (no limit)');
+  expect((await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(12);
+
+  // A valid value saves; Reset brings back the shipped one.
+  await rounds.fill('30');
+  await rounds.press('Enter');
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(30);
+  await page.getByRole('button', { name: 'Reset Tool rounds per turn to default' }).click();
+  await expect(rounds).toHaveValue('12');
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(12);
+
+  // No limit + loop guard off: the warning says what that means; then undo both.
+  await rounds.fill('0');
+  await rounds.press('Enter');
+  await page.getByLabel('Stop repeating answers').uncheck();
+  await expect(page.getByRole('note')).toContainText('runs until the model stops on its own or you press Stop');
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).guards.loop_guard).toBe(false);
+  await page.getByLabel('Stop repeating answers').check();
+  await page.getByRole('button', { name: 'Reset Tool rounds per turn to default' }).click();
+  await expect(page.getByRole('note')).toHaveCount(0);
+});

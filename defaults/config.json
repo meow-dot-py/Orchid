@@ -77,6 +77,13 @@
     "subagent_timeout_s": 600,
     "queue_max_per_chat": 5
   },
+  "guards": {
+    "loop_guard": true,
+    "loop_span_chars": null,
+    "loop_repeats": null,
+    "repeat_call_block": true,
+    "output_cleanup": true
+  },
   "call_arg_trailers": ["</parameter>"],
   "call_markup_markers": [
     "</parameter>\n</function>",

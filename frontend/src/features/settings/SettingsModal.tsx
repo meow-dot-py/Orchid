@@ -3,12 +3,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search, Settings, X } from 'lucide-react';
 import type { AppConfig, EditionInfo, EngineStatus, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
+import { AgentSection } from './AgentSection';
 import { GeneralSection } from './GeneralSection';
 import { ModelsSection } from './ModelsSection';
 import { AboutSection, EngineSection, PermissionsSection, ProfileSection, SHORTCUTS, ShortcutsSection } from './OtherSections';
 import { ProvidersPanel } from './ProvidersPanel';
 
-export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engine' | 'permissions' | 'shortcuts' | 'about';
+export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engine' | 'agent' | 'permissions' | 'shortcuts' | 'about';
 
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
@@ -17,6 +18,7 @@ const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'providers', label: 'Providers', keywords: 'cloud api key gemini openai openrouter groq fetch models offline' },
   { id: 'profile', label: 'Profile', keywords: 'instructions about me system prompt presets commands' },
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
+  { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
   { id: 'shortcuts', label: 'Shortcuts', keywords: `keyboard keys ${SHORTCUTS.map(([k, w]) => `${k} ${w}`).join(' ')}` },
   { id: 'about', label: 'About', keywords: 'version edition home runtime keiki' },
@@ -144,6 +146,7 @@ export function SettingsModal(props: SettingsModalProps) {
             {tab === 'engine' && (
               <EngineSection engine={props.engine} sessionId={props.activeSessionId} config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />
             )}
+            {tab === 'agent' && <AgentSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'permissions' && <PermissionsSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'shortcuts' && <ShortcutsSection />}
             {tab === 'about' && <AboutSection edition={props.edition} apiVersion={props.apiVersion} />}

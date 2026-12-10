@@ -29,6 +29,31 @@ export interface AppConfig {
   permission_defaults: Record<string, PermissionLevel>;
   session_defaults: { title: string; preset: string; ctx: number };
   limits?: { queue_max_per_chat?: number } & Record<string, number | undefined>;
+  guards?: AgentGuards;
+}
+
+/** Turn-loop guards the user can turn off or tune (05-agent §14). */
+export interface AgentGuards {
+  loop_guard: boolean;
+  loop_span_chars: number | null;
+  loop_repeats: number | null;
+  repeat_call_block: boolean;
+  output_cleanup: boolean;
+}
+
+/** One agent setting's allowed values, from `GET /config/agent`. */
+export interface AgentRange {
+  field: string;
+  min: number;
+  max: number;
+  /** What 0 means ("no limit", "off"), when 0 is allowed. */
+  zero?: string;
+  nullable: boolean;
+}
+
+export interface AgentConfigInfo {
+  defaults: { limits: Record<string, number>; guards: AgentGuards };
+  ranges: AgentRange[];
 }
 
 export interface ModelProfile {

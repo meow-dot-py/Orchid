@@ -1,6 +1,7 @@
 // REST client for API v2 (spec 06) plus the event-stream subscription.
 import { recordToMessage, toPatch, toView } from './adapter';
 import type {
+  AgentConfigInfo,
   AppConfig,
   BootstrapPayload,
   ChatMessage,
@@ -87,6 +88,9 @@ export const api = {
 
   getConfig: () => req<AppConfig>('/api/config'),
   saveConfig: (cfg: Partial<AppConfig>) => req<AppConfig>('/api/config', put(cfg)),
+  getAgentConfig: () => req<AgentConfigInfo>('/api/config/agent'),
+  /** A partial update merged on the server (agent fields are range-checked). */
+  patchConfig: (patch: Record<string, unknown>) => req<AppConfig>('/api/config', put(patch)),
 
   saveModels: (models: ModelProfile[]) => req<{ models: ModelProfile[] }>('/api/models', put({ models })),
   getCheckpoints: (id: string) => req<{ turns: CheckpointTurn[] }>(`${sid(id)}/checkpoints`),

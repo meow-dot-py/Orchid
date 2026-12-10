@@ -543,6 +543,17 @@ impl LlamaEngine {
         cancel: Option<&CancellationToken>,
     ) -> Result<(), LoadFail> {
         self.stop_process().await;
+        // Another Home's Orchid may hold the configured port: take the next
+        // free one, and let requests follow it (decision 0030).
+        // A reload keeps the port it had when it can.
+        let port = crate::platform::instance::free_port_or_any(paths.llama_port(cfg.llama_port)).unwrap_or(cfg.llama_port);
+        paths.llama_port_now.store(port, std::sync::atomic::Ordering::Relaxed);
+        let mut cmd_args = cmd_args.to_vec();
+        if let Some(i) = cmd_args.iter().position(|a| a == "--port") {
+            if let Some(v) = cmd_args.get_mut(i + 1) {
+                *v = port.to_string();
+            }
+        }
         self.append_log(&format!("[orchid] Spawning: {}", cmd_args.join(" ")));
 
         let mut cmd = tokio::process::Command::new(&cmd_args[0]);
@@ -615,7 +626,7 @@ impl LlamaEngine {
             g.log_tasks = log_tasks;
         }
 
-        let health_url = format!("http://127.0.0.1:{}/health", cfg.llama_port);
+        let health_url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + Duration::from_secs(cfg.limits.engine_health_timeout_s);
 
         while Instant::now() < deadline {
@@ -662,7 +673,7 @@ impl LlamaEngine {
                     }
                     self.append_log(&format!(
                         "[orchid] Ready on 127.0.0.1:{} (-c {})",
-                        cfg.llama_port, target_ctx
+                        port, target_ctx
                     ));
                     return Ok(());
                 }

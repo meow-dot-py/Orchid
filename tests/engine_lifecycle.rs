@@ -192,3 +192,29 @@ async fn test_engine_refuses_cloud_models_and_empty_paths() {
     assert!(err.contains("GGUF file not found"), "{err}");
     assert!(!state.engine.logs().iter().any(|l| l.contains("Spawning")), "llama-server was never started");
 }
+
+/// Decision 0030: another Home's llama-server holds the configured port. The
+/// engine starts on a port of its own and local requests follow it.
+#[tokio::test]
+async fn test_engine_moves_off_a_taken_port_and_requests_follow() {
+    let fx = setup(false, &[]);
+    let squatter = TcpListener::bind(("127.0.0.1", fx.port)).unwrap();
+    let state = AppState::new(fx.paths.clone());
+    let st = state.engine.load(&fx.paths, "fake", Some(4096), false, None).await.expect("loads on another port");
+    assert_eq!(st.state, EngineState::Ready);
+    let got = fx.paths.llama_port(fx.port);
+    assert_ne!(got, fx.port, "it moved off the taken port");
+    assert!(port_open(got));
+
+    // A local endpoint resolved now points at the port the engine got.
+    let cfg = orchid::profile::config::load_config(&fx.paths).unwrap();
+    let model = orchid::profile::config::get_model_by_id(&fx.paths, "fake").unwrap().unwrap();
+    let ep = orchid::inference::providers::endpoint_for(&fx.paths, &cfg, &state.creds, &model).unwrap();
+    assert_eq!(ep.url(), format!("http://127.0.0.1:{got}/v1/chat/completions"));
+
+    // A reload keeps that port.
+    state.engine.ensure_loaded(&fx.paths, "fake", 2048, false, None).await.unwrap();
+    assert_eq!(fx.paths.llama_port(fx.port), got);
+    state.engine.unload().await;
+    drop(squatter);
+}

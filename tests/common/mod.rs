@@ -36,8 +36,9 @@ pub fn fake_llama_exe() -> PathBuf {
     .clone()
 }
 
-/// Extra args that keep the fake engine process alive without binding its
-/// port, for tests whose own in-process mock serves the llama HTTP API.
-pub fn fake_engine_no_listen_args() -> Vec<String> {
-    vec!["--fake-no-listen".to_string()]
+/// Extra args that make the fake engine relay to the test's own in-process
+/// mock of the llama HTTP API on `mock_port` (the engine listens on a free
+/// port of its own choosing, decision 0030).
+pub fn fake_engine_forward_args(mock_port: u16) -> Vec<String> {
+    vec!["--fake-forward-to".to_string(), mock_port.to_string()]
 }

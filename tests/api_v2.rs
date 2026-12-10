@@ -220,7 +220,7 @@ impl H {
             gguf_path: "m.gguf".into(),
             mmproj_path: Some("mm.gguf".into()),
             supports_thinking: true,
-            extra_args: common::fake_engine_no_listen_args(),
+            extra_args: common::fake_engine_forward_args(llama_port),
             ..ModelProfile::default()
         };
         tweak(&mut model);
@@ -938,7 +938,8 @@ async fn test_subagents_engine_rule_parallel_permissions_cancel() {
     let h = H::new().await;
     // A second local model and a cloud provider served by the same mock.
     let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
-    reg.models.push(ModelProfile { id: "m2".into(), label: "Other local".into(), gguf_path: "m.gguf".into(), extra_args: common::fake_engine_no_listen_args(), ..ModelProfile::default() });
+    let mock_port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    reg.models.push(ModelProfile { id: "m2".into(), label: "Other local".into(), gguf_path: "m.gguf".into(), extra_args: common::fake_engine_forward_args(mock_port), ..ModelProfile::default() });
     reg.models.push(ModelProfile { id: "cl-a".into(), label: "Cloud A".into(), provider: "cl".into(), remote_model: Some("a".into()), ..ModelProfile::default() });
     save_models(&h.paths, reg).unwrap();
     let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;

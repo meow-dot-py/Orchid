@@ -17,6 +17,7 @@ pub fn run_webview_or_fallback(
     paths: &crate::platform::paths::RuntimePaths,
     ui_url: &str,
     shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _focus: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<(), String> {
     run_app_browser_mode(paths, ui_url, &shutdown_flag)
 }

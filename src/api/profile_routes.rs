@@ -266,6 +266,26 @@ pub(crate) struct NotifyReq {
     body: String,
 }
 
+/// Who answers here (02-architecture §1): startup compares the nonce with its
+/// own before trusting the server on its port.
+pub(crate) async fn instance_ep(State(state): State<AppState>) -> Json<Value> {
+    let mode = state.instance.mode.lock().map(|m| m.clone()).unwrap_or_default();
+    Json(json!({ "pid": std::process::id(), "nonce": state.instance.nonce, "mode": mode }))
+}
+
+/// Bring this Orchid's window to the front: a second launch of the same Home
+/// asks for it (decision 0030). Loopback only.
+pub(crate) async fn focus_ep(
+    State(state): State<AppState>,
+    ci: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+) -> ApiResult<Json<Value>> {
+    if ci.is_some_and(|c| !c.0.ip().is_loopback()) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Only the PC itself can focus the window"));
+    }
+    let sent = state.instance.focus.lock().ok().and_then(|g| g.as_ref().map(|tx| tx.send(()).is_ok())).unwrap_or(false);
+    Ok(Json(json!({ "focused": sent })))
+}
+
 /// Show a native Windows notification from the desktop window (07-ui §6).
 /// Only the PC itself may ask: a phone or another browser gets 403.
 pub(crate) async fn notify_ep(

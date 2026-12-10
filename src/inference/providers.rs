@@ -104,6 +104,25 @@ pub struct Endpoint {
     /// Model name sent in the request body.
     pub model_name: String,
     pub headers: HeaderMap,
+    /// Local only: the engine's live port and config's, so the URL follows a
+    /// reload onto another port (decision 0030).
+    pub local_port: Option<(std::sync::Arc<std::sync::atomic::AtomicU16>, u16)>,
+}
+
+impl Endpoint {
+    /// Where to send the chat request now.
+    pub fn url(&self) -> String {
+        match &self.local_port {
+            Some((now, configured)) => {
+                let p = match now.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => *configured,
+                    p => p,
+                };
+                format!("http://127.0.0.1:{p}/v1/chat/completions")
+            }
+            None => self.chat_url.clone(),
+        }
+    }
 }
 
 pub fn is_cloud(model: &ModelProfile) -> bool {
@@ -140,6 +159,7 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
         models_url: format!("{base}/models"),
         model_name: String::new(),
         headers: headers_for(p, &key)?,
+        local_port: None,
     })
 }
 
@@ -151,10 +171,11 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             local: true,
             provider_id: LOCAL.into(),
             label: "llama-server".into(),
-            chat_url: format!("http://127.0.0.1:{}/v1/chat/completions", cfg.llama_port),
+            chat_url: format!("http://127.0.0.1:{}/v1/chat/completions", paths.llama_port(cfg.llama_port)),
             models_url: String::new(),
             model_name: model.id.clone(),
             headers: HeaderMap::new(),
+            local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }
     if cfg.offline {

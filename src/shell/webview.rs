@@ -10,14 +10,17 @@ use std::time::Duration;
 pub(crate) enum UiEvent {
     Reveal,
     Ipc(String),
+    /// The same Home was launched again: come to the front (decision 0030).
+    Focus,
 }
 
 pub fn run_webview_or_fallback(
     paths: &RuntimePaths,
     ui_url: &str,
     shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    focus: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<(), String> {
-    if let Err(err) = run_webview_window(paths, ui_url, &shutdown_flag) {
+    if let Err(err) = run_webview_window(paths, ui_url, &shutdown_flag, focus) {
         eprintln!("[orchid] WebView2 unavailable ({err}); falling back to Chromium --app mode.");
         return run_app_browser_mode(paths, ui_url, &shutdown_flag);
     }
@@ -28,6 +31,7 @@ pub(crate) fn run_webview_window(
     paths: &RuntimePaths,
     ui_url: &str,
     shutdown_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    focus: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
@@ -45,6 +49,15 @@ pub(crate) fn run_webview_window(
     let proxy_load = event_loop.create_proxy();
     let proxy_timer = event_loop.create_proxy();
     let proxy_ipc = event_loop.create_proxy();
+    if let Some(rx) = focus {
+        let proxy_focus = event_loop.create_proxy();
+        // Ends when the API side drops its sender.
+        std::thread::spawn(move || {
+            for () in rx {
+                let _ = proxy_focus.send_event(UiEvent::Focus);
+            }
+        });
+    }
 
     let state_path = paths.runtime.join("window-state.json");
     let saved = WindowState::load(&state_path);
@@ -135,6 +148,16 @@ pub(crate) fn run_webview_window(
                     #[cfg(windows)]
                     refresh_win32_frame(&window);
                 }
+            }
+            Event::UserEvent(UiEvent::Focus) => {
+                if !shown_once {
+                    shown_once = true;
+                    window.set_visible(true);
+                    #[cfg(windows)]
+                    refresh_win32_frame(&window);
+                }
+                window.set_minimized(false);
+                window.set_focus();
             }
             Event::UserEvent(UiEvent::Ipc(cmd)) => match cmd.as_str() {
                 "minimize" => window.set_minimized(true),

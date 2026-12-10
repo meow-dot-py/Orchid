@@ -130,7 +130,7 @@ pub(crate) async fn stream_llm_once(
 
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(stopped()),
-        r = http.post(&ep.chat_url).headers(ep.headers.clone()).json(payload).send() => r.map_err(net)?,
+        r = http.post(ep.url()).headers(ep.headers.clone()).json(payload).send() => r.map_err(net)?,
     };
 
     if !resp.status().is_success() {

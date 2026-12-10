@@ -244,6 +244,20 @@ async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> 
         .unwrap()
 }
 
+/// Copy bytes both ways between the engine's connection and the mock.
+fn relay(client: std::net::TcpStream, target: u16) {
+    let Ok(upstream) = std::net::TcpStream::connect(("127.0.0.1", target)) else { return };
+    let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else { return };
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut c_read, &mut u_write);
+        let _ = u_write.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut u_read, mut c_write) = (upstream, client);
+    let _ = std::io::copy(&mut u_read, &mut c_write);
+    let _ = c_write.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -257,11 +271,16 @@ async fn main() {
   Vulkan0: Mock GPU (8192 MiB, 6144 MiB free)");
         return;
     }
-    // Spawned by the engine as "llama-server": stay alive, the mock answers HTTP.
-    if args.iter().any(|a| a == "--fake-no-listen") {
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
+    // Spawned by the engine as "llama-server": listen on the port the engine
+    // chose (decision 0030) and relay to the mock, which answers HTTP.
+    if let Some(i) = args.iter().position(|a| a == "--fake-forward-to") {
+        let target: u16 = args[i + 1].parse().unwrap();
+        let own: u16 = args.iter().position(|a| a == "--port").and_then(|j| args.get(j + 1)).and_then(|p| p.parse().ok()).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", own)).unwrap();
+        for client in listener.incoming().flatten() {
+            std::thread::spawn(move || relay(client, target));
         }
+        return;
     }
     let port: u16 = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(5199);
 
@@ -296,7 +315,7 @@ async fn main() {
                 id: local_id.into(),
                 label: if demo() { "Qwen3.5 9B".into() } else { "E2E Mock".into() },
                 gguf_path: "e2e.gguf".into(),
-                extra_args: vec!["--fake-no-listen".into()],
+                extra_args: vec!["--fake-forward-to".into(), llama_port.to_string()],
                 ..ModelProfile::default()
             }, ModelProfile {
                 id: "mockcloud-m".into(),

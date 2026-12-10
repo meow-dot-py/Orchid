@@ -96,5 +96,6 @@ libc = "0.2"
 winresource = "0.1"
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
 rust_xlsxwriter = "0.79"
 tempfile = "3"

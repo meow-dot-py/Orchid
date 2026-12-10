@@ -70,7 +70,7 @@ pub(crate) async fn non_streaming_llm_helper(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
-        .post(&ep.chat_url)
+        .post(ep.url())
         .headers(ep.headers.clone())
         .json(&Value::Object(payload))
         .send()

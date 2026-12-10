@@ -71,6 +71,27 @@ pub struct AppState {
     /// Deletes from the Files panel go to the Recycle Bin; tests turn this
     /// off so they never fill the real one.
     pub use_recycle_bin: bool,
+    /// Who this Orchid is (02-architecture §1, decision 0030).
+    pub instance: Arc<Instance>,
+}
+
+/// This process's identity for the own-server check, and the way to bring
+/// its window forward when the same Home is launched again.
+pub struct Instance {
+    pub nonce: String,
+    /// `window`, `app` or `browser`.
+    pub mode: std::sync::Mutex<String>,
+    pub focus: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Instance {
+    fn new() -> Self {
+        Self {
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            mode: std::sync::Mutex::new("window".into()),
+            focus: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 impl AppState {
@@ -89,6 +110,7 @@ impl AppState {
             requests: RequestLog::default(),
             creds,
             use_recycle_bin: true,
+            instance: Arc::new(Instance::new()),
         }
     }
 
@@ -160,6 +182,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/pick-folder", post(profile_routes::pick_folder_ep))
         .route("/system/open-url", post(profile_routes::open_url_ep))
         .route("/system/notify", post(profile_routes::notify_ep))
+        .route("/system/instance", get(profile_routes::instance_ep))
+        .route("/system/focus", post(profile_routes::focus_ep))
         .route("/providers", get(get_providers_ep).put(put_providers_ep))
         .route("/providers/:id/key", axum::routing::put(put_key_ep).delete(delete_key_ep))
         .route("/providers/:id/test", post(test_provider_ep))

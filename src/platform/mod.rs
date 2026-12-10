@@ -3,6 +3,7 @@ pub mod credentials;
 pub mod dialogs;
 pub mod gpu_memory;
 pub mod hardware;
+pub mod instance;
 pub mod paths;
 pub mod notify;
 pub mod open;

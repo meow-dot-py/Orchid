@@ -51,6 +51,9 @@ pub struct RuntimePaths {
     pub sessions_root: PathBuf,
     /// The runtime is a temp dir this process created and must wipe on exit.
     pub owns_ephemeral_runtime: bool,
+    /// The port llama-server actually got (0 = not started: config's). Shared
+    /// by every clone, so requests follow the engine (decision 0030).
+    pub llama_port_now: std::sync::Arc<std::sync::atomic::AtomicU16>,
 }
 
 const PORTABLE_FLAG: &str = "portable.flag";
@@ -101,6 +104,7 @@ impl RuntimePaths {
             runtime,
             sessions_root,
             owns_ephemeral_runtime,
+            llama_port_now: Default::default(),
         })
     }
 
@@ -123,6 +127,7 @@ impl RuntimePaths {
             home: root,
             runtime,
             owns_ephemeral_runtime: false,
+            llama_port_now: Default::default(),
         }
     }
 
@@ -205,6 +210,14 @@ impl RuntimePaths {
     }
     pub fn index_dir(&self) -> PathBuf {
         self.runtime.join("index")
+    }
+
+    /// Where this Home's llama-server listens: the port it got, else config's.
+    pub fn llama_port(&self, configured: u16) -> u16 {
+        match self.llama_port_now.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => configured,
+            p => p,
+        }
     }
 
     pub fn ensure_dirs(&self) -> io::Result<()> {

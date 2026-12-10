@@ -173,3 +173,22 @@ async fn test_ordered_shutdown_kills_engine_and_wipes_portable_runtime() {
         work_dir.display()
     );
 }
+
+/// A cloud model never reaches llama-server, and an empty GGUF path (which
+/// resolves to the Home folder) is refused instead of handed over.
+#[tokio::test]
+async fn test_engine_refuses_cloud_models_and_empty_paths() {
+    let fx = setup(false, &[]);
+    let mut reg = orchid::profile::config::load_models(&fx.paths).unwrap();
+    reg.models.push(ModelProfile { id: "cloudy".into(), label: "Cloudy".into(), provider: "gem".into(), remote_model: Some("g".into()), ..ModelProfile::default() });
+    reg.models.push(ModelProfile { id: "nopath".into(), label: "No path".into(), gguf_path: String::new(), ..ModelProfile::default() });
+    save_models(&fx.paths, reg).unwrap();
+    let state = AppState::new(fx.paths.clone());
+
+    let err = state.engine.load(&fx.paths, "cloudy", Some(4096), false, None).await.unwrap_err();
+    assert!(err.contains("cloud model"), "{err}");
+    assert_eq!(state.engine.status().state, EngineState::Idle, "a refused cloud load leaves the engine alone");
+    let err = state.engine.load(&fx.paths, "nopath", Some(4096), false, None).await.unwrap_err();
+    assert!(err.contains("GGUF file not found"), "{err}");
+    assert!(!state.engine.logs().iter().any(|l| l.contains("Spawning")), "llama-server was never started");
+}

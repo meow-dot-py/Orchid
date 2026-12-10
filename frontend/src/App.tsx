@@ -343,6 +343,9 @@ export default function App() {
 
   /** Load the draft model; on failure re-read the real engine state. */
   const loadEngine = async (vision: boolean, pending: string, ready?: string) => {
+    // A cloud model never goes to the local engine.
+    const target = models.find((m) => m.id === drafts.modelId);
+    if (target && target.provider && target.provider !== 'local') return null;
     setEngine((e) => ({ ...e, state: 'loading' }));
     showToast(pending);
     try {

@@ -433,8 +433,14 @@ impl LlamaEngine {
             Err(m) => return Err(self.fail(m)),
         };
 
+        // A cloud model has nothing to load; refuse without touching the
+        // engine's state (the running local model, if any, stays as it is).
+        if crate::inference::providers::is_cloud(&model) {
+            return Err(format!("{} is a cloud model: the local engine has nothing to load.", model.label));
+        }
         let gguf_resolved = paths.resolve_project_path(&model.gguf_path);
-        if !gguf_resolved.exists() {
+        // An empty path resolves to the Home folder, which exists: require a file.
+        if model.gguf_path.trim().is_empty() || !gguf_resolved.is_file() {
             let msg = format!("GGUF file not found: {}", gguf_resolved.display());
             let mut g = self.inner.lock().unwrap();
             g.state = EngineState::Error;

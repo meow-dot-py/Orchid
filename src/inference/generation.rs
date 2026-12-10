@@ -154,6 +154,20 @@ pub fn anti_repeat(mut s: SamplerProfile) -> SamplerProfile {
 /// Sampler fields, budgets and the effort wire, written into a chat request.
 /// `local` adds llama.cpp-only fields (DRY, top_k, min_p, repeat_penalty,
 /// the thinking budget under `thinking_budget_field`).
+/// Effort fields a cloud provider understands: the OpenAI-standard
+/// `reasoning_effort`. Template fields such as `chat_template_kwargs` are
+/// llama.cpp-only, and strict APIs (Gemini) reject unknown fields.
+const CLOUD_EFFORT_FIELDS: [&str; 1] = ["reasoning_effort"];
+
+/// The effort wire for this endpoint: all of it for the local engine, only
+/// the standard fields for a cloud provider.
+pub fn effort_fields(wire: &Map<String, Value>, local: bool) -> Map<String, Value> {
+    wire.iter()
+        .filter(|(k, _)| local || CLOUD_EFFORT_FIELDS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 pub fn apply_to_payload(r: &Resolved, payload: &mut Map<String, Value>, local: bool, ctx_len: u32, thinking_budget_field: &str) {
     let s = &r.samplers;
     payload.insert("temperature".into(), json!(s.temperature));
@@ -175,7 +189,7 @@ pub fn apply_to_payload(r: &Resolved, payload: &mut Map<String, Value>, local: b
             payload.insert(thinking_budget_field.into(), json!(b));
         }
     }
-    for (k, v) in &r.effort_wire {
-        payload.insert(k.clone(), v.clone());
+    for (k, v) in effort_fields(&r.effort_wire, local) {
+        payload.insert(k, v);
     }
 }

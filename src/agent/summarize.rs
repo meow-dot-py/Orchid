@@ -58,7 +58,8 @@ pub(crate) async fn non_streaming_llm_helper(
     payload.insert("max_tokens".into(), json!(cfg.helper.max_tokens));
     if let Some(m) = model.as_ref().filter(|m| m.supports_thinking) {
         let families = load_families(paths);
-        for (k, v) in families.effort_wire(families.for_model(m), Effort::Off) {
+        let wire = families.effort_wire(families.for_model(m), Effort::Off);
+        for (k, v) in crate::inference::generation::effort_fields(&wire, ep.local) {
             payload.insert(k, v);
         }
     }

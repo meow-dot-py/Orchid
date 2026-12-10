@@ -200,8 +200,13 @@ async fn test_cloud_provider_flow() {
     let (auth, body) = h.cloud.seen.lock().unwrap()[0].clone();
     assert_eq!(auth, "Bearer good");
     assert_eq!(body["model"], "gemini-x", "the provider's own model name");
-    for local_only in ["dry_multiplier", "top_k", "min_p", "thinking_budget_tokens", "return_progress"] {
-        assert!(body.get(local_only).is_none(), "{local_only} is llama.cpp-only");
+    for local_only in ["dry_multiplier", "top_k", "min_p", "thinking_budget_tokens", "return_progress", "chat_template_kwargs"] {
+        assert!(body.get(local_only).is_none(), "{local_only} is llama.cpp-only: {body}");
+    }
+    // A thinking model's effort goes as the standard field (med → "medium").
+    let added_model = h.send(reqwest::Method::GET, "/models", json!(null)).await.1["models"].as_array().unwrap().iter().find(|m| m["id"] == "gem-gemini-x").cloned().unwrap();
+    if added_model["supports_thinking"] == true {
+        assert_eq!(body["reasoning_effort"], "medium", "{body}");
     }
     let (_, eng) = h.send(reqwest::Method::GET, "/engine", json!(null)).await;
     assert_eq!(eng["state"], "idle", "a cloud turn never loads the local engine");

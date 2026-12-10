@@ -474,4 +474,8 @@ async fn test_live_paths_roots_ignored_files_and_command_hints() {
     assert!(out["output"].as_str().unwrap().contains("drop the @/ prefix"), "{out}");
     let out = run_python_tool(&paths, &sid, "print(open('notes.txt').read())", &ctrl).await.unwrap();
     assert_eq!(out["exit_code"], 0, "{out}");
+
+    // read_file without @/ for a file of the linked folder names the right path.
+    let err = run_read_file(&paths, &sid, "notes.txt", 1, 150).unwrap_err();
+    assert!(err.contains("There is @/notes.txt in the linked folder"), "{err}");
 }

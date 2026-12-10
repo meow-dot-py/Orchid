@@ -117,8 +117,11 @@ pub struct AppConfig {
     pub notifications: bool,
     /// Ask before a chat's first cloud message (04-inference §1, decision 0027).
     pub confirm_cloud: bool,
-    /// Phrases that mark an announced-but-not-taken next step (05-agent §1 item 8).
+    /// Phrases that mark an announced-but-not-taken next step (05-agent §1 item 9).
     pub next_step_cues: Vec<String>,
+    /// Tool-call markup that, inside a call's arguments, means the model wrote
+    /// several calls into one: the call is refused, not run (05-agent §4).
+    pub call_markup_markers: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }

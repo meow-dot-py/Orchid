@@ -284,9 +284,20 @@ pub(crate) async fn stream_llm_once(
     // A reply that is only a role name ("user"): the model began a fake next
     // turn and stopped, or a leak marker cut the rest of it ("user" + a tool
     // schema; live test, 2026-12-10).
+    // Content held back by the thinking-tag splitter arrives only now: the
+    // markers and the role-line check run on it too.
+    if end == StreamEnd::Done {
+        if let Some(pos) = guard.leak_markers.iter().filter(|m| !m.is_empty()).filter_map(|m| round.content.find(m.as_str())).min() {
+            round.content.truncate(pos);
+            let kept = round.content.trim_end().len();
+            round.content.truncate(kept);
+            end = StreamEnd::Leak;
+        }
+    }
     if matches!(end, StreamEnd::Done | StreamEnd::Leak)
         && tool_calls_map.is_empty()
-        && guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w))
+        && (opens_with_role(&round.content, &guard.leak_replies)
+            || guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w)))
     {
         round.content.clear();
         end = StreamEnd::Leak;

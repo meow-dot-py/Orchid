@@ -77,6 +77,11 @@
     "subagent_timeout_s": 600,
     "queue_max_per_chat": 5
   },
+  "call_markup_markers": [
+    "</parameter>\n</function>",
+    "</function>\n</tool_call>",
+    "<tool_call>\n<function="
+  ],
   "next_step_cues": [
     "I'll ",
     "I will ",

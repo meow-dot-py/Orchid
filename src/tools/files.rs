@@ -32,6 +32,19 @@ fn ws(paths: &RuntimePaths, session_id: &str, raw: &str) -> Result<(SessionMeta,
     Ok((meta, w))
 }
 
+/// "File not found", naming the same path in the other root when it exists
+/// there (models drop or add the @/ prefix; live test, 2026-12-10).
+fn not_found(meta: &SessionMeta, w: &WsPath) -> String {
+    if w.root == "files" && !w.rel.is_empty() {
+        if let Some(dir) = workspace::linked_dir(meta) {
+            if dir.join(&w.rel).is_file() {
+                return format!("File not found: {}. There is @/{} in the linked folder: use that path.", w.display(), w.rel);
+            }
+        }
+    }
+    format!("File not found: {}", w.display())
+}
+
 /// Refuse writes into a read-only linked folder.
 fn check_writable(meta: &SessionMeta, w: &WsPath) -> Result<(), String> {
     if w.root == "linked" && linked_read_only(meta) {
@@ -450,10 +463,10 @@ pub fn run_read_file(
     start_line: usize,
     end_line: usize,
 ) -> Result<Value, String> {
-    let (_, w) = ws(paths, session_id, rel_path)?;
+    let (meta, w) = ws(paths, session_id, rel_path)?;
     let target = w.abs.clone();
     if !target.is_file() {
-        return Err(format!("File not found: {}", w.display()));
+        return Err(not_found(&meta, &w));
     }
     let rel_path = w.display();
     let rel_path = rel_path.as_str();
@@ -554,10 +567,10 @@ pub fn compute_edits_patch(
     rel_path: &str,
     edits: &[(String, String)],
 ) -> Result<(String, String), String> {
-    let (_, w) = ws(paths, session_id, rel_path)?;
+    let (meta, w) = ws(paths, session_id, rel_path)?;
     let target = w.abs.clone();
     if !target.is_file() {
-        return Err(format!("File not found: {}", w.display()));
+        return Err(not_found(&meta, &w));
     }
     let bytes = fs::read(&target).map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
     let original = String::from_utf8_lossy(&bytes).into_owned();
@@ -693,7 +706,7 @@ pub fn run_delete_file(paths: &RuntimePaths, session_id: &str, rel_path: &str) -
         return Err(format!("{} is a folder; delete_file removes files only.", w.display()));
     }
     if !w.abs.is_file() {
-        return Err(format!("File not found: {}", w.display()));
+        return Err(not_found(&meta, &w));
     }
     let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
     fs::remove_file(&w.abs).map_err(|e| format!("Failed deleting {}: {e}", w.display()))?;
@@ -724,9 +737,9 @@ pub const VIEW_IMAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// `view_image`: check the path and return `(display path, abs path, mime)`;
 /// the turn loop attaches the pixels to the next round.
 pub fn check_view_image(paths: &RuntimePaths, session_id: &str, rel_path: &str) -> Result<(String, std::path::PathBuf, &'static str), String> {
-    let (_, w) = ws(paths, session_id, rel_path)?;
+    let (meta, w) = ws(paths, session_id, rel_path)?;
     if !w.abs.is_file() {
-        return Err(format!("File not found: {}", w.display()));
+        return Err(not_found(&meta, &w));
     }
     let ext = w.abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mime = match ext.as_str() {

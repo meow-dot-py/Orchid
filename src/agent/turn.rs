@@ -767,6 +767,16 @@ fn group_level(ctx: &TurnCtx<'_>, group: &str) -> PermissionLevel {
         .unwrap_or(PermissionLevel::Off)
 }
 
+/// Some string in the arguments holds one of `markers`.
+fn has_markup(v: &Value, markers: &[String]) -> bool {
+    match v {
+        Value::String(t) => markers.iter().any(|m| !m.is_empty() && t.contains(m.as_str())),
+        Value::Array(a) => a.iter().any(|x| has_markup(x, markers)),
+        Value::Object(o) => o.values().any(|x| has_markup(x, markers)),
+        _ => false,
+    }
+}
+
 /// Permission step: fresh level check, and an approval card when the level
 /// is `ask` (or `force_ask`, e.g. a first cloud delegation).
 pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken, force_ask: bool) -> Authorized {
@@ -797,6 +807,14 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     if let Err(e) = &parsed {
         rec.status = ToolStatus::Error;
         rec.output = format!("The arguments for {name} were not valid JSON ({e}). Call it again with valid JSON arguments.");
+        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+    }
+    // Tool-call markup inside the arguments: several calls written into one
+    // (seen live: a garbled PowerShell line was run). Refuse it.
+    let markers = load_config(ctx.paths).map(|c| c.call_markup_markers).unwrap_or_default();
+    if has_markup(&args, &markers) {
+        rec.status = ToolStatus::Error;
+        rec.output = format!("The arguments for {name} contain tool-call markup (several calls written into one), so it was not run. Make one call per tool, each with plain arguments.");
         return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
     }
 

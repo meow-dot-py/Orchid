@@ -767,6 +767,23 @@ fn group_level(ctx: &TurnCtx<'_>, group: &str) -> PermissionLevel {
         .unwrap_or(PermissionLevel::Off)
 }
 
+/// Remove any of `trailers` from the end of every string in the arguments.
+fn strip_trailers(v: &mut Value, trailers: &[String]) {
+    match v {
+        Value::String(t) => {
+            for tr in trailers.iter().filter(|t| !t.is_empty()) {
+                let trimmed = t.trim_end();
+                if let Some(rest) = trimmed.strip_suffix(tr.as_str()) {
+                    *t = rest.trim_end().to_string();
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| strip_trailers(x, trailers)),
+        Value::Object(o) => o.values_mut().for_each(|x| strip_trailers(x, trailers)),
+        _ => {}
+    }
+}
+
 /// Some string in the arguments holds one of `markers`.
 fn has_markup(v: &Value, markers: &[String]) -> bool {
     match v {
@@ -788,7 +805,11 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     } else {
         serde_json::from_str(raw_args).map_err(|e| e.to_string())
     };
-    let args = parsed.clone().unwrap_or_else(|_| json!({}));
+    let cfg = load_config(ctx.paths).unwrap_or_default();
+    // Some tool-call parsers leave the format's closing tag on a value
+    // ("@/brand.docx</parameter>"; live test, 2026-12-10): drop it.
+    let mut args = parsed.clone().unwrap_or_else(|_| json!({}));
+    strip_trailers(&mut args, &cfg.call_arg_trailers);
     let def = find_tool_def(&name);
     let group = def.as_ref().map(|d| d.group).unwrap_or("unknown");
     let mut rec = ToolCallRecord {
@@ -811,8 +832,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     }
     // Tool-call markup inside the arguments: several calls written into one
     // (seen live: a garbled PowerShell line was run). Refuse it.
-    let markers = load_config(ctx.paths).map(|c| c.call_markup_markers).unwrap_or_default();
-    if has_markup(&args, &markers) {
+    if has_markup(&args, &cfg.call_markup_markers) {
         rec.status = ToolStatus::Error;
         rec.output = format!("The arguments for {name} contain tool-call markup (several calls written into one), so it was not run. Make one call per tool, each with plain arguments.");
         return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);

@@ -122,6 +122,9 @@ pub struct AppConfig {
     /// Tool-call markup that, inside a call's arguments, means the model wrote
     /// several calls into one: the call is refused, not run (05-agent §4).
     pub call_markup_markers: Vec<String>,
+    /// A format's closing tag some parsers leave at the end of a value; it is
+    /// removed from every string argument (05-agent §1 item 10).
+    pub call_arg_trailers: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }

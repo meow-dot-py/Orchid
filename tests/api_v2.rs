@@ -1277,5 +1277,28 @@ async fn test_live_findings_leak_next_step_and_quoted_paths() {
     let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
     assert_eq!(call["status"], "error", "{fin}");
     assert!(call["output"].as_str().unwrap().contains("tool-call markup"), "{fin}");
+
+    // 7. The fake turn sent as reasoning only, no answer: not promoted.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::ReasoningOnly("user\nGot it. Now read and analyze these project docs."),
+        Script::Text("Moved, copied and deleted."),
+    ]);
+    let t7 = h.send(&sid, "chores 3", json!([])).await;
+    let fin = h.finished(&t7).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.last().unwrap()["content"], "Moved, copied and deleted.", "{fin}");
+    assert!(!fin.to_string().contains("Got it. Now read"), "{fin}");
+
+    // 8. A closing tag left on a path value is dropped before the call runs.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "read_file", args: json!({ "path": "a.txt</parameter>" }) },
+        Script::Text("Read it."),
+    ]);
+    let t8 = h.send(&sid, "read a", json!([])).await;
+    let fin = h.finished(&t8).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "done", "{fin}");
+    assert_eq!(call["args"]["path"], "a.txt", "{fin}");
     assert!(!rounds.iter().any(|r| r["content"] == "user"), "{fin}");
 }

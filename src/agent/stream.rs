@@ -294,6 +294,17 @@ pub(crate) async fn stream_llm_once(
             end = StreamEnd::Leak;
         }
     }
+    // The fake turn can come as reasoning with no answer; the turn would then
+    // promote it to the answer. Drop it here instead.
+    if matches!(end, StreamEnd::Done | StreamEnd::Leak)
+        && tool_calls_map.is_empty()
+        && round.content.trim().is_empty()
+        && (opens_with_role(&round.thinking, &guard.leak_replies)
+            || guard.leak_replies.iter().any(|w| round.thinking.trim().eq_ignore_ascii_case(w)))
+    {
+        round.thinking.clear();
+        end = StreamEnd::Leak;
+    }
     if matches!(end, StreamEnd::Done | StreamEnd::Leak)
         && tool_calls_map.is_empty()
         && (opens_with_role(&round.content, &guard.leak_replies)

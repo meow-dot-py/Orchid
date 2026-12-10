@@ -1,0 +1,293 @@
+//! On-disk session shapes (spec 03 §4–§6): `session.json` schema 2 and the
+//! records of `messages.jsonl`.
+
+use crate::inference::Effort;
+use crate::permissions::PermissionMap;
+use crate::profile::config::SamplerProfile;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const SESSION_SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model_id: String,
+    pub ctx: u32,
+    pub effort: Effort,
+    pub vision: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationMode {
+    #[default]
+    ModelDefault,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Generation {
+    pub mode: GenerationMode,
+    pub custom: Option<SamplerProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AboutMe {
+    pub enabled: bool,
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Workspace {
+    pub linked_folder: Option<String>,
+    pub access: String,
+    pub rules_file: Option<String>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            linked_folder: None,
+            access: "read_write".to_string(),
+            rules_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Compaction {
+    pub summary: String,
+    pub through_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Fork {
+    pub from_session_id: String,
+    pub from_message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Usage {
+    pub context_tokens: u64,
+}
+
+/// `session.json`. Unknown fields are kept in `extra` and written back, so a
+/// newer version's additions survive an older binary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMeta {
+    pub schema: u32,
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub pending_folder_rename: Option<String>,
+    pub model: ModelSelection,
+    #[serde(default)]
+    pub generation: Generation,
+    pub preset: String,
+    pub permissions: PermissionMap,
+    #[serde(default)]
+    pub plan_mode: bool,
+    /// Set once the user confirms sending this session to a cloud provider.
+    #[serde(default)]
+    pub cloud_confirmed: bool,
+    /// Kept at the top of the sidebar.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub about_me: AboutMe,
+    #[serde(default)]
+    pub workspace: Workspace,
+    #[serde(default)]
+    pub compaction: Compaction,
+    #[serde(default)]
+    pub fork: Option<Fork>,
+    #[serde(default)]
+    pub usage: Usage,
+    /// True until the first auto-title (or a manual rename) replaces the
+    /// provisional title.
+    #[serde(default)]
+    pub title_is_provisional: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Sidebar row (`GET /api/sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub folder: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub provider: String,
+    pub model_id: String,
+    pub message_count: usize,
+    pub cloud: bool,
+    pub pinned: bool,
+    /// A folder is linked to this chat.
+    pub linked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionFileInfo {
+    pub name: String,
+    pub size: u64,
+    pub ext: String,
+    pub is_image: bool,
+    pub is_text: bool,
+    pub lines: Option<usize>,
+    pub tier: String,
+}
+
+// ---- messages.jsonl ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Done,
+    User,
+    Error,
+    LoopGuard,
+    MaxRounds,
+    MaxTokens,
+    /// Reasoning ran past its budget and could not be closed by Orchid.
+    ThinkingBudget,
+    PermissionRevoked,
+    /// Not enough context left for another round (05-agent §1 item 6).
+    ContextFull,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Blocked,
+    Declined,
+    Cancelled,
+    Running,
+    Done,
+    Error,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCallRecord {
+    pub call_id: String,
+    pub name: String,
+    pub args: Value,
+    pub status: ToolStatus,
+    pub output: String,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifacts_changed: bool,
+    /// Set on `delegate` calls: the sub-agent run in `agents/<id>.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// One model call inside a turn: optional thinking and text, then the tool
+/// calls it made (spec 03 §5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Round {
+    #[serde(default)]
+    pub thinking: String,
+    #[serde(default)]
+    pub think_ms: u64,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Set when the loop guard stopped this round (spec 04 §4.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard: Option<LoopInfo>,
+}
+
+/// What the loop guard saw, so the UI can collapse the repeated tail.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoopInfo {
+    /// `thinking` or `content`.
+    pub channel: String,
+    /// One copy of the repeated text.
+    pub sample: String,
+    /// Back-to-back copies seen (0 = low word variety rather than a cycle).
+    pub repeats: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserMessage {
+    pub id: String,
+    pub at: String,
+    pub text: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssistantMessage {
+    pub id: String,
+    pub at: String,
+    pub turn_id: String,
+    pub model: ModelRef,
+    pub rounds: Vec<Round>,
+    pub stop_reason: StopReason,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Stable code of `error` (`auth`, `quota`, `provider`, …), so the UI can
+    /// offer the right next action after a reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub telemetry: Value,
+    /// Set on records converted from the old flat `steps` format, whose
+    /// original round boundaries are unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migrated: bool,
+    /// Id of the assistant message this one continues (Continue action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+}
+
+impl AssistantMessage {
+    /// Final answer text: the last round's content.
+    pub fn final_text(&self) -> &str {
+        self.rounds.last().map(|r| r.content.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Marker {
+    pub id: String,
+    pub at: String,
+    pub kind: String,
+    #[serde(default)]
+    pub through_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageRecord {
+    User(UserMessage),
+    Assistant(AssistantMessage),
+    Marker(Marker),
+}
+
+impl MessageRecord {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::User(m) => &m.id,
+            Self::Assistant(m) => &m.id,
+            Self::Marker(m) => &m.id,
+        }
+    }
+}

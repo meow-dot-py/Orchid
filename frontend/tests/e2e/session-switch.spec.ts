@@ -1,0 +1,467 @@
+import { expect, test } from '@playwright/test';
+
+// Gate (roadmap Phase 3): switching sessions while a turn streams never mixes
+// the two conversations, and the finished answer lands in its own session
+// exactly once. The mock model thinks for ~3 s, then answers
+// "Answer to: <last user message>".
+
+test('switching sessions mid-turn never mixes streams', async ({ page, request }) => {
+  // Session B already holds a finished exchange of its own.
+  const created = await (await request.post('/api/sessions', { data: { title: 'Other session' } })).json();
+  const otherId: string = created.session.id;
+  await request.post(`/api/sessions/${otherId}/turns`, { data: { text: 'quiet question', mentions: [] } });
+  await expect
+    .poll(async () => (await (await request.get(`/api/sessions/${otherId}`)).json()).messages.length, {
+      timeout: 20_000,
+    })
+    .toBe(2);
+
+  // Start a turn in a new session A from the UI.
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('loud question');
+  await composer.press('Enter');
+  const stop = page.getByTitle('Stop generation (Esc)');
+  await expect(stop).toBeVisible();
+
+  // Switch to B while A is still thinking.
+  await page.getByText('Other session', { exact: true }).click();
+  await expect(page.getByText('Answer to: quiet question')).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  await expect(page.getByTitle('Send (Enter)')).toBeDisabled(); // engine busy elsewhere
+
+  // Let A finish while B is on screen: nothing of A may appear here.
+  await expect(page.getByTitle('Send (Enter)')).toBeEnabled({ timeout: 15_000 });
+  await expect(page.getByText('loud question')).toHaveCount(0);
+  await expect(page.getByText('Answer to: loud question')).toHaveCount(0);
+
+  // Back to A (auto-titled meanwhile): its answer, exactly once, and none of B's.
+  await page.getByText('E2E Title', { exact: true }).click();
+  await expect(page.getByText('Answer to: loud question')).toHaveCount(1);
+  await expect(page.getByText('Answer to: quiet question')).toHaveCount(0);
+});
+
+test('while a turn runs: Enter queues (capped), the queue sends itself, Ctrl+Enter interrupts, Esc stops', async ({ page }) => {
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('first message');
+  await composer.press('Enter');
+  const busy = page.getByPlaceholder('Enter to queue · Ctrl+Enter to interrupt and send');
+  await expect(busy).toBeVisible();
+
+  // Enter queues: a chip, the box clears, the answer keeps going.
+  await busy.fill('queued one');
+  await busy.press('Enter');
+  await expect(page.getByText('queued 1')).toBeVisible();
+  await expect(busy).toHaveValue('');
+  // The cap is 5: the sixth is refused with a note.
+  for (const n of [2, 3, 4, 5]) {
+    await busy.fill(`queued ${n} text`);
+    await busy.press('Enter');
+  }
+  await busy.fill('one too many');
+  await busy.press('Enter');
+  await expect(page.getByText(/Queue full \(5\)/)).toBeVisible();
+  await expect(busy).toHaveValue('one too many');
+  // Remove four, keep the first one queued.
+  for (let k = 0; k < 4; k++) await page.getByTitle('Remove').last().click();
+  await busy.fill('');
+
+  // The first answer ends, then the queued message is sent by itself.
+  await expect(page.getByText('Answer to: first message')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Answer to: queued one')).toBeVisible({ timeout: 15_000 });
+
+  // Ctrl+Enter interrupts: the running answer stops and the correction goes out.
+  await composer.fill('long question');
+  await composer.press('Enter');
+  await expect(busy).toBeVisible();
+  await busy.fill('actually, a correction');
+  await busy.press('Control+Enter');
+  await expect(page.getByText('· Stopped by user').first()).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText('Answer to: actually, a correction')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Answer to: long question')).toHaveCount(0);
+
+  // Up arrow in an empty box recalls the last message; Esc only stops.
+  await composer.press('ArrowUp');
+  await expect(composer).toHaveValue('actually, a correction');
+  await composer.press('Enter');
+  await expect(busy).toBeVisible();
+  await busy.press('Escape');
+  await expect(page.getByTitle('Send (Enter)')).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/Stream interrupted/)).toHaveCount(0);
+});
+
+test('a looping answer is stopped, collapsed, and can be retried', async ({ page }) => {
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('LOOP please');
+  await composer.press('Enter');
+
+  await expect(page.getByText('Stopped: the model was repeating itself')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/⟳ repeated ×\d+/)).toBeVisible();
+  // The repeated tail is collapsed to one copy.
+  await expect(page.getByText('Hi is a greeting.', { exact: false })).toHaveCount(1);
+
+  await page.getByRole('button', { name: 'Retry with stronger anti-repetition' }).click();
+  await expect(page.getByText('Answer to: LOOP please')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Stopped: the model was repeating itself')).toHaveCount(0);
+  await expect(page.getByText('LOOP please', { exact: true })).toHaveCount(1);
+});
+
+test('a cloud chat asks once, shows the Cloud pill and answers', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Cloud chat', model_id: 'mockcloud-m' } })).json();
+  expect(created.session.model.provider).toBe('mockcloud');
+
+  await page.goto('/');
+  await page.getByText('Cloud chat', { exact: true }).click();
+  await expect(page.getByText('Cloud · Mock Cloud')).toBeVisible();
+  // The power button is greyed, unless the local engine still holds VRAM
+  // from an earlier chat; then it stays live to unload it (spec 07-ui §3).
+  const power = page.getByTitle(/Cloud model — nothing to load|Unload local engine/);
+  if ((await power.getAttribute('title'))?.startsWith('Cloud model')) await expect(power).toBeDisabled();
+  else await expect(power).toBeEnabled();
+  await expect(page.getByText('CLOUD', { exact: true })).toBeVisible();
+
+  let asked = 0;
+  page.on('dialog', async (d) => {
+    asked += 1;
+    expect(d.message()).toContain('Mock Cloud');
+    await d.accept();
+  });
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('first cloud question');
+  await composer.press('Enter');
+  await expect(page.getByText('Cloud answer to: first cloud question')).toBeVisible({ timeout: 15_000 });
+
+  await composer.fill('second cloud question');
+  await composer.press('Enter');
+  await expect(page.getByText('Cloud answer to: second cloud question')).toBeVisible({ timeout: 15_000 });
+  expect(asked).toBe(1);
+});
+
+test('workspace: a turn writes a file, Changes shows and undoes it, tasks and search work', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Workspace chat' } })).json();
+  const id: string = created.session.id;
+  await request.put(`/api/sessions/${id}/files/note.txt`, { data: { content: 'original\n' } });
+
+  await page.goto('/');
+  await page.getByText('Workspace chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('WRITE the note');
+  await composer.press('Enter');
+  // files_write is "ask" by default: approve in the card.
+  await page.getByRole('button', { name: /^Approve/ }).first().click({ timeout: 15_000 });
+  await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
+  expect((await (await request.get(`/api/sessions/${id}/files/note.txt?raw=true`)).text())).toBe('written by the model\n');
+
+  await page.getByRole('button', { name: 'Changes', exact: true }).click();
+  await page.getByText(/1 file\(s\)/).click();
+  await expect(page.getByText('+written by the model')).toBeVisible();
+  await expect(page.getByText('-original')).toBeVisible();
+  // Split view (F4): old and new side by side; the choice is remembered.
+  await page.getByRole('button', { name: 'split', exact: true }).click();
+  const split = page.getByTestId('split-diff');
+  await expect(split.getByText('original', { exact: true })).toBeVisible();
+  await expect(split.getByText('written by the model', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('orchid.diffMode'))).toBe('split');
+  // Undo asks nothing; the banner offers Redo, which puts the turn back.
+  await page.getByRole('button', { name: /Undo turn/ }).click();
+  await expect(page.getByRole('status').getByText('Undone · 1 file')).toBeVisible();
+  await expect
+    .poll(async () => (await request.get(`/api/sessions/${id}/files/note.txt?raw=true`)).text())
+    .toBe('original\n');
+  await page.getByRole('status').getByRole('button', { name: 'Redo' }).click();
+  await expect
+    .poll(async () => (await request.get(`/api/sessions/${id}/files/note.txt?raw=true`)).text())
+    .toBe('written by the model\n');
+  await page.getByRole('button', { name: /Undo turn/ }).click();
+  await expect
+    .poll(async () => (await request.get(`/api/sessions/${id}/files/note.txt?raw=true`)).text())
+    .toBe('original\n');
+  await page.evaluate(() => localStorage.removeItem('orchid.diffMode'));
+
+  await composer.fill('TASKS please');
+  await composer.press('Enter');
+  await expect(page.getByText('Tool step finished.').nth(1)).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Tasks', exact: true }).click();
+  await expect(page.getByText('Do the work', { exact: true })).toBeVisible();
+  // "Do the work" is still in progress, so Orchid nudged the model once
+  // (05-agent §1 item 8); wait for that round to finish.
+  await expect(page.getByText(/Answer to: Your task list still has open items.*say so in one line\./)).toBeVisible({ timeout: 20_000 });
+
+  await page.getByPlaceholder('Search chats (Ctrl+F)').fill('TASKS please');
+  await expect(page.locator('aside').getByText('Workspace chat')).toBeVisible();
+});
+
+test('a delegated sub-agent shows as a card with its answer and transcript', async ({ page, request }) => {
+  await request.post('/api/sessions', { data: { title: 'Delegation chat' } });
+  await page.goto('/');
+  await page.getByText('Delegation chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('DELEGATE this');
+  await composer.press('Enter');
+  // agents is "ask" by default: the card says it runs on the local engine.
+  await expect(page.getByText('Runs on the local engine.').first()).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.getByText('Sub answer to: List three orchid colors.').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Sub-agent', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Transcript' }).click();
+  await expect(page.locator('pre').getByText('Sub answer to: List three orchid colors.')).toBeVisible();
+});
+
+test('model picker fits a small window and drills down into a searchable list', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 620 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /E2E Mock/ }).click();
+  const panel = page.locator('.popover-panel');
+  await expect(panel).toBeVisible();
+  const box = (await panel.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y + box.height).toBeLessThanOrEqual(620);
+
+  await page.getByTitle('Change model').click();
+  const search = page.getByPlaceholder('Search models');
+  await expect(search).toBeFocused();
+  await expect(panel.getByText('Local', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Mock Cloud', { exact: true })).toBeVisible();
+  await search.fill('cloud');
+  await expect(panel.getByText('E2E Mock', { exact: true })).toHaveCount(0);
+  await search.press('Enter');
+  // Picking returns to the main view with the new model.
+  await expect(page.getByTitle('Change model')).toContainText('Mock Cloud Model');
+  await page.getByTitle('Change model').click();
+  await page.getByPlaceholder('Search models').press('Escape');
+  await expect(page.getByTitle('Change model')).toBeVisible();
+});
+
+test('panels resize by dragging, remember it, and an HTML preview maximizes', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1400, height: 820 });
+  const created = await (await request.post('/api/sessions', { data: { title: 'Preview chat' } })).json();
+  const id: string = created.session.id;
+  await request.put(`/api/sessions/${id}/files/page.html`, { data: { content: '<h1>Hello preview</h1>' } });
+  await page.goto('/');
+  await page.getByText('Preview chat', { exact: true }).click();
+
+  // Drag the right panel's edge 200 px to the left: it gets wider and stays so.
+  const panel = page.locator('aside').last();
+  const before = (await panel.boundingBox())!.width;
+  const handle = page.getByRole('separator', { name: 'Resize panel' });
+  const hb = (await handle.boundingBox())!;
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(hb.x - 200, hb.y + 200, { steps: 5 });
+  await page.mouse.up();
+  const after = (await panel.boundingBox())!.width;
+  expect(after).toBeGreaterThan(before + 150);
+  await page.reload();
+  await page.getByText('Preview chat', { exact: true }).click();
+  expect((await page.locator('aside').last().boundingBox())!.width).toBeCloseTo(after, -1);
+  await page.getByRole('separator', { name: 'Resize panel' }).dblclick();
+  expect((await page.locator('aside').last().boundingBox())!.width).toBeCloseTo(before, -1);
+
+  // Open the HTML file and maximize it; Esc restores.
+  await page.locator('aside').last().getByText('page.html').first().click();
+  // The sandboxed preview has an opaque origin: check what it renders.
+  await expect(page.locator('iframe')).toHaveAttribute('srcdoc', /Hello preview/);
+  await expect(page.getByTitle('Open in your default browser')).toBeVisible();
+  await page.getByTitle('Full view').click();
+  expect((await page.locator('aside').last().boundingBox())!.width).toBeGreaterThan(1300);
+  await page.keyboard.press('Escape');
+  expect((await page.locator('aside').last().boundingBox())!.width).toBeLessThan(1000);
+});
+
+test('settings: sections, search, models validation, Esc', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  for (const s of ['General', 'Models', 'Providers', 'Profile', 'Engine', 'Permissions', 'Shortcuts', 'About']) {
+    await expect(page.locator('nav').getByRole('button', { name: s, exact: true })).toBeVisible();
+  }
+  // No stale names anywhere.
+  await expect(page.getByText(/global\.md|memory\.md|Remote \(v2\)/)).toHaveCount(0);
+
+  const search = page.getByPlaceholder('Search settings');
+  await search.fill('spill');
+  await expect(page.getByText('Engine', { exact: true }).last()).toBeVisible();
+  await expect(page.getByText('The local llama-server. Cloud models don’t use it.').or(page.getByText("The local llama-server. Cloud models don't use it."))).toBeVisible();
+  await search.fill('gemini');
+  await expect(page.getByRole('button', { name: 'Add provider' })).toBeVisible();
+  await search.fill('');
+
+  await page.locator('nav').getByRole('button', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'E2E Mock', exact: true }).click();
+  const name = page.getByLabel('Name');
+  await name.fill('');
+  await expect(page.getByText('Needs a name')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save models' })).toBeDisabled();
+  await name.fill('E2E Mock');
+  await expect(page.getByRole('button', { name: 'Save models' })).toBeDisabled(); // nothing changed
+
+  await page.keyboard.press('Escape');
+  await expect(page.getByPlaceholder('Search settings')).toHaveCount(0);
+});
+
+test('palette, pins, find, zoom and the shortcut list', async ({ page, request }) => {
+  await request.post('/api/sessions', { data: { title: 'Palette target' } });
+  await page.goto('/');
+
+  // Ctrl+K: search a chat and open it.
+  await page.keyboard.press('Control+k');
+  const palette = page.getByPlaceholder('Search chats, actions, settings, models');
+  await palette.fill('palette target');
+  await palette.press('Enter');
+  await expect(page.locator('header').getByText('Palette target')).toBeVisible();
+
+  // Right-click → Pin: the chat moves into a Pinned group.
+  await page.locator('aside').first().getByText('Palette target', { exact: true }).click({ button: 'right' });
+  await page.getByRole('menu').getByText('Pin to top').click();
+  await expect(page.locator('aside').first().getByText('Pinned', { exact: true })).toBeVisible();
+
+  // Ctrl+Shift+F opens find; Ctrl+= zooms and Ctrl+0 resets.
+  await page.keyboard.press('Control+Shift+F');
+  await expect(page.getByPlaceholder('Find in chat')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+=');
+  expect(await page.evaluate(() => (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom)).toBe('1.1');
+  await page.keyboard.press('Control+0');
+  expect(await page.evaluate(() => (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom)).toBe('1');
+
+  // Ctrl+/ opens the shortcut list.
+  await page.keyboard.press('Control+/');
+  await expect(page.getByText('Interrupt the answer and send now')).toBeVisible();
+  await page.keyboard.press('Escape');
+});
+
+test('one status line: thinking against its budget, then writing against the limit', async ({ page }) => {
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('status line please SLOWTYPE');
+  await composer.press('Enter');
+  await expect(page.getByText(/· \d+ \/ 2,048/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/Writing \d+ \/ [\d,]+/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/to write slowly/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Writing \d+/)).toHaveCount(0, { timeout: 10_000 });
+});
+
+test('context presets follow the model: local 4K–128K, cloud up to its window', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /E2E Mock/ }).click();
+  const panel = page.locator('.popover-panel');
+  await expect(panel.getByRole('button', { name: '128K', exact: true })).toBeVisible();
+  await expect(panel.getByText('larger can write slower on a full GPU')).toBeVisible();
+  await page.getByTitle('Change model').click();
+  await page.getByPlaceholder('Search models').fill('cloud');
+  await page.getByPlaceholder('Search models').press('Enter');
+  await expect(panel.getByText('up to 1,048,576 · set by the provider')).toBeVisible();
+  await expect(panel.getByRole('button', { name: '1M', exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: '512K', exact: true })).toBeVisible();
+  await expect(panel.locator('input[type=number]').first()).toHaveValue('1048576');
+});
+
+test('files: right-click renames in place and moves to the Recycle Bin', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Files menu chat' } })).json();
+  const id: string = created.session.id;
+  await request.put(`/api/sessions/${id}/files/draft.md`, { data: { content: '# draft\n' } });
+  await page.goto('/');
+  await page.getByText('Files menu chat', { exact: true }).click();
+  const panel = page.locator('aside').last();
+
+  await panel.getByText('draft.md', { exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Rename' }).click();
+  const box = page.getByRole('textbox', { name: 'New name' });
+  await expect(box).toBeFocused();
+  await box.press('Control+a');
+  await box.fill('final.md');
+  await box.press('Enter');
+  await expect(panel.getByText('final.md', { exact: true }).first()).toBeVisible();
+  expect((await request.get(`/api/sessions/${id}/files/final.md?raw=true`)).status()).toBe(200);
+
+  page.once('dialog', (d) => d.accept());
+  await panel.getByText('final.md', { exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Move to Recycle Bin…' }).click();
+  await expect(panel.getByText('files/ is empty')).toBeVisible();
+});
+
+test('tasks reorder by drag and by Alt+arrows; in-progress pulses', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Tasks order chat' } })).json();
+  const id: string = created.session.id;
+  await request.put(`/api/sessions/${id}/tasks`, {
+    data: { items: ['First', 'Second', 'Third'].map((text, i) => ({ id: '', text, status: i === 1 ? 'in_progress' : 'pending' })) },
+  });
+  const order = async () => ((await (await request.get(`/api/sessions/${id}/tasks`)).json()).items as { text: string }[]).map((t) => t.text);
+  await page.goto('/');
+  await page.getByText('Tasks order chat', { exact: true }).click();
+  await page.getByRole('button', { name: 'Tasks', exact: true }).click();
+  const rows = page.getByTestId('task-row');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1).locator('.animate-subtle-pulse')).toHaveCount(1);
+
+  // Drag "Third" onto the top half of "First": it becomes first.
+  const first = (await rows.nth(0).boundingBox())!;
+  await rows.nth(2).dragTo(rows.nth(0), { targetPosition: { x: 20, y: 2 } });
+  await expect.poll(order).toEqual(['Third', 'First', 'Second']);
+  expect(first.height).toBeGreaterThan(0);
+
+  // Alt+↓ on the first row moves it down one.
+  await rows.nth(0).focus();
+  await page.keyboard.press('Alt+ArrowDown');
+  await expect.poll(order).toEqual(['First', 'Third', 'Second']);
+});
+
+test('engine & device: engines are listed, the device choice sticks, the guide opens', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.locator('nav').getByRole('button', { name: 'Engine', exact: true }).click();
+  await expect(page.getByTestId('engine-selected')).toHaveText('Next load uses custom · Vulkan0');
+  await expect(page.getByText('build 4242 · Vulkan0')).toBeVisible();
+  await page.getByLabel('Device').selectOption('cpu');
+  await expect(page.getByTestId('engine-selected')).toHaveText('Next load uses custom · cpu');
+  expect((await (await request.get('/api/config')).json()).engine_device).toBe('cpu');
+  await page.getByText('Which download?').click();
+  await expect(page.getByText('No GPU / CPU only')).toBeVisible();
+  await page.getByLabel('Device').selectOption('auto');
+  await expect(page.getByTestId('engine-selected')).toHaveText('Next load uses custom · Vulkan0');
+});
+
+test('a narrow composer keeps the send button inside its box', async ({ page }) => {
+  // Both side panels open and wide: the composer card is ~390 px while the
+  // window is still 1100 px, so viewport breakpoints never kick in.
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await page.goto('/');
+  await page.evaluate(() => {
+    localStorage.setItem('orchid.width.drawer', '420');
+    localStorage.setItem('orchid.width.sidebar', '260');
+  });
+  await page.reload();
+  if (!(await page.getByRole('button', { name: 'Files', exact: true }).isVisible())) {
+    await page.getByTitle('Toggle Artifacts & Memory Drawer (Ctrl+\\)').click();
+  }
+  const send = page.getByTitle('Send (Enter)');
+  const card = send.locator('xpath=ancestor::div[contains(@class, "rounded-2xl")][1]');
+  await expect(send).toBeVisible();
+  const s = (await send.boundingBox())!;
+  const c = (await card.boundingBox())!;
+  expect(c.width).toBeLessThan(420);
+  expect(s.x + s.width).toBeLessThanOrEqual(c.x + c.width);
+  await page.evaluate(() => {
+    localStorage.removeItem('orchid.width.drawer');
+    localStorage.removeItem('orchid.width.sidebar');
+  });
+});
+
+test('user messages render Markdown and math, but prices stay prices', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Markdown chat' } })).json();
+  const id: string = created.session.id;
+  await request.post(`/api/sessions/${id}/turns`, { data: { text: '**bold** costs $50 and $80, while $x^2$ is math', mentions: [] } });
+  await expect
+    .poll(async () => (await (await request.get(`/api/sessions/${id}`)).json()).messages.length, { timeout: 15_000 })
+    .toBe(2);
+  await page.goto('/');
+  await page.getByPlaceholder('Search chats (Ctrl+F)').fill('Markdown chat');
+  await page.getByText('Markdown chat', { exact: true }).click();
+  const bubble = page.locator('div.rounded-tr-sm').filter({ hasText: 'costs' });
+  await expect(bubble.locator('strong')).toHaveText('bold');
+  await expect(bubble).toContainText('$50 and $80');
+  await expect(bubble.locator('.katex')).toHaveCount(1);
+});

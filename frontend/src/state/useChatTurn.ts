@@ -1,0 +1,401 @@
+import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
+import type { ChatMessage, MentionItem, SessionDetail, SessionFileInfo, SessionSummary } from '../api/types';
+import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
+import { applyTurnEvent, emptyDraft } from './streamEvents';
+
+type Setter<T> = Dispatch<SetStateAction<T>>;
+
+interface Deps {
+  activeSession: SessionDetail | null;
+  setActiveSession: Setter<SessionDetail | null>;
+  mentions: MentionItem[];
+  setMentions: Setter<MentionItem[]>;
+  /** Creates the session from the composer drafts (no title = auto-title). */
+  createSessionFromDraft: () => Promise<SessionPayload>;
+  /** Id of the session currently on screen. */
+  visibleSession: MutableRefObject<string | undefined>;
+  setSessions: Setter<SessionSummary[]>;
+  setSessionFiles: Setter<SessionFileInfo[]>;
+  setSummaryText: Setter<string>;
+  showToast: (msg: string) => void;
+  /** `limits.queue_max_per_chat` (spec 07-ui §7). */
+  queueCap: number;
+}
+
+/** A message waiting for its chat's running turn to end (decision 0020). */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  mentions: string[];
+}
+
+interface LiveTurn {
+  sessionId: string;
+  turnId: string | null;
+  draft: ChatMessage;
+  startedAt: number | null;
+  status: string | null;
+}
+
+/**
+ * Chat turns over API v2: `POST /sessions/{id}/turns` starts a turn and every
+ * update arrives as a bus event (spec 06 §3), filtered here by session. The
+ * live draft belongs to the turn's session, so switching sessions mid-turn
+ * never mixes streams.
+ */
+export function useChatTurn({
+  activeSession,
+  setActiveSession,
+  mentions,
+  setMentions,
+  createSessionFromDraft,
+  visibleSession,
+  setSessions,
+  setSessionFiles,
+  setSummaryText,
+  showToast,
+  queueCap,
+}: Deps) {
+  const [live, setLive] = useState<LiveTurn | null>(null);
+  // Per-chat queues, and at most one interrupting message per chat, sent
+  // as soon as the turn it stopped has finished.
+  const [queues, setQueues] = useState<Record<string, QueuedMessage[]>>({});
+  const queuesRef = useRef(queues);
+  queuesRef.current = queues;
+  const interrupts = useRef<Record<string, QueuedMessage>>({});
+  const startOnRef = useRef<(sid: string, text: string, ments: string[]) => Promise<void>>(async () => {});
+  const liveRef = useRef<LiveTurn | null>(null);
+  liveRef.current = live;
+  const sending = useRef(false);
+
+  const refreshSessions = useCallback(() => {
+    api.listSessions().then((r) => setSessions(r.sessions)).catch(() => {});
+  }, [setSessions]);
+
+  /** Feed every bus event here; non-turn events are ignored. */
+  const onEvent = useCallback(
+    (ev: BusEvent) => {
+      const cur = liveRef.current;
+      const ours = ev.type.startsWith('turn.') || ev.type.startsWith('agent.');
+      if (!ours || !cur || ev.session_id !== cur.sessionId) return;
+      if (cur.turnId && ev.turn_id && ev.turn_id !== cur.turnId) return;
+
+      if (ev.type === 'turn.notice') {
+        showToast(String(ev.data.message || ''));
+        return;
+      }
+      if (ev.type === 'turn.usage') {
+        const used = Number(ev.data.context_tokens || 0);
+        setActiveSession((prev) => (prev && prev.id === cur.sessionId ? { ...prev, used_tokens: used } : prev));
+        return;
+      }
+      if (ev.type === 'turn.finished') {
+        const msg = finishedMessage(ev.data);
+        if (msg) {
+          setActiveSession((prev) =>
+            prev && prev.id === cur.sessionId && !prev.messages.some((m) => m.id === msg.id)
+              ? { ...prev, messages: [...prev.messages, msg] }
+              : prev
+          );
+        }
+        if (ev.data.error && ev.data.stop_reason !== 'user') showToast(String(ev.data.error));
+        setLive(null);
+        // The next queued message starts before React re-renders: the ref
+        // must already say no turn is running.
+        liveRef.current = null;
+        refreshSessions();
+        // Next for this chat: an interrupting message first, else the queue.
+        {
+          const sid = cur.sessionId;
+          let next: QueuedMessage | undefined = interrupts.current[sid];
+          if (next) {
+            delete interrupts.current[sid];
+          } else if ((queuesRef.current[sid] || []).length > 0) {
+            next = queuesRef.current[sid][0];
+            setQueues((prev) => ({ ...prev, [sid]: (prev[sid] || []).slice(1) }));
+          }
+          if (next) {
+            const msg = next;
+            setTimeout(() => void startOnRef.current(sid, msg.text, msg.mentions), 0);
+          }
+        }
+        // Replace optimistic ids with the saved records.
+        const id = cur.sessionId;
+        if (visibleSession.current === id) {
+          api
+            .getSession(id)
+            .then((res) => {
+              if (visibleSession.current === id) setActiveSession(res.session);
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (ev.type === 'turn.tool_result') {
+        const call = ev.data.call as { artifacts_changed?: boolean } | undefined;
+        if (call?.artifacts_changed) {
+          const id = cur.sessionId;
+          api
+            .listFiles(id)
+            .then((r) => {
+              if (visibleSession.current === id) setSessionFiles(r.files);
+            })
+            .catch(() => {});
+        }
+      }
+      setLive((prev) => {
+        if (!prev) return prev;
+        const draft = applyTurnEvent(prev.draft, ev);
+        const thinking = ev.type === 'turn.delta' && ev.data.channel === 'thinking';
+        return {
+          ...prev,
+          turnId: prev.turnId ?? ev.turn_id ?? null,
+          draft,
+          startedAt: prev.startedAt ?? (thinking ? Date.now() : null),
+          status: ev.type === 'turn.delta' ? null : prev.status,
+        };
+      });
+    },
+    [setActiveSession, setSessionFiles, showToast, refreshSessions, visibleSession]
+  );
+
+  /** Engine loading notices shown while the turn waits for the model. */
+  const onEngineStatus = useCallback((data: Record<string, unknown>) => {
+    setLive((prev) =>
+      prev ? { ...prev, status: data.state === 'loading' ? String(data.message || 'Loading model...') : null } : prev
+    );
+  }, []);
+
+  /** Start a turn; the first cloud send of a session asks before anything
+   *  leaves the machine (spec 04 §1.1, decision 0014). */
+  const startTurnConfirmingCloud = async (id: string, text: string, ments: string[], mode?: TurnMode) => {
+    try {
+      return await api.startTurn(id, text, ments, mode);
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== 'cloud_confirm_required') throw err;
+      const label = err.message || 'the cloud provider';
+      const ok = window.confirm(
+        `Send this chat to ${label}?
+
+Your messages, and any files or images you @-mention, go to ${label}. ` +
+          'You will be asked again in each new chat.'
+      );
+      if (!ok) throw new Error('Not sent: cloud send was not confirmed.');
+      await api.patchSession(id, { cloud_confirmed: true });
+      return api.startTurn(id, text, ments, mode);
+    }
+  };
+
+  /** Start a turn in an existing chat (queued and interrupting messages). */
+  startOnRef.current = async (sid: string, text: string, ments: string[]) => {
+    if (sending.current || liveRef.current) {
+      // Something else is starting: put it back at the head of the queue.
+      setQueues((prev) => ({ ...prev, [sid]: [{ id: `q_${Date.now()}`, text, mentions: ments }, ...(prev[sid] || [])] }));
+      return;
+    }
+    sending.current = true;
+    try {
+      if (visibleSession.current === sid) {
+        const optimistic: ChatMessage = { id: `u_opt_${Date.now()}`, role: 'user', content: text || '(referenced files)', mentions: ments };
+        setActiveSession((prev) => (prev && prev.id === sid ? { ...prev, messages: [...prev.messages, optimistic] } : prev));
+      }
+      setLive({ sessionId: sid, turnId: null, draft: emptyDraft('pending'), startedAt: null, status: null });
+      const { turn_id } = await startTurnConfirmingCloud(sid, text, ments);
+      setLive((prev) => (prev && prev.sessionId === sid ? { ...prev, turnId: turn_id } : prev));
+    } catch (err) {
+      setLive(null);
+      showToast(String(err instanceof Error ? err.message : err));
+    } finally {
+      sending.current = false;
+    }
+  };
+
+  /** Queue for the chat whose turn is running. False when the queue is full. */
+  const enqueue = (text: string, ments: string[]): boolean => {
+    const sid = liveRef.current?.sessionId;
+    if (!sid) return false;
+    if ((queuesRef.current[sid] || []).length >= queueCap) return false;
+    const item = { id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, text, mentions: ments };
+    setQueues((prev) => ({ ...prev, [sid]: [...(prev[sid] || []), item] }));
+    return true;
+  };
+
+  /** Stop the running turn (its partial answer is kept) and send this next. */
+  const interrupt = (text: string, ments: string[]) => {
+    const cur = liveRef.current;
+    if (!cur) return;
+    interrupts.current[cur.sessionId] = { id: `i_${Date.now()}`, text, mentions: ments };
+    if (cur.turnId) api.cancelTurn(cur.turnId).catch(() => {});
+  };
+
+  /** Remove a queued message and return it (to edit it in the composer). */
+  const takeQueued = (sid: string, id: string): QueuedMessage | undefined => {
+    const item = (queuesRef.current[sid] || []).find((q) => q.id === id);
+    setQueues((prev) => ({ ...prev, [sid]: (prev[sid] || []).filter((q) => q.id !== id) }));
+    return item;
+  };
+
+  const sendQueuedNow = (sid: string, id: string) => {
+    const item = takeQueued(sid, id);
+    if (item) interrupt(item.text, item.mentions);
+  };
+
+  const handleSend = async (rawText: string, overrideMentions?: string[]) => {
+    if (sending.current) return;
+    sending.current = true;
+    const currentMentions = overrideMentions ?? mentions.map((m) => m.label);
+    try {
+      let target = activeSession;
+      if (!target) {
+        const created = await createSessionFromDraft();
+        target = created.session;
+        setActiveSession(target);
+        setSessionFiles(created.files);
+        setSummaryText(created.recap);
+        refreshSessions();
+      }
+      const optimisticUser: ChatMessage = {
+        id: `u_opt_${Date.now()}`,
+        role: 'user',
+        content: rawText || '(referenced files)',
+        mentions: currentMentions,
+      };
+      setActiveSession((prev) => (prev ? { ...prev, messages: [...prev.messages, optimisticUser] } : prev));
+      if (overrideMentions === undefined) setMentions([]);
+      setLive({ sessionId: target.id, turnId: null, draft: emptyDraft('pending'), startedAt: null, status: null });
+      const { turn_id } = await startTurnConfirmingCloud(target.id, rawText, currentMentions);
+      setLive((prev) => (prev && prev.sessionId === target!.id ? { ...prev, turnId: turn_id } : prev));
+    } catch (err) {
+      setLive(null);
+      const busy = err instanceof ApiError && (err.code === 'engine_busy' || err.code === 'turn_active');
+      showToast(busy ? 'Another turn is using the engine' : String(err instanceof Error ? err.message : err));
+    } finally {
+      sending.current = false;
+    }
+  };
+
+  const resend = async (keepCount: number, text: string, mentionsToSend: string[]) => {
+    if (!activeSession || live) return;
+    try {
+      const res = await api.truncateSession(activeSession.id, keepCount);
+      setActiveSession(res.session);
+      await handleSend(text, mentionsToSend);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleEditMessage = async (idx: number, newText: string, origMentions: string[]) => {
+    if (!newText && origMentions.length === 0) return;
+    await resend(idx, newText, origMentions);
+  };
+
+  const handleRegenerate = async (idx: number) => {
+    if (!activeSession) return;
+    const msgs = activeSession.messages;
+    let userIdx = idx - 1;
+    while (userIdx >= 0 && msgs[userIdx].role !== 'user') userIdx--;
+    if (userIdx < 0) return;
+    await resend(userIdx, msgs[userIdx].content, msgs[userIdx].mentions || []);
+  };
+
+  const handleRewind = async (idx: number) => {
+    if (!activeSession || live) return;
+    const target = activeSession.messages[idx];
+    if (!target) return;
+    if (
+      !window.confirm(
+        'Rewind to here? Later messages are removed, and files changed after this point go back to how they were.'
+      )
+    )
+      return;
+    try {
+      const res = await api.rewindSession(activeSession.id, target.id);
+      setActiveSession(res.session);
+      showToast('Rewound conversation');
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  /** Continue a cut answer, or retry a looping one with stronger
+   *  anti-repetition (spec 04 §4.3–4.4). No user message is added. */
+  const handleTurnAction = async (action: TurnAction) => {
+    if (!activeSession || liveRef.current || sending.current) return;
+    sending.current = true;
+    const id = activeSession.id;
+    let mode: TurnMode = action === 'compact_continue' || action === 'compact' ? 'continue' : action;
+    try {
+      // Context full (05-agent §1 item 6): compact first, then go on.
+      if (action === 'compact' || action === 'compact_continue') {
+        const r = await api.compactSession(id);
+        if (!r.compacted) {
+          showToast(r.reason || 'Nothing to compact yet.');
+          return;
+        }
+        if (action === 'compact') {
+          showToast('Compacted. Retry, or send a message.');
+          const fresh = await api.getSession(id);
+          if (visibleSession.current === id) setActiveSession(fresh.session);
+          return;
+        }
+        mode = 'continue';
+      }
+      if (mode === 'retry_anti_repeat') {
+        // The server replaces the looping answer; hide it right away.
+        setActiveSession((prev) =>
+          prev && prev.id === id && prev.messages.at(-1)?.role === 'assistant'
+            ? { ...prev, messages: prev.messages.slice(0, -1) }
+            : prev
+        );
+      }
+      setLive({ sessionId: id, turnId: null, draft: emptyDraft('pending'), startedAt: null, status: null });
+      const { turn_id } = await startTurnConfirmingCloud(id, '', [], mode);
+      setLive((prev) => (prev && prev.sessionId === id ? { ...prev, turnId: turn_id } : prev));
+    } catch (err) {
+      setLive(null);
+      const busy = err instanceof ApiError && (err.code === 'engine_busy' || err.code === 'turn_active');
+      showToast(busy ? 'Another turn is using the engine' : String(err instanceof Error ? err.message : err));
+    } finally {
+      sending.current = false;
+    }
+  };
+
+  const handleCancelRun = () => {
+    const turnId = liveRef.current?.turnId;
+    if (turnId) api.cancelTurn(turnId).catch(() => {});
+    showToast('Cancelling...');
+  };
+
+  const approve = async (approvalId: string, approved: boolean) => {
+    const turnId = liveRef.current?.turnId;
+    if (!turnId) return;
+    await api.approveTool(turnId, approvalId, approved);
+  };
+
+  return {
+    turnSession: live?.sessionId ?? null,
+    streamingActive: live !== null,
+    streamingMsg: live?.draft ?? null,
+    setStreamingMsg: (fn: (m: ChatMessage | null) => ChatMessage | null) =>
+      setLive((prev) => (prev ? { ...prev, draft: fn(prev.draft) ?? prev.draft } : prev)),
+    streamingStartedAt: live?.startedAt ?? null,
+    statusMessage: live?.status ?? null,
+    onEvent,
+    onEngineStatus,
+    handleSend,
+    handleEditMessage,
+    handleRegenerate,
+    handleRewind,
+    handleCancelRun,
+    handleTurnAction,
+    approve,
+    queued: activeSession ? queues[activeSession.id] || [] : [],
+    queueCap,
+    enqueue,
+    interrupt,
+    takeQueued,
+    sendQueuedNow,
+  };
+}

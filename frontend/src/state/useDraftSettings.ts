@@ -1,0 +1,195 @@
+import { useCallback, useState } from 'react';
+import { api } from '../api/client';
+import type {
+  AppConfig,
+  BootstrapPayload,
+  EffortLevel,
+  ModelProfile,
+  PermissionLevel,
+  PresetData,
+  SamplersConfig,
+  SessionDetail,
+} from '../api/types';
+import { capEffort, resolveModelSamplers, UNSET_SAMPLERS } from './drafts';
+
+type Patch = (patch: Partial<SessionDetail>) => Promise<void>;
+
+interface Deps {
+  config: AppConfig | null;
+  models: ModelProfile[];
+  presets: PresetData[];
+  fallbackSamplers: SamplersConfig;
+  activeSession: SessionDetail | null;
+  patchActive: Patch;
+  showToast: (msg: string) => void;
+}
+
+/**
+ * Composer settings ("drafts"): edited freely in the empty state and synced
+ * with the active session once one exists. Every value starts unset and is
+ * filled from `/api/bootstrap` (config session/permission defaults, model
+ * defaults), never from constants in the UI.
+ */
+export function useDraftSettings({
+  config,
+  models,
+  presets,
+  fallbackSamplers,
+  activeSession,
+  patchActive,
+  showToast,
+}: Deps) {
+  const [modelId, setModelId] = useState('');
+  const [ctx, setCtx] = useState(0);
+  const [effort, setEffort] = useState<EffortLevel>('Med');
+  const [preset, setPreset] = useState('');
+  const [samplers, setSamplers] = useState<SamplersConfig>(UNSET_SAMPLERS);
+  const [customSamplers, setCustomSamplers] = useState(false);
+  const [planMode, setPlanMode] = useState(false);
+  const [visionMode, setVisionMode] = useState(false);
+  const [permissions, setPermissions] = useState<Record<string, PermissionLevel>>({});
+
+  const initFromBootstrap = useCallback((data: BootstrapPayload) => {
+    const defId = data.config.default_model_id || data.models[0]?.id || '';
+    const defModel = data.models.find((m) => m.id === defId);
+    setModelId(defId);
+    setPreset(data.config.session_defaults.preset);
+    setPermissions({ ...data.config.permission_defaults });
+    setCtx(defModel ? defModel.default_ctx : data.config.session_defaults.ctx);
+    setSamplers(resolveModelSamplers(defModel, 'Med', data.fallback_samplers));
+  }, []);
+
+  const syncFromSession = useCallback(
+    (s: SessionDetail) => {
+      const d = config?.session_defaults;
+      setModelId(s.model_id || '');
+      setCtx(s.ctx || d?.ctx || 0);
+      setEffort(capEffort(s.effort || 'med'));
+      setPreset(s.preset || d?.preset || '');
+      setSamplers(
+        s.custom_samplers
+          ? s.samplers
+          : resolveModelSamplers(
+              models.find((m) => m.id === s.model_id),
+              capEffort(s.effort || 'med'),
+              fallbackSamplers
+            )
+      );
+      setCustomSamplers(s.custom_samplers);
+      setPlanMode(s.plan_mode);
+      setVisionMode(s.vision);
+      setPermissions(s.permissions);
+    },
+    [config, models, fallbackSamplers]
+  );
+
+  /** Create a session carrying every composer setting in one call. No title:
+   *  the backend uses a provisional one and auto-titles after the first reply. */
+  const createSessionFromDraft = () =>
+    api.createSession({
+      preset,
+      model_id: modelId,
+      ctx,
+      settings: {
+        effort: effort.toLowerCase(),
+        vision: visionMode,
+        plan_mode: planMode,
+        samplers,
+        custom_samplers: customSamplers,
+        permissions,
+      },
+    });
+
+  const setPermission = async (key: string, level: PermissionLevel) => {
+    const next = { ...permissions, [key]: level };
+    setPermissions(next);
+    if (activeSession) await patchActive({ permissions: next });
+  };
+
+  const selectModel = async (id: string) => {
+    setModelId(id);
+    const m = models.find((x) => x.id === id);
+    const nextSamplers = resolveModelSamplers(m, effort, fallbackSamplers);
+    setSamplers(nextSamplers);
+    setCustomSamplers(false);
+    if (m) setCtx(m.default_ctx);
+    if (activeSession) {
+      await patchActive({
+        model_id: id,
+        samplers: nextSamplers,
+        custom_samplers: false,
+        ...(m ? { ctx: m.default_ctx } : {}),
+      });
+    }
+  };
+
+  const changeCtx = async (next: number) => {
+    setCtx(next);
+    if (activeSession) await patchActive({ ctx: next });
+  };
+
+  const changeEffort = async (eff: EffortLevel) => {
+    setEffort(eff);
+    const m = models.find((x) => x.id === modelId);
+    if (!customSamplers) {
+      const nextSamplers = resolveModelSamplers(m, eff, fallbackSamplers);
+      setSamplers(nextSamplers);
+      if (activeSession) {
+        await patchActive({ effort: eff.toLowerCase(), samplers: nextSamplers });
+      }
+    } else if (activeSession) {
+      await patchActive({ effort: eff.toLowerCase() });
+    }
+  };
+
+  const selectPreset = async (name: string) => {
+    const p = presets.find((x) => x.name === name);
+    if (!p) return;
+    const nextPerms: Record<string, PermissionLevel> = { ...permissions, ...p.permissions };
+    setPreset(name);
+    setPermissions(nextPerms);
+    if (activeSession) await patchActive({ preset: name, permissions: nextPerms });
+    showToast(`Loaded preset: ${name}.md (system + permissions)`);
+  };
+
+  const changeSamplers = async (s: SamplersConfig) => {
+    setSamplers(s);
+    setCustomSamplers(true);
+    if (activeSession) await patchActive({ samplers: s, custom_samplers: true });
+  };
+
+  const resetSamplers = async () => {
+    const m = models.find((x) => x.id === modelId);
+    const nextSamplers = resolveModelSamplers(m, effort, fallbackSamplers);
+    setSamplers(nextSamplers);
+    setCustomSamplers(false);
+    if (activeSession) await patchActive({ samplers: nextSamplers, custom_samplers: false });
+    showToast('Reset samplers to model defaults');
+  };
+
+  return {
+    modelId,
+    ctx,
+    effort,
+    preset,
+    samplers,
+    customSamplers,
+    planMode,
+    visionMode,
+    permissions,
+    setModelId,
+    setCtx,
+    setPlanMode,
+    setVisionMode,
+    initFromBootstrap,
+    syncFromSession,
+    createSessionFromDraft,
+    setPermission,
+    selectModel,
+    changeCtx,
+    changeEffort,
+    selectPreset,
+    changeSamplers,
+    resetSamplers,
+  };
+}

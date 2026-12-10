@@ -1,0 +1,195 @@
+//! Providers (spec 04-inference §1): where a chat request goes. `local` is the
+//! llama-server Orchid owns; every other provider is an OpenAI-compatible
+//! endpoint from `Profile/providers.json`, with its key in the credential store.
+
+use crate::platform::credentials::CredentialStore;
+use crate::platform::paths::{read_json_file, write_json_atomic, RuntimePaths};
+use crate::profile::config::{AppConfig, ModelProfile};
+use crate::profile::defaults;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::io;
+
+pub const LOCAL: &str = "local";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderConfig {
+    pub id: String,
+    /// `openai` or `gemini`: picks the preset; the wire is the same.
+    pub kind: String,
+    pub label: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub default_headers: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersFile {
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+}
+
+pub fn load_providers(paths: &RuntimePaths) -> io::Result<ProvidersFile> {
+    let p = paths.providers_path();
+    if !p.exists() {
+        return Ok(ProvidersFile::default());
+    }
+    read_json_file(&p)
+}
+
+pub fn save_providers(paths: &RuntimePaths, file: &ProvidersFile) -> io::Result<()> {
+    write_json_atomic(&paths.providers_path(), file)
+}
+
+/// Shipped `defaults/provider-presets.json`.
+pub fn presets() -> Value {
+    serde_json::from_str(&defaults::text("provider-presets.json")).unwrap_or(Value::Null)
+}
+
+/// Provider ids: lowercase letters, digits and dashes, not `local`.
+pub fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != LOCAL
+        && id.len() <= 48
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub fn validate(file: &ProvidersFile) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for p in &file.providers {
+        if !valid_provider_id(&p.id) {
+            return Err(format!("Invalid provider id '{}': use lowercase letters, digits and dashes", p.id));
+        }
+        if !seen.insert(p.id.as_str()) {
+            return Err(format!("Duplicate provider id '{}'", p.id));
+        }
+        let u = url::Url::parse(&p.base_url).map_err(|_| format!("Provider '{}': base URL is not a URL", p.id))?;
+        if u.scheme() != "https" && u.scheme() != "http" {
+            return Err(format!("Provider '{}': base URL must be http(s)", p.id));
+        }
+    }
+    Ok(())
+}
+
+/// A failure that maps to `turn.finished.error_code` (spec 04 §1.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ProviderError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl From<String> for ProviderError {
+    fn from(message: String) -> Self {
+        Self { code: "error", message }
+    }
+}
+
+/// Where one model's chat requests go.
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub local: bool,
+    pub provider_id: String,
+    pub label: String,
+    /// `.../chat/completions`.
+    pub chat_url: String,
+    /// `.../models` (cloud only).
+    pub models_url: String,
+    /// Model name sent in the request body.
+    pub model_name: String,
+    pub headers: HeaderMap,
+}
+
+pub fn is_cloud(model: &ModelProfile) -> bool {
+    model.provider != LOCAL && !model.provider.is_empty()
+}
+
+fn headers_for(p: &ProviderConfig, key: &str) -> Result<HeaderMap, ProviderError> {
+    let mut h = HeaderMap::new();
+    for (k, v) in &p.default_headers {
+        let (Ok(name), Some(val)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str()) else { continue };
+        if let Ok(val) = HeaderValue::from_str(val) {
+            h.insert(name, val);
+        }
+    }
+    let auth = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| ProviderError::new("no_key", format!("The key for {} is not a valid header value", p.label)))?;
+    h.insert(AUTHORIZATION, auth);
+    Ok(h)
+}
+
+/// A cloud provider's endpoint with its key, for provider-level calls
+/// (test, fetch models).
+pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<Endpoint, ProviderError> {
+    let key = creds
+        .get(&p.id)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| ProviderError::new("no_key", format!("No API key for {}. Add it in Settings → Providers.", p.label)))?;
+    let base = p.base_url.trim_end_matches('/');
+    Ok(Endpoint {
+        local: false,
+        provider_id: p.id.clone(),
+        label: p.label.clone(),
+        chat_url: format!("{base}/chat/completions"),
+        models_url: format!("{base}/models"),
+        model_name: String::new(),
+        headers: headers_for(p, &key)?,
+    })
+}
+
+/// Resolve where `model` is served. Cloud models fail fast when Orchid is
+/// offline, the provider is unknown, or it has no key.
+pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialStore, model: &ModelProfile) -> Result<Endpoint, ProviderError> {
+    if !is_cloud(model) {
+        return Ok(Endpoint {
+            local: true,
+            provider_id: LOCAL.into(),
+            label: "llama-server".into(),
+            chat_url: format!("http://127.0.0.1:{}/v1/chat/completions", cfg.llama_port),
+            models_url: String::new(),
+            model_name: model.id.clone(),
+            headers: HeaderMap::new(),
+        });
+    }
+    if cfg.offline {
+        return Err(ProviderError::new("offline", "Offline: cloud models are off. Switch model or go online."));
+    }
+    let file = load_providers(paths).map_err(|e| ProviderError::new("provider", format!("providers.json: {e}")))?;
+    let p = file
+        .providers
+        .iter()
+        .find(|p| p.id == model.provider)
+        .ok_or_else(|| ProviderError::new("provider", format!("Provider '{}' is not configured.", model.provider)))?;
+    let mut ep = provider_endpoint(p, creds)?;
+    ep.model_name = model.remote_model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| model.id.clone());
+    Ok(ep)
+}
+
+/// Map an HTTP failure from a provider to an error code.
+pub fn http_error(ep: &Endpoint, status: u16, body: &str) -> ProviderError {
+    let clipped: String = body.chars().take(400).collect();
+    let low = body.to_ascii_lowercase();
+    let too_long = ["exceed_context_size", "exceeds the available context", "context_length_exceeded", "maximum context length", "context size"]
+        .iter()
+        .any(|k| low.contains(k));
+    let code = match status {
+        400 | 413 if too_long => "context_full",
+        401 | 403 if !ep.local => "auth",
+        429 => "quota",
+        _ if ep.local => "error",
+        _ => "provider",
+    };
+    let what = match code {
+        "auth" => format!("{} rejected the API key (HTTP {status}).", ep.label),
+        "quota" => format!("{} says the quota or rate limit is used up (HTTP {status}).", ep.label),
+        "context_full" => return ProviderError::new(code, "The conversation no longer fits in this model's context. Compact it, then retry.".to_string()),
+        _ => format!("{} HTTP {status}", ep.label),
+    };
+    ProviderError::new(code, if clipped.is_empty() { what } else { format!("{what} {clipped}") })
+}

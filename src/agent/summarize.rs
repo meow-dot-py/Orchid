@@ -1,0 +1,251 @@
+//! Non-streaming helper calls (spec 05 §10, 03 §3.1): compaction, recap
+//! generation and auto-title. Prompts live in `defaults/prompts/`.
+
+use super::Llm;
+use crate::inference::providers::{endpoint_for, http_error};
+use crate::inference::Effort;
+use crate::library::ids::new_ulid;
+use crate::library::schema::Marker;
+use crate::library::{
+    append_message, get_meta, list_files, read_messages, save_meta, utc_now_iso, write_recap,
+    MessageRecord, SessionLocks, SessionMeta, ToolStatus,
+};
+use crate::platform::paths::RuntimePaths;
+use crate::profile::config::{get_model_by_id, load_config};
+use crate::profile::defaults;
+use crate::profile::families::load_families;
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+pub(crate) async fn non_streaming_llm_helper(
+    paths: &RuntimePaths,
+    llm: Llm<'_>,
+    session: &SessionMeta,
+    prompt: &str,
+) -> Result<String, String> {
+    let cfg = load_config(paths).map_err(|e| format!("Config error: {e}"))?;
+    let model_id = if session.model.model_id.is_empty() {
+        cfg.default_model_id.clone()
+    } else {
+        session.model.model_id.clone()
+    };
+    if model_id.is_empty() {
+        return Err("No model configured".to_string());
+    }
+    let model = get_model_by_id(paths, &model_id)
+        .map_err(|e| format!("models.json error: {e}"))?
+        .ok_or_else(|| format!("Model '{model_id}' not found in models.json."))?;
+    let ctx = if session.model.ctx > 0 { session.model.ctx } else { model.default_ctx };
+    // The session's own provider: a cloud session never wakes the local
+    // engine (spec 04 §1.1).
+    let ep = endpoint_for(paths, &cfg, llm.creds, &model).map_err(|e| e.message)?;
+    if ep.local {
+        llm.engine.ensure_loaded(paths, &model_id, ctx, session.model.vision, None).await?;
+    }
+    let model = Some(model);
+
+    let mut payload = Map::new();
+    payload.insert("model".into(), json!(ep.model_name));
+    payload.insert(
+        "messages".into(),
+        json!([
+            { "role": "system", "content": defaults::text("prompts/helper-system.md").trim() },
+            { "role": "user", "content": prompt },
+        ]),
+    );
+    payload.insert("stream".into(), json!(false));
+    payload.insert("temperature".into(), json!(cfg.helper.temperature));
+    payload.insert("max_tokens".into(), json!(cfg.helper.max_tokens));
+    if let Some(m) = model.as_ref().filter(|m| m.supports_thinking) {
+        let families = load_families(paths);
+        for (k, v) in families.effort_wire(families.for_model(m), Effort::Off) {
+            payload.insert(k, v);
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(cfg.limits.helper_timeout_s))
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .post(&ep.chat_url)
+        .headers(ep.headers.clone())
+        .json(&Value::Object(payload))
+        .send()
+        .await
+        .map_err(|e| format!("{} request failed: {e}", ep.label))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(http_error(&ep, status, &body).message);
+    }
+    let data: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid JSON from {}: {e}", ep.label))?;
+    Ok(data["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+/// Plain transcript for summarizers: `role: text` plus one line per tool
+/// outcome. Never raw JSON, never thinking (spec 05 §10).
+fn transcript(records: &[MessageRecord]) -> String {
+    let mut out = Vec::new();
+    for r in records {
+        match r {
+            MessageRecord::User(u) => out.push(format!("user: {}", u.text)),
+            MessageRecord::Assistant(a) => {
+                for round in &a.rounds {
+                    for c in &round.tool_calls {
+                        let status = match c.status {
+                            ToolStatus::Done => "ok",
+                            _ => "failed",
+                        };
+                        let first = c.output.lines().next().unwrap_or("").chars().take(160).collect::<String>();
+                        out.push(format!("tool {} ({status}): {first}", c.name));
+                    }
+                    if !round.content.trim().is_empty() {
+                        out.push(format!("assistant: {}", round.content.trim()));
+                    }
+                }
+            }
+            MessageRecord::Marker(_) => {}
+        }
+    }
+    out.join("\n")
+}
+
+async fn summarize_records(
+    paths: &RuntimePaths,
+    llm: Llm<'_>,
+    session: &SessionMeta,
+    records: &[MessageRecord],
+) -> Result<String, String> {
+    let mut recap = session.compaction.summary.clone();
+    let chars: Vec<char> = transcript(records).chars().collect();
+    let chunk_chars = (session.model.ctx.max(4096) as usize).saturating_sub(2048).clamp(512, 8000);
+    let template = defaults::text("prompts/compact.md");
+    for slice in chars.chunks(chunk_chars) {
+        let excerpt: String = slice.iter().collect();
+        let prompt = template.replace("{prior}", &recap).replace("{excerpt}", &excerpt);
+        recap = non_streaming_llm_helper(paths, llm, session, &prompt).await?;
+    }
+    Ok(recap)
+}
+
+/// Summarize everything except the last N turns into `compaction`. Records
+/// stay on disk (the UI still shows them); history replay skips them.
+pub async fn compact_session(
+    paths: &RuntimePaths,
+    llm: Llm<'_>,
+    locks: &SessionLocks,
+    session_id: &str,
+) -> Result<Value, String> {
+    let keep_turns = load_config(paths)
+        .map_err(|e| format!("Config error: {e}"))?
+        .limits
+        .compact_keep_turns
+        .max(1);
+    let session = get_meta(paths, session_id).map_err(|e| e.to_string())?;
+    let records = read_messages(paths, session_id).map_err(|e| e.to_string())?;
+    let already = session
+        .compaction
+        .through_message_id
+        .as_deref()
+        .and_then(|cut| records.iter().position(|r| r.id() == cut))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let user_idx: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| *i >= already && matches!(r, MessageRecord::User(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if user_idx.len() <= keep_turns {
+        return Ok(json!({
+            "compacted": false,
+            "reason": format!("History already fits within the last {keep_turns} turns."),
+            "session": session,
+        }));
+    }
+    let cut = user_idx[user_idx.len() - keep_turns]; // first kept user message
+    let older = &records[already..cut];
+    let through = records[cut - 1].id().to_string();
+    let new_summary = summarize_records(paths, llm, &session, older).await?;
+
+    let lock = locks.lock_for(session_id);
+    let _g = lock.lock().await;
+    let mut current = get_meta(paths, session_id).map_err(|e| e.to_string())?;
+    if current.compaction != session.compaction {
+        return Err("History changed during compaction. Try again.".to_string());
+    }
+    current.compaction.summary = new_summary;
+    current.compaction.through_message_id = Some(through.clone());
+    save_meta(paths, &mut current).map_err(|e| e.to_string())?;
+    append_message(
+        paths,
+        session_id,
+        &MessageRecord::Marker(Marker {
+            id: new_ulid(),
+            at: utc_now_iso(),
+            kind: "compaction".to_string(),
+            through_message_id: Some(through),
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({ "compacted": true, "session": current }))
+}
+
+pub async fn refresh_session_recap(
+    paths: &RuntimePaths,
+    llm: Llm<'_>,
+    session_id: &str,
+) -> Result<String, String> {
+    let session = get_meta(paths, session_id).map_err(|e| e.to_string())?;
+    let records = read_messages(paths, session_id).map_err(|e| e.to_string())?;
+    let files = list_files(paths, session_id).unwrap_or_default();
+    let digest = summarize_records(paths, llm, &session, &records).await?;
+    let file_names = if files.is_empty() {
+        "(none)".to_string()
+    } else {
+        files.into_iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+    };
+    let prompt = defaults::text("prompts/recap.md")
+        .replace("{title}", &session.title)
+        .replace("{files}", &file_names)
+        .replace("{transcript}", &digest);
+    let recap = non_streaming_llm_helper(paths, llm, &session, &prompt).await?;
+    write_recap(paths, session_id, &recap)?;
+    Ok(recap)
+}
+
+/// Generate a short title from the first exchange (spec 03 §3.1). Returns
+/// `None` when the session no longer has a provisional title.
+pub async fn auto_title(
+    paths: &RuntimePaths,
+    llm: Llm<'_>,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    let session = get_meta(paths, session_id).map_err(|e| e.to_string())?;
+    if !session.title_is_provisional {
+        return Ok(None);
+    }
+    let records = read_messages(paths, session_id).map_err(|e| e.to_string())?;
+    let text: String = transcript(&records).chars().take(2000).collect();
+    let prompt = defaults::text("prompts/title.md").replace("{transcript}", &text);
+    let raw = non_streaming_llm_helper(paths, llm, &session, &prompt).await?;
+    let title: String = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '#' || c.is_whitespace() || c == '.')
+        .split_whitespace()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((!title.is_empty()).then_some(title))
+}

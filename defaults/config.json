@@ -1,0 +1,82 @@
+{
+  "host": "127.0.0.1",
+  "port": 8000,
+  "llama_port": 8081,
+  "llama_server_path": "",
+  "engine": "auto",
+  "engine_device": "auto",
+  "engine_preference": [
+    "CUDA",
+    "ROCm",
+    "MTL",
+    "Vulkan",
+    "SYCL"
+  ],
+  "models_dir": "models",
+  "sessions_dir": "",
+  "default_model_id": "",
+  "auto_load_on_startup": false,
+  "about_me_default": false,
+  "think_animation": "pulse",
+  "thinking_budget_field": "thinking_budget_tokens",
+  "reasoning_budget_message": "\nConsidering the limited thinking budget, I will now provide the final answer directly.",
+  "local_request_extra": {
+    "return_progress": true
+  },
+  "tailscale_host": "",
+  "auth_token": "",
+  "idle_unload_minutes": 20,
+  "python_path": "",
+  "permission_defaults": {
+    "calc": "auto",
+    "recaps": "auto",
+    "files_read": "auto",
+    "files_write": "ask",
+    "run_python": "ask",
+    "shell": "ask",
+    "web_search": "off",
+    "fetch_url": "off",
+    "agents": "ask"
+  },
+  "session_defaults": {
+    "title": "New chat",
+    "preset": "general",
+    "ctx": 16384
+  },
+  "auto_title": true,
+  "offline": false,
+  "notifications": false,
+  "limits": {
+    "max_tool_rounds": 12,
+    "min_answer_tokens": 1024,
+    "open_tasks_nudges": 1,
+    "tool_output_max_chars": 11000,
+    "inline_mention_max_lines": 150,
+    "inline_mention_max_chars": 6000,
+    "compact_keep_turns": 4,
+    "read_file_max_lines": 400,
+    "run_python_timeout_s": 20,
+    "run_command_timeout_s": 30,
+    "subprocess_stdout_max_bytes": 65536,
+    "subprocess_stderr_max_bytes": 32768,
+    "calc_timeout_s": 8,
+    "engine_health_timeout_s": 180,
+    "engine_stop_grace_s": 3,
+    "engine_log_lines": 400,
+    "web_timeout_s": 15,
+    "web_search_max_results": 10,
+    "fetch_max_bytes": 4194304,
+    "fetch_max_hops": 4,
+    "helper_timeout_s": 120,
+    "checkpoint_max_age_days": 30,
+    "checkpoint_max_mb": 1024,
+    "max_parallel_subagents": 3,
+    "subagent_max_rounds": 6,
+    "subagent_timeout_s": 600,
+    "queue_max_per_chat": 5
+  },
+  "helper": {
+    "temperature": 0.3,
+    "max_tokens": 1024
+  }
+}

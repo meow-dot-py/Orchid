@@ -1,0 +1,335 @@
+//! Session store (spec 03 §3–§4): one folder per session, named
+//! `YYYY-MM-DD Title`, discovered by scanning `Sessions/*/session.json`.
+//! The API addresses sessions by their stable id.
+
+use super::ids::{folder_base_name, new_ulid, unique_folder_name};
+use super::messages::{count_messages, MESSAGES_FILE};
+use super::schema::{
+    AboutMe, Compaction, Generation, ModelSelection, SessionMeta, SessionSummary, Usage,
+    Workspace, SESSION_SCHEMA,
+};
+use super::utc_now_iso;
+use crate::inference::Effort;
+use crate::platform::paths::{
+    read_json_file, remove_dir_all_force, to_slash_string, write_json_atomic, write_text_atomic,
+    RuntimePaths,
+};
+use crate::profile::config::load_config;
+use crate::profile::presets::{load_about_me, load_preset};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const SESSION_FILE: &str = "session.json";
+pub const RECAP_FILE: &str = "recap.md";
+/// Fallback folder title when a title sanitizes to nothing.
+const UNTITLED: &str = "Session";
+
+fn not_found(id: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("Session not found: {id}"))
+}
+
+// ---- id -> folder index (a cache; the folders are the truth) ------------------
+
+type Index = HashMap<PathBuf, HashMap<String, PathBuf>>;
+
+fn index() -> &'static Mutex<Index> {
+    static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
+    INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Every readable session folder with its metadata.
+pub fn scan(paths: &RuntimePaths) -> Vec<(PathBuf, SessionMeta)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(paths.sessions_dir()) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let folder = entry.path();
+        if !folder.is_dir() {
+            continue;
+        }
+        if let Ok(meta) = read_json_file::<SessionMeta>(&folder.join(SESSION_FILE)) {
+            out.push((folder, meta));
+        }
+    }
+    let map: HashMap<String, PathBuf> = out.iter().map(|(f, m)| (m.id.clone(), f.clone())).collect();
+    index().lock().unwrap().insert(paths.sessions_dir(), map);
+    out
+}
+
+/// Folders under Sessions/ without a readable session.json (shown as Damaged).
+pub fn damaged_folders(paths: &RuntimePaths) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(paths.sessions_dir()) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && read_json_file::<SessionMeta>(&p.join(SESSION_FILE)).is_err())
+        .collect()
+}
+
+/// Folder of session `id`; rescans when the cache is cold or stale.
+pub fn locate(paths: &RuntimePaths, id: &str) -> io::Result<PathBuf> {
+    let root = paths.sessions_dir();
+    let cached = index()
+        .lock()
+        .unwrap()
+        .get(&root)
+        .and_then(|m| m.get(id).cloned());
+    if let Some(folder) = cached {
+        if folder.join(SESSION_FILE).is_file() {
+            return Ok(folder);
+        }
+    }
+    scan(paths)
+        .into_iter()
+        .find(|(_, m)| m.id == id)
+        .map(|(f, _)| f)
+        .ok_or_else(|| not_found(id))
+}
+
+fn remember(paths: &RuntimePaths, id: &str, folder: &Path) {
+    index()
+        .lock()
+        .unwrap()
+        .entry(paths.sessions_dir())
+        .or_default()
+        .insert(id.to_string(), folder.to_path_buf());
+}
+
+fn forget(paths: &RuntimePaths, id: &str) {
+    if let Some(m) = index().lock().unwrap().get_mut(&paths.sessions_dir()) {
+        m.remove(id);
+    }
+}
+
+// ---- CRUD -----------------------------------------------------------------------
+
+pub struct NewSession<'a> {
+    /// `None` = provisional title from config (replaced by auto-title).
+    pub title: Option<&'a str>,
+    pub preset: &'a str,
+    pub model_id: Option<&'a str>,
+    pub ctx: Option<u32>,
+}
+
+/// The provider serving `model_id` (spec 04 §1): kept in `session.json` so
+/// the sidebar can mark cloud sessions without reading models.json.
+fn provider_of(paths: &RuntimePaths, model_id: &str) -> String {
+    crate::profile::config::get_model_by_id(paths, model_id)
+        .ok()
+        .flatten()
+        .map(|m| m.provider)
+        .unwrap_or_else(|| crate::inference::providers::LOCAL.to_string())
+}
+
+pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<SessionMeta, String> {
+    let cfg = load_config(paths).map_err(|e| format!("Config error: {e}"))?;
+    let preset = load_preset(paths, req.preset)?;
+
+    let mut permissions = cfg.permission_defaults.clone();
+    for (k, v) in &preset.permissions {
+        permissions.insert(k.clone(), *v);
+    }
+    let provisional = req.title.map(|t| t.trim().is_empty()).unwrap_or(true);
+    let title = if provisional {
+        cfg.session_defaults.title.clone()
+    } else {
+        req.title.unwrap_or_default().trim().to_string()
+    };
+    let about_me = AboutMe {
+        enabled: cfg.about_me_default,
+        snapshot: cfg
+            .about_me_default
+            .then(|| load_about_me(paths).unwrap_or_default()),
+    };
+
+    let now = utc_now_iso();
+    let sessions_dir = paths.sessions_dir();
+    fs::create_dir_all(&sessions_dir).map_err(|e| format!("Failed creating Sessions/: {e}"))?;
+    let folder_name = unique_folder_name(&sessions_dir, &folder_base_name(&now, &title, UNTITLED));
+    let folder = sessions_dir.join(folder_name);
+    fs::create_dir_all(folder.join("files")).map_err(|e| format!("Failed creating session folder: {e}"))?;
+
+    let mut meta = SessionMeta {
+        schema: SESSION_SCHEMA,
+        id: new_ulid(),
+        title,
+        created_at: now.clone(),
+        updated_at: now,
+        pending_folder_rename: None,
+        model: ModelSelection {
+            provider: String::new(),
+            model_id: req
+                .model_id
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_model_id.clone()),
+            ctx: req.ctx.unwrap_or(cfg.session_defaults.ctx),
+            effort: Effort::default(),
+            vision: false,
+        },
+        generation: Generation::default(),
+        preset: preset.name,
+        permissions,
+        plan_mode: false,
+        cloud_confirmed: false,
+        pinned: false,
+        about_me,
+        workspace: Workspace::default(),
+        compaction: Compaction::default(),
+        fork: None,
+        usage: Usage::default(),
+        title_is_provisional: provisional,
+        extra: Map::new(),
+    };
+    meta.model.provider = provider_of(paths, &meta.model.model_id);
+    write_json_atomic(&folder.join(SESSION_FILE), &meta)
+        .map_err(|e| format!("Failed saving session.json: {e}"))?;
+    write_text_atomic(&folder.join(MESSAGES_FILE), "").map_err(|e| e.to_string())?;
+    write_text_atomic(&folder.join(RECAP_FILE), "").map_err(|e| e.to_string())?;
+    remember(paths, &meta.id, &folder);
+    Ok(meta)
+}
+
+pub fn get_meta(paths: &RuntimePaths, id: &str) -> io::Result<SessionMeta> {
+    read_json_file(&locate(paths, id)?.join(SESSION_FILE))
+}
+
+pub fn save_meta(paths: &RuntimePaths, meta: &mut SessionMeta) -> io::Result<()> {
+    let folder = locate(paths, &meta.id)?;
+    meta.updated_at = utc_now_iso();
+    write_json_atomic(&folder.join(SESSION_FILE), meta)
+}
+
+/// Top-level fields a client may patch (`PATCH /api/sessions/{id}`); objects
+/// merge key by key.
+const PATCHABLE: &[&str] = &[
+    "title",
+    "preset",
+    "model",
+    "generation",
+    "permissions",
+    "plan_mode",
+    "cloud_confirmed",
+    "pinned",
+    "about_me",
+    "workspace",
+];
+
+pub fn update_meta(paths: &RuntimePaths, id: &str, patch: &Value) -> io::Result<SessionMeta> {
+    let current = get_meta(paths, id)?;
+    let Some(obj) = patch.as_object() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Patch body must be a JSON object"));
+    };
+    let mut doc = serde_json::to_value(&current).map_err(io::Error::other)?;
+    for (k, v) in obj {
+        if PATCHABLE.contains(&k.as_str()) {
+            crate::profile::defaults::merge_json(&mut doc[k.as_str()], v.clone());
+        }
+    }
+    let mut next: SessionMeta = serde_json::from_value(doc)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid patch: {e}")))?;
+
+    if next.about_me.enabled && (!current.about_me.enabled || next.about_me.snapshot.is_none()) {
+        next.about_me.snapshot = Some(load_about_me(paths).unwrap_or_default());
+    }
+    let title_changed = next.title != current.title;
+    if title_changed {
+        next.title_is_provisional = false;
+    }
+    if next.model.model_id != current.model.model_id {
+        next.model.provider = provider_of(paths, &next.model.model_id);
+    }
+    save_meta(paths, &mut next)?;
+    if title_changed {
+        rename_folder_for_title(paths, &mut next)?;
+    }
+    Ok(next)
+}
+
+/// Rename the session folder to follow its title. If Windows refuses (a file
+/// inside is open elsewhere), keep the old name and retry at next startup.
+pub fn rename_folder_for_title(paths: &RuntimePaths, meta: &mut SessionMeta) -> io::Result<()> {
+    let folder = locate(paths, &meta.id)?;
+    let parent = folder.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.sessions_dir());
+    let base = folder_base_name(&meta.created_at, &meta.title, UNTITLED);
+    let current_name = folder.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if current_name == base || current_name.starts_with(&format!("{base} (")) {
+        if meta.pending_folder_rename.take().is_some() {
+            save_meta(paths, meta)?;
+        }
+        return Ok(());
+    }
+    let target = parent.join(unique_folder_name(&parent, &base));
+    match fs::rename(&folder, &target) {
+        Ok(()) => {
+            remember(paths, &meta.id, &target);
+            if meta.pending_folder_rename.take().is_some() {
+                save_meta(paths, meta)?;
+            }
+        }
+        Err(_) => {
+            meta.pending_folder_rename = Some(base);
+            save_meta(paths, meta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Startup pass: retry folder renames that Windows refused earlier.
+pub fn retry_pending_renames(paths: &RuntimePaths) -> usize {
+    let mut done = 0;
+    for (_, mut meta) in scan(paths) {
+        if meta.pending_folder_rename.is_some()
+            && rename_folder_for_title(paths, &mut meta).is_ok()
+            && meta.pending_folder_rename.is_none()
+        {
+            done += 1;
+        }
+    }
+    done
+}
+
+pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<()> {
+    let folder = locate(paths, id)?;
+    remove_dir_all_force(&folder)?;
+    forget(paths, id);
+    Ok(())
+}
+
+pub fn list_sessions(paths: &RuntimePaths) -> Vec<SessionSummary> {
+    let mut items: Vec<SessionSummary> = scan(paths)
+        .into_iter()
+        .map(|(folder, m)| SessionSummary {
+            folder: to_slash_string(&folder),
+            message_count: count_messages(&folder),
+            cloud: !m.model.provider.is_empty() && m.model.provider != crate::inference::providers::LOCAL,
+            pinned: m.pinned,
+            linked: m.workspace.linked_folder.as_deref().is_some_and(|p| !p.is_empty()),
+            provider: m.model.provider,
+            model_id: m.model.model_id,
+            id: m.id,
+            title: m.title,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+        })
+        .collect();
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    items
+}
+
+/// Re-snapshot About me into the session (Settings "Reload").
+pub fn reload_about_me(paths: &RuntimePaths, id: &str) -> io::Result<SessionMeta> {
+    let mut meta = get_meta(paths, id)?;
+    meta.about_me = AboutMe {
+        enabled: true,
+        snapshot: Some(load_about_me(paths).unwrap_or_default()),
+    };
+    save_meta(paths, &mut meta)?;
+    Ok(meta)
+}

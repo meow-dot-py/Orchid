@@ -1,0 +1,98 @@
+# Build and test on Windows, Ubuntu and macOS (roadmap Phase 7.5, decision 0021).
+# Windows builds Orchid's own window; Linux and macOS build without it and
+# run in the browser. GPU inference is never tested here: the tests use a
+# fake llama-server and a scripted mock model.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Build the UI (embedded in the binary)
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked --no-fail-fast
+      - name: Tests without the desktop window (Windows only; elsewhere it's the default)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --no-fail-fast --no-default-features
+
+  e2e:
+    name: UI · ${{ matrix.browsers }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            browsers: msedge
+            advisory: false
+          - os: ubuntu-latest
+            browsers: chromium
+            advisory: false
+          # WebKit is the Safari engine: an early warning for macOS, not a gate.
+          - os: ubuntu-latest
+            browsers: webkit
+            advisory: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.advisory }}
+    env:
+      ORCHID_E2E_BROWSERS: ${{ matrix.browsers }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+      - name: Playwright browser
+        if: matrix.browsers != 'msedge'
+        working-directory: frontend
+        run: npx playwright install --with-deps ${{ matrix.browsers }}
+      - name: UI tests
+        working-directory: frontend
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-${{ matrix.os }}-${{ matrix.browsers }}
+          path: frontend/test-results
+          retention-days: 7

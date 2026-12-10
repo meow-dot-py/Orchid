@@ -1,0 +1,17 @@
+{
+  "_comment": "Phase 4 loop gate (spec 08-roadmap): each prompt runs twice per model in a fresh session at the session's default effort. Used by tests/live_loop_gate.rs.",
+  "runs_per_prompt": 2,
+  "prompts": [
+    { "id": "greet-hi", "text": "hi" },
+    { "id": "greet-hola", "text": "hola" },
+    { "id": "greet-how", "text": "hey, how are you?" },
+    { "id": "long-list", "text": "Give me a numbered list of 25 practical tips for keeping houseplants alive." },
+    { "id": "long-haiku", "text": "Write 8 haiku, numbered, each about a different flower." },
+    { "id": "long-story", "text": "Write a 600-word short story about a lighthouse keeper who finds a strange orchid." },
+    { "id": "tool-calc", "text": "Use the calculator to compute (1234 * 5678) - 987654, then tell me whether the result is divisible by 7." },
+    { "id": "tool-files", "text": "List the session files, read notes.md, and tell me every deadline it mentions with its date.",
+      "files": { "notes.md": "# Project notes\n\n- Kickoff went well.\n- Deadline: design review on March 3.\n- Buy more coffee.\n- The API freeze deadline is March 17.\n- Remember to water the orchid.\n- Final deadline: ship v1 on April 2.\n" } },
+    { "id": "reason-boxes", "text": "Three boxes are labeled Apples, Oranges and Mixed. Every label is wrong. You may take one fruit from one box without looking inside. How do you relabel all three boxes correctly? Explain step by step." },
+    { "id": "reason-sevens", "text": "How many times does the digit 7 appear when you write out every integer from 1 to 1000? Show your reasoning and give the final number." }
+  ]
+}

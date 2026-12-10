@@ -1,0 +1,1193 @@
+//! API v2 end-to-end (spec 06): turns over `POST /sessions/{id}/turns`, all
+//! progress on `GET /events`, storage in `messages.jsonl` with rounds.
+//! The engine runs its real load path against `examples/fake_llama_server.rs`
+//! while an in-process mock answers the llama HTTP API.
+
+mod common;
+
+use axum::body::Body;
+use axum::extract::State as AxumState;
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use orchid::api::{build_router, AppState};
+use orchid::platform::paths::RuntimePaths;
+use orchid::profile::config::{save_config, save_models, AppConfig, ModelProfile, ModelsRegistry};
+use reqwest::multipart;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+// ---- mock llama-server ---------------------------------------------------------
+
+/// One scripted streaming response: either text or a single tool call.
+#[derive(Clone)]
+enum Script {
+    ToolCall { name: &'static str, args: Value },
+    Text(&'static str),
+    /// Answer sent only as reasoning, never closing the think block.
+    ReasoningOnly(&'static str),
+    DropMidStream,
+    Hang,
+    /// The same text streamed over and over (a looping model).
+    Repeat(&'static str),
+    /// This many reasoning tokens, never closing the think block.
+    Think(usize),
+    /// Text that stops at `max_tokens` (`finish_reason: length`).
+    Length(&'static str),
+    /// Several tool calls in one round.
+    ToolCalls(Vec<(&'static str, Value)>),
+    /// The server answers with this HTTP status and body instead of a stream.
+    HttpError(u16, &'static str),
+    /// A tool call whose arguments are this raw string (maybe not JSON).
+    RawToolCall { name: &'static str, raw: &'static str },
+}
+
+#[derive(Clone, Default)]
+struct Mock {
+    seen: Arc<Mutex<Vec<Value>>>,
+    script: Arc<Mutex<VecDeque<Script>>>,
+    /// `usage.prompt_tokens` to report (default 100).
+    prompt_tokens: Arc<Mutex<Option<u64>>>,
+}
+
+fn sse(v: Value) -> String {
+    format!("data: {v}\n\n")
+}
+
+async fn mock_health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> Response {
+    st.seen.lock().unwrap().push(body.clone());
+    // Sub-agents (fresh context, own system prompt) answer from their task,
+    // independent of the main script: "SLOW" waits 800 ms, "HANG" 30 s,
+    // "WRITE" first tries write_file.
+    let is_sub = body["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent"));
+    if is_sub && body["stream"].as_bool().unwrap_or(false) {
+        let task = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+        let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
+        let stream = async_stream::stream! {
+            if task.contains("HANG") {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            if task.contains("SLOW") {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            if task.contains("WRITE") && !after_tool {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_w",
+                    "function": { "name": "write_file", "arguments": json!({ "path": "sub.txt", "content": "x" }).to_string() } }] } }] })));
+            } else {
+                yield Ok(sse(json!({ "choices": [{ "delta": { "content": format!("SUB: {task}") } }] })));
+            }
+            yield Ok("data: [DONE]\n\n".to_string());
+        };
+        return Response::builder().header("Content-Type", "text/event-stream").body(Body::from_stream(stream)).unwrap();
+    }
+    if !body["stream"].as_bool().unwrap_or(false) {
+        let resp = json!({ "choices": [{ "message": { "content": "# Mock Summary\n- Verified flow." } }] });
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .body(Body::from(resp.to_string()))
+            .unwrap();
+    }
+    // Default behaviour: write_file once, then a final answer.
+    let has_tool = body["messages"]
+        .as_array()
+        .map(|m| m.iter().any(|x| x["role"] == "tool"))
+        .unwrap_or(false);
+    let step = st.script.lock().unwrap().pop_front().unwrap_or(if has_tool {
+        Script::Text("All done! **42**")
+    } else {
+        Script::ToolCall { name: "write_file", args: json!({ "path": "out.txt", "content": "hello orchid" }) }
+    });
+    if let Script::HttpError(status, body) = step {
+        return Response::builder().status(status).header("Content-Type", "application/json").body(Body::from(body)).unwrap();
+    }
+    let prompt_tokens = st.prompt_tokens.lock().unwrap().unwrap_or(100);
+    let stream = async_stream::stream! {
+        match step {
+            Script::Hang => {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return;
+            }
+            Script::DropMidStream => {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": "Partial before drop" } }] })));
+                return;
+            }
+            Script::ToolCall { name, args } => {
+                for piece in ["<thi", "nk>Checking ", "files.</thi", "nk>"] {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "content": piece } }] })));
+                }
+                yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [{
+                    "index": 0, "id": format!("call_{name}"),
+                    "function": { "name": name, "arguments": args.to_string() } }] } }] })));
+            }
+            Script::ReasoningOnly(t) => {
+                yield Ok(sse(json!({ "choices": [{ "delta": { "reasoning_content": t } }] })));
+            }
+            Script::Text(t) => {
+                if body["return_progress"] == true {
+                    yield Ok(sse(json!({ "choices": [], "prompt_progress": { "total": 120, "cache": 20, "processed": 60, "time_ms": 40 } })));
+                }
+                yield Ok(sse(json!({ "choices": [{ "delta": { "reasoning_content": "Final check. " } }] })));
+                yield Ok(sse(json!({ "choices": [{ "delta": { "content": t } }] })));
+            }
+            Script::Repeat(t) => {
+                for _ in 0..400 {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "content": t } }] })));
+                }
+            }
+            Script::Think(n) => {
+                for i in 0..n {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "reasoning_content": format!("idea {i}. ") } }] })));
+                }
+            }
+            Script::ToolCalls(calls) => {
+                let tcs: Vec<Value> = calls.iter().enumerate().map(|(i, (name, args))| json!({
+                    "index": i, "id": format!("call_{name}_{i}"), "function": { "name": name, "arguments": args.to_string() } })).collect();
+                yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": tcs } }] })));
+            }
+            Script::Length(t) => {
+                yield Ok(sse(json!({ "choices": [{ "delta": { "content": t } }] })));
+                yield Ok(sse(json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] })));
+            }
+            Script::RawToolCall { name, raw } => {
+                yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [{
+                    "index": 0, "id": format!("call_{name}"), "function": { "name": name, "arguments": raw } }] } }] })));
+            }
+            Script::HttpError(..) => {}
+        }
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": 20,
+            "prompt_tokens_details": { "cached_tokens": 80 } }, "timings": { "predicted_per_second": 24.5 } })));
+        yield Ok("data: [DONE]\n\n".to_string());
+    };
+    Response::builder()
+        .header("Content-Type", "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+// ---- harness -------------------------------------------------------------------
+
+struct H {
+    _tmp: TempDir,
+    base: String,
+    paths: RuntimePaths,
+    mock: Mock,
+    c: reqwest::Client,
+    events: Arc<Mutex<Vec<Value>>>,
+}
+
+impl H {
+    async fn new() -> Self {
+        Self::with_model(|_| {}).await
+    }
+
+    async fn with_model(tweak: impl FnOnce(&mut ModelProfile)) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let mock = Mock::default();
+        let llama = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llama_port = llama.local_addr().unwrap().port();
+        let router = Router::new()
+            .route("/health", get(mock_health))
+            .route("/v1/chat/completions", post(mock_chat))
+            .with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(llama, router).await.ok() });
+
+        let paths = RuntimePaths::for_test(tmp.path(), false);
+        paths.ensure_dirs().unwrap();
+        save_config(
+            &paths,
+            AppConfig {
+                llama_port,
+                llama_server_path: common::fake_llama_exe().to_string_lossy().into_owned(),
+                default_model_id: "m".into(),
+                ..AppConfig::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(paths.home.join("m.gguf"), b"w").unwrap();
+        std::fs::write(paths.home.join("mm.gguf"), b"p").unwrap();
+        let mut model = ModelProfile {
+            id: "m".into(),
+            label: "Mock".into(),
+            gguf_path: "m.gguf".into(),
+            mmproj_path: Some("mm.gguf".into()),
+            supports_thinking: true,
+            extra_args: common::fake_engine_no_listen_args(),
+            ..ModelProfile::default()
+        };
+        tweak(&mut model);
+        save_models(&paths, ModelsRegistry { models: vec![model] }).unwrap();
+
+        let mut state = AppState::with_credentials(paths.clone(), orchid::platform::credentials::CredentialStore::new(true));
+        state.use_recycle_bin = false;
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", api.local_addr().unwrap());
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(api, app).await.ok() });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let resp = c.get(format!("{base}/api/events?since=0")).send().await.unwrap();
+        let sink = events.clone();
+        tokio::spawn(async move {
+            let mut s = resp.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(Ok(chunk)) = s.next().await {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    if let Some(rest) = line.trim_end().strip_prefix("data:") {
+                        if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                            sink.lock().unwrap().push(v);
+                        }
+                    }
+                }
+            }
+        });
+        H { _tmp: tmp, base, paths, mock, c, events }
+    }
+
+    fn url(&self, p: &str) -> String {
+        format!("{}/api{p}", self.base)
+    }
+
+    async fn get(&self, p: &str) -> Value {
+        self.c.get(self.url(p)).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn post(&self, p: &str, body: Value) -> reqwest::Response {
+        self.c.post(self.url(p)).json(&body).send().await.unwrap()
+    }
+
+    async fn new_session(&self, patch: Value) -> String {
+        let v: Value = self.post("/sessions", json!({ "patch": patch })).await.json().await.unwrap();
+        v["session"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn send(&self, sid: &str, text: &str, mentions: Value) -> String {
+        let r = self.post(&format!("/sessions/{sid}/turns"), json!({ "text": text, "mentions": mentions })).await;
+        assert_eq!(r.status(), 202, "{}", r.text().await.unwrap_or_default());
+        let v: Value = r.json().await.unwrap();
+        v["turn_id"].as_str().unwrap().to_string()
+    }
+
+    /// Wait for the first event matching `pred` (seen since `from`).
+    async fn wait(&self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        // Generous for slow CI runners; tests that care about speed assert it.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(v) = self.events.lock().unwrap().iter().find(|e| pred(e)).cloned() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn finished(&self, turn: &str) -> Value {
+        let t = turn.to_string();
+        self.wait("turn.finished", move |e| e["type"] == "turn.finished" && e["turn_id"] == t.as_str()).await
+    }
+
+    async fn approval(&self, turn: &str) -> Value {
+        let t = turn.to_string();
+        self.wait("approval", move |e| e["type"] == "turn.approval_required" && e["turn_id"] == t.as_str()).await
+    }
+
+    fn messages_file(&self, sid: &str) -> String {
+        let folder = orchid::library::locate(&self.paths, sid).unwrap();
+        std::fs::read_to_string(folder.join("messages.jsonl")).unwrap()
+    }
+}
+
+// ---- tests ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_bootstrap_spa_and_error_envelope() {
+    let h = H::new().await;
+    let spa = h.c.get(format!("{}/", h.base)).send().await.unwrap();
+    assert_eq!(spa.status(), 200);
+    let boot = h.get("/bootstrap").await;
+    assert_eq!(boot["api_version"], 2);
+    assert_eq!(boot["edition"]["mode"], "main");
+    assert!(boot["config"]["limits"]["max_tool_rounds"].as_u64().unwrap() > 0);
+    let missing = h.c.get(h.url("/sessions/NOPE")).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    let body: Value = missing.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn test_turn_with_approval_rounds_events_and_auto_title() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    let created = h.get(&format!("/sessions/{sid}")).await;
+    assert_eq!(created["session"]["title_is_provisional"], true);
+
+    let turn = h.send(&sid, "Write a note", json!([])).await;
+    let appr = h.approval(&turn).await;
+    let aid = appr["data"]["approval_id"].as_str().unwrap();
+    assert_eq!(appr["data"]["round"], 0);
+
+    // Busy guards while the turn waits.
+    let other = h.new_session(json!({})).await;
+    let r = h.post(&format!("/sessions/{other}/turns"), json!({ "text": "x" })).await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "engine_busy");
+    let r = h.post(&format!("/sessions/{sid}/turns"), json!({ "text": "x" })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "turn_active");
+    assert_eq!(h.post("/engine/unload", json!({})).await.status(), 409);
+    for ep in ["compact", "recap/refresh"] {
+        assert_eq!(h.post(&format!("/sessions/{sid}/{ep}"), json!({})).await.status(), 409, "{ep}");
+    }
+
+    let ok = h.post(&format!("/turns/{turn}/approvals/{aid}"), json!({ "approved": true })).await;
+    assert_eq!(ok.status(), 200);
+    let fin = h.finished(&turn).await;
+    assert_eq!(fin["data"]["stop_reason"], "done");
+    let msg = &fin["data"]["message"];
+    let rounds = msg["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 2, "tool round then answer round: {msg}");
+    assert_eq!(rounds[0]["thinking"], "Checking files.");
+    assert_eq!(rounds[0]["tool_calls"][0]["name"], "write_file");
+    assert_eq!(rounds[0]["tool_calls"][0]["status"], "done");
+    assert_eq!(rounds[1]["content"], "All done! **42**");
+
+    // Deltas carry round + channel; files.changed fired by the write tool.
+    h.wait("content delta", |e| e["type"] == "turn.delta" && e["data"]["channel"] == "content" && e["data"]["round"] == 1).await;
+    let file: String = h.c.get(h.url(&format!("/sessions/{sid}/files/out.txt"))).send().await.unwrap().text().await.unwrap();
+    assert_eq!(file, "hello orchid");
+
+    // Persisted as two records in messages.jsonl.
+    let lines: Vec<Value> = h.messages_file(&sid).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "user");
+    assert_eq!(lines[1]["type"], "assistant");
+
+    // Auto-title replaces the provisional title and renames the folder.
+    let upd = h.wait("auto-title", |e| e["type"] == "session.updated" && e["data"]["session"]["title"] == "Mock Summary").await;
+    assert_eq!(upd["data"]["session"]["title_is_provisional"], false);
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    assert!(folder.file_name().unwrap().to_string_lossy().ends_with(" Mock Summary"), "{folder:?}");
+}
+
+#[tokio::test]
+async fn test_multi_round_history_replays_in_order() {
+    // Gate (roadmap Phase 3): a 3-round tool turn replays as 3 rounds.
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "list_files", args: json!({}) },
+        Script::ToolCall { name: "calc", args: json!({ "expression": "6*7" }) },
+        Script::Text("Answer: 42"),
+        Script::Text("Second answer"),
+    ]);
+    let t1 = h.send(&sid, "first", json!([])).await;
+    let fin = h.finished(&t1).await;
+    assert_eq!(fin["data"]["message"]["rounds"].as_array().unwrap().len(), 3);
+
+    let t2 = h.send(&sid, "second", json!([])).await;
+    h.finished(&t2).await;
+    let seen = h.mock.seen.lock().unwrap().clone();
+    let last = seen.iter().rev().find(|p| p["stream"] == true).unwrap();
+    let roles: Vec<String> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let r = m["role"].as_str().unwrap().to_string();
+            if m.get("tool_calls").is_some() { format!("{r}+tools") } else { r }
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant+tools", "tool", "assistant+tools", "tool", "assistant", "user"],
+        "history must keep sequential rounds"
+    );
+}
+
+#[tokio::test]
+async fn test_plan_mode_revokes_pending_approval_and_delete_during_turn() {
+    for op in ["plan", "delete"] {
+        let h = H::new().await;
+        let sid = h.new_session(json!({})).await;
+        let turn = h.send(&sid, "Write a note", json!([])).await;
+        h.approval(&turn).await;
+        if op == "plan" {
+            let r = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "plan_mode": true })).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let fin = h.finished(&turn).await;
+            let status = fin["data"]["message"]["rounds"][0]["tool_calls"][0]["status"].as_str().unwrap().to_string();
+            assert!(status == "declined" || status == "blocked", "{status}");
+            let f = h.c.get(h.url(&format!("/sessions/{sid}/files/out.txt"))).send().await.unwrap();
+            assert_eq!(f.status(), 404, "write must not happen after Plan mode");
+        } else {
+            let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+            let r = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            h.finished(&turn).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!folder.exists(), "deleted session folder must not be resurrected");
+            assert_eq!(h.c.get(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status(), 404);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_cancel_and_mid_stream_drop() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let turn = h.send(&sid, "hang", json!([])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stop_at = Instant::now();
+    let r: Value = h.post(&format!("/turns/{turn}/cancel"), json!({})).await.json().await.unwrap();
+    assert_eq!(r["cancelled"], true);
+    let fin = h.finished(&turn).await;
+    assert!(stop_at.elapsed() < Duration::from_secs(10), "Stop must end the turn promptly, took {:?}", stop_at.elapsed());
+    assert_eq!(fin["data"]["stop_reason"], "user");
+    assert!(fin["data"]["error"].is_null(), "a user stop is not an error");
+
+    // An answer left inside the reasoning channel is shown as the answer.
+    h.mock.script.lock().unwrap().push_back(Script::ReasoningOnly("The product is 42."));
+    let t3 = h.send(&sid, "reasoning only", json!([])).await;
+    let fin = h.finished(&t3).await;
+    assert_eq!(fin["data"]["message"]["rounds"][0]["content"], "The product is 42.");
+    assert_eq!(fin["data"]["message"]["rounds"][0]["thinking"], "");
+
+    // Reasoning written as plain text and closed with a stray `</think>`.
+    h.mock.script.lock().unwrap().push_back(Script::Text("Let me reason.</think>Real answer."));
+    let t4 = h.send(&sid, "stray close tag", json!([])).await;
+    let fin = h.finished(&t4).await;
+    assert_eq!(fin["data"]["message"]["rounds"][0]["content"], "Real answer.");
+    assert!(fin["data"]["message"]["rounds"][0]["thinking"].as_str().unwrap().ends_with("Let me reason."));
+
+    h.mock.script.lock().unwrap().push_back(Script::DropMidStream);
+    let t2 = h.send(&sid, "drop", json!([])).await;
+    let fin = h.finished(&t2).await;
+    assert_eq!(fin["data"]["stop_reason"], "error");
+    assert!(fin["data"]["error"].as_str().unwrap().contains("closed unexpectedly"));
+    assert_eq!(fin["data"]["message"]["rounds"][0]["content"], "Partial before drop");
+}
+
+#[tokio::test]
+async fn test_event_replay_and_reset() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("hi"));
+    let t = h.send(&sid, "hello", json!([])).await;
+    h.finished(&t).await;
+
+    // A late subscriber with since=0 replays everything, in seq order.
+    let resp = h.c.get(h.url("/events?since=0")).send().await.unwrap();
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !text.contains("turn.finished") && Instant::now() < deadline {
+        if let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    let seqs: Vec<u64> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+        .filter_map(|v| v["seq"].as_u64())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    assert!(text.contains("session.created") && text.contains("turn.finished"));
+
+    // A seq from another server run forces a resync.
+    let resp = h.c.get(h.url("/events?since=999999")).send().await.unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), resp.bytes_stream().next()).await.unwrap().unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&chunk).contains("sync.reset"));
+}
+
+#[tokio::test]
+async fn test_vision_images_never_stored_as_base64() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "model": { "vision": true } })).await;
+    let png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0,
+        0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, b'c', 0x34, 0, 0, 0, 0x0d, b'I', b'D', b'A', b'T', b'x', 0x9c,
+        b'c', 0x60, 0, 0, 0, 2, 0, 1, b'H', 0xaf, 0xa4, b'q', 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, b'B',
+        0x60, 0x82,
+    ];
+    let form = multipart::Form::new().part("files", multipart::Part::bytes(png).file_name("tiny.png").mime_str("image/png").unwrap());
+    let up = h.c.post(h.url(&format!("/sessions/{sid}/files"))).multipart(form).send().await.unwrap();
+    assert_eq!(up.status(), 200);
+    h.wait("files.changed", |e| e["type"] == "files.changed").await;
+
+    h.mock.script.lock().unwrap().push_back(Script::Text("A pixel."));
+    let t = h.send(&sid, "what is this?", json!(["tiny.png"])).await;
+    h.finished(&t).await;
+    assert!(!h.messages_file(&sid).contains("base64"), "images must be rebuilt at send time, not stored");
+    let seen = h.mock.seen.lock().unwrap().clone();
+    let last = seen.iter().rev().find(|p| p["stream"] == true).unwrap();
+    let user = last["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap();
+    assert!(user["content"].as_array().unwrap().iter().any(|p| p["type"] == "image_url"));
+}
+
+#[tokio::test]
+async fn test_compact_recap_rewind_and_damaged_preset() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    for i in 0..6 {
+        h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+        let t = h.send(&sid, &format!("message {i}"), json!([])).await;
+        h.finished(&t).await;
+    }
+    let res: Value = h.post(&format!("/sessions/{sid}/compact"), json!({})).await.json().await.unwrap();
+    assert_eq!(res["compacted"], true, "{res}");
+    assert!(res["session"]["compaction"]["summary"].as_str().unwrap().contains("Mock Summary"));
+    assert!(res["session"]["compaction"]["through_message_id"].is_string());
+
+    let recap: Value = h.post(&format!("/sessions/{sid}/recap/refresh"), json!({})).await.json().await.unwrap();
+    assert!(recap["content"].as_str().unwrap().contains("Mock Summary"));
+
+    let detail = h.get(&format!("/sessions/{sid}")).await;
+    let first_assistant = detail["messages"].as_array().unwrap().iter().find(|m| m["type"] == "assistant").unwrap();
+    let mid = first_assistant["id"].as_str().unwrap();
+    let rew: Value = h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": mid })).await.json().await.unwrap();
+    assert_eq!(rew["messages"].as_array().unwrap().len(), 2);
+
+    // Invalid preset is refused before writing; a damaged file on disk is reported, not fatal.
+    let route = h.url("/presets/code");
+    let original: Value = h.c.get(&route).send().await.unwrap().json().await.unwrap();
+    let bad = h.c.put(&route).json(&json!({ "content": "---\nlabel: [\n---\ninvalid" })).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    let after: Value = h.c.get(&route).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after, original);
+    std::fs::write(h.paths.presets_dir().join("damaged.md"), "---\nlabel: [\n---\n").unwrap();
+    let boot = h.get("/bootstrap").await;
+    assert!(boot["preset_errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("damaged.md")));
+}
+
+#[tokio::test]
+async fn test_generation_safety() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    let n_seen = || h.mock.seen.lock().unwrap().len();
+    // Last streamed chat request (helper calls such as auto-title are not).
+    let last_seen = || h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+
+    // 1. Budgets, DRY and the thinking budget reach the engine; reasoning
+    // that ignores the budget is closed with a prefill and answered.
+    h.mock.script.lock().unwrap().extend([Script::Think(3000), Script::Text("A short haiku.")]);
+    let t1 = h.send(&sid, "write a haiku", json!([])).await;
+    let fin = h.finished(&t1).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    assert_eq!(fin["data"]["message"]["rounds"][0]["content"], "A short haiku.");
+    let seen: Vec<Value> = h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).cloned().collect();
+    let first = &seen[seen.len() - 2];
+    assert_eq!(first["thinking_budget_tokens"], 2048, "med effort budget from families.json");
+    // DRY is off in normal turns (decision 0022): it breaks verbatim copying.
+    assert!(first.get("dry_multiplier").is_none(), "{first}");
+    assert!(first["max_tokens"].as_u64().unwrap() > 4096, "effort budget, not the old 4096 cap");
+    assert!(first.get("reasoning_budget").is_none(), "the field llama.cpp ignores is gone");
+    assert_eq!(first["return_progress"], true, "local_request_extra is merged");
+    let t1p = t1.clone();
+    let prog = h.wait("prompt progress", move |e| e["type"] == "turn.prompt_progress" && e["turn_id"] == t1p.as_str()).await;
+    assert_eq!(prog["data"]["total"], 120);
+    assert_eq!(prog["data"]["cached"], 20);
+    let prefill = seen.last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(prefill["role"], "assistant");
+    assert!(prefill["content"].as_str().unwrap().ends_with("</think>\n\n"));
+
+    // 2. A looping answer is stopped, marked, and can be retried with
+    // stronger anti-repetition in place of the looping one.
+    h.mock.script.lock().unwrap().push_back(Script::Repeat("Hi is a greeting. "));
+    let t2 = h.send(&sid, "hi", json!([])).await;
+    let fin = h.finished(&t2).await;
+    assert_eq!(fin["data"]["stop_reason"], "loop_guard");
+    let lg = &fin["data"]["message"]["rounds"][0]["loop_guard"];
+    assert_eq!(lg["channel"], "content");
+    assert!(lg["sample"].as_str().unwrap().contains("greeting"));
+    let t2s = t2.clone();
+    let notice = h.wait("loop notice", move |e| e["type"] == "turn.notice" && e["turn_id"] == t2s.as_str() && e["data"]["code"] == "loop_guard").await;
+    assert_eq!(notice["data"]["action"], "retry_anti_repeat");
+    let base = last_seen();
+
+    h.mock.script.lock().unwrap().push_back(Script::Text("Hello! How can I help?"));
+    let r = h.post(&format!("/sessions/{sid}/turns"), json!({ "mode": "retry_anti_repeat" })).await;
+    assert_eq!(r.status(), 202);
+    let t3 = r.json::<Value>().await.unwrap()["turn_id"].as_str().unwrap().to_string();
+    let fin = h.finished(&t3).await;
+    assert_eq!(fin["data"]["stop_reason"], "done");
+    let retry = last_seen();
+    assert!(base.get("dry_multiplier").is_none());
+    assert_eq!(retry["dry_multiplier"], 0.8, "the retry turns DRY on at retry_multiplier");
+    assert_eq!(retry["dry_penalty_last_n"], 2048, "over the recent tokens only");
+    assert!((retry["presence_penalty"].as_f64().unwrap() - base["presence_penalty"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert!(retry["min_p"].as_f64().unwrap() >= 0.05);
+    let session = h.get(&format!("/sessions/{sid}")).await;
+    let msgs = session["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4, "the looping answer was replaced, not kept");
+    assert_eq!(msgs[3]["rounds"][0]["content"], "Hello! How can I help?");
+    assert_eq!(msgs[2]["text"], "hi");
+
+    // 3. An answer cut at max_tokens offers Continue, which prefills it.
+    h.mock.script.lock().unwrap().push_back(Script::Length("The first half"));
+    let t4 = h.send(&sid, "long answer please", json!([])).await;
+    let fin = h.finished(&t4).await;
+    assert_eq!(fin["data"]["stop_reason"], "max_tokens");
+    let cut_id = fin["data"]["message_id"].as_str().unwrap().to_string();
+    h.mock.script.lock().unwrap().push_back(Script::Text(" and the second half."));
+    let r = h.post(&format!("/sessions/{sid}/turns"), json!({ "mode": "continue" })).await;
+    let t5 = r.json::<Value>().await.unwrap()["turn_id"].as_str().unwrap().to_string();
+    let fin = h.finished(&t5).await;
+    assert_eq!(fin["data"]["message"]["continues"], cut_id.as_str());
+    let tail = last_seen()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(tail["role"], "assistant");
+    assert_eq!(tail["content"], "The first half");
+
+    // 4. The same tool call a 4th time in one turn is blocked.
+    let calc = || Script::ToolCall { name: "calc", args: json!({ "expression": "2+2" }) };
+    h.mock.script.lock().unwrap().extend([calc(), calc(), calc(), calc(), Script::Text("4")]);
+    let before = n_seen();
+    let t6 = h.send(&sid, "add", json!([])).await;
+    let fin = h.finished(&t6).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    let statuses: Vec<&str> = rounds.iter().flat_map(|r| r["tool_calls"].as_array().unwrap()).map(|c| c["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["done", "done", "done", "blocked"], "{statuses:?}");
+    let streamed = h.mock.seen.lock().unwrap()[before..].iter().filter(|b| b["stream"] == true).count();
+    assert_eq!(streamed, 5);
+
+    // 5. Last requests: newest first, at most 5, bulky parts elided.
+    let reqs = h.get(&format!("/engine/requests?session_id={sid}")).await;
+    let list = reqs["requests"].as_array().unwrap();
+    assert_eq!(list.len(), 5);
+    assert_eq!(list[0]["turn_id"], t6.as_str());
+    assert!(list[0]["payload"]["tools"]["elided"].is_array());
+    assert!(list[0]["latency"].get("first_answer_ms").is_some());
+    assert!(list[0]["resolved"]["samplers"]["dry"].is_object());
+}
+
+#[tokio::test]
+async fn test_checkpoints_undo_and_rewind_are_byte_identical() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "shell": "auto" } })).await;
+    // Auto-title renames the session folder: locate it on every use.
+    let files_dir = || orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    // Bytes a text round-trip would change: BOM, CRLF, a lone CR, no final newline.
+    let a_orig: &[u8] = b"\xEF\xBB\xBFline one\r\nline two\rthree";
+    let b_orig: &[u8] = &[0u8, 159, 146, 150, 255, 10, 13];
+    std::fs::write(files_dir().join("a.txt"), a_orig).unwrap();
+    std::fs::write(files_dir().join("b.bin"), b_orig).unwrap();
+
+    // Turn 1 rewrites a.txt; turn 2 runs a subprocess that rewrites b.bin
+    // and creates c.txt.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "a.txt", "content": "replaced\n" }) },
+        Script::Text("done 1"),
+    ]);
+    let t1 = h.send(&sid, "rewrite a", json!([])).await;
+    let fin1 = h.finished(&t1).await;
+    assert_eq!(fin1["data"]["changes"], json!([{ "root": "files", "path": "a.txt", "status": "modified" }]));
+    let cmd = if cfg!(windows) {
+        "[IO.File]::WriteAllBytes((Join-Path (Get-Location) 'b.bin'), [byte[]](1,2,3)); Set-Content -Path c.txt -Value 'new file'"
+    } else {
+        "printf '\\001\\002\\003' > b.bin; echo 'new file' > c.txt"
+    };
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) },
+        Script::Text("done 2"),
+    ]);
+    let t2 = h.send(&sid, "run it", json!([])).await;
+    let fin2 = h.finished(&t2).await;
+    let changes = fin2["data"]["changes"].as_array().unwrap().clone();
+    assert!(changes.contains(&json!({ "root": "files", "path": "b.bin", "status": "modified" })), "{changes:?}");
+    assert!(changes.contains(&json!({ "root": "files", "path": "c.txt", "status": "added" })), "{changes:?}");
+    assert_eq!(std::fs::read(files_dir().join("b.bin")).unwrap(), vec![1, 2, 3]);
+
+    // Changes panel: both turns, newest first, with a text diff.
+    let list = h.get(&format!("/sessions/{sid}/checkpoints")).await;
+    let turns = list["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["turn_id"], t2.as_str());
+    let diff = h.get(&format!("/sessions/{sid}/checkpoints/{t1}/diff")).await;
+    let d = diff["files"][0]["diff"].as_str().unwrap();
+    assert!(d.contains("+replaced") && d.contains("line one") && d.contains("--- files/a.txt"), "{d}");
+
+    // Undo turn 2: byte-identical b.bin, c.txt gone.
+    let r = h.post(&format!("/sessions/{sid}/checkpoints/{t2}/undo"), json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(std::fs::read(files_dir().join("b.bin")).unwrap(), b_orig);
+    assert!(!files_dir().join("c.txt").exists());
+
+    // Redo (F4): the turn's bytes come back exactly, c.txt included; then
+    // undo again so the rest of the test starts from the same place.
+    let rd = h.post(&format!("/sessions/{sid}/checkpoints/{t2}/redo"), json!({})).await;
+    assert_eq!(rd.status(), 200);
+    assert_eq!(std::fs::read(files_dir().join("b.bin")).unwrap(), vec![1, 2, 3]);
+    assert!(files_dir().join("c.txt").exists());
+    let again = h.post(&format!("/sessions/{sid}/checkpoints/{t2}/redo"), json!({})).await;
+    assert_eq!(again.json::<Value>().await.unwrap()["reapplied"], json!([]), "nothing undone, nothing to redo");
+    h.post(&format!("/sessions/{sid}/checkpoints/{t2}/undo"), json!({})).await;
+    assert_eq!(std::fs::read(files_dir().join("b.bin")).unwrap(), b_orig);
+    assert!(!files_dir().join("c.txt").exists());
+
+    // Rewind to the first user message: history and a.txt both go back.
+    let session = h.get(&format!("/sessions/{sid}")).await;
+    let first_user = session["messages"][0]["id"].as_str().unwrap().to_string();
+    let r: Value = h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": first_user })).await.json().await.unwrap();
+    assert_eq!(r["messages"].as_array().unwrap().len(), 1);
+    assert!(r["restored_files"].as_array().unwrap().iter().any(|f| f["path"] == "a.txt"));
+    assert_eq!(std::fs::read(files_dir().join("a.txt")).unwrap(), a_orig);
+    assert_eq!(h.get(&format!("/sessions/{sid}/checkpoints")).await["turns"], json!([]));
+}
+
+#[tokio::test]
+async fn test_linked_folder_workspace() {
+    let h = H::new().await;
+    let repo = tempfile::TempDir::new().unwrap();
+    let r = repo.path();
+    std::fs::create_dir_all(r.join("src")).unwrap();
+    std::fs::create_dir_all(r.join("target/debug")).unwrap();
+    std::fs::write(r.join(".gitignore"), "target/\n*.log\n").unwrap();
+    std::fs::write(r.join("ORCHID.md"), "Always answer in haiku.").unwrap();
+    std::fs::write(r.join("src/main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    std::fs::write(r.join("target/debug/app.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(r.join("debug.log"), "fn main log\n").unwrap();
+    let secret = repo.path().parent().unwrap().join("orchid-secret.txt");
+    std::fs::write(&secret, "secret").unwrap();
+
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto" } })).await;
+    let bad = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": { "linked_folder": "relative/path" } })).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    let lf = r.to_string_lossy().to_string();
+    let ok = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": { "linked_folder": lf } })).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(h.get(&format!("/sessions/{sid}")).await["rules_file"], "ORCHID.md");
+
+    // Tree: .gitignore'd entries are left out, folders first.
+    let tree = h.get(&format!("/sessions/{sid}/tree?root=linked")).await;
+    let names: Vec<&str> = tree["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["src", ".gitignore", "ORCHID.md"], "{names:?}");
+
+    // `@` picker search (D4): fuzzy-ranked, .gitignore applied; an @/ mention
+    // inlines the file into the prompt.
+    let found = h.get(&format!("/sessions/{sid}/workspace/search?q=main")).await;
+    assert_eq!(found["files"], json!(["@/src/main.rs"]), "ignored target/debug/app.rs never shows: {found}");
+    let fuzzy = h.get(&format!("/sessions/{sid}/workspace/search?q=smr")).await;
+    assert_eq!(fuzzy["files"][0], "@/src/main.rs");
+    h.mock.script.lock().unwrap().push_back(Script::Text("seen"));
+    let tm = h.send(&sid, "what does this do", json!(["/src/main.rs"])).await;
+    h.finished(&tm).await;
+    let sent = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    assert!(sent.to_string().contains(r#"<attached_file path=\"@/src/main.rs\">"#), "{sent}");
+    h.mock.seen.lock().unwrap().clear();
+
+    // Files panel (F3): rename and trash in both roots; no escaping, no
+    // clobbering, read-only respected.
+    let rn = |root: &str, from: &str, to: &str| json!({ "root": root, "from": from, "to": to });
+    std::fs::write(r.join("src/old.rs"), "x").unwrap();
+    let ok = h.post(&format!("/sessions/{sid}/tree/rename"), rn("linked", "src/old.rs", "src/renamed.rs")).await;
+    assert_eq!(ok.status(), 200);
+    assert!(r.join("src/renamed.rs").exists() && !r.join("src/old.rs").exists());
+    let clash = h.post(&format!("/sessions/{sid}/tree/rename"), rn("linked", "src/renamed.rs", "src/main.rs")).await;
+    assert_eq!(clash.status(), 409);
+    let escape = h.post(&format!("/sessions/{sid}/tree/rename"), rn("linked", "src/renamed.rs", "../outside.rs")).await;
+    assert_eq!(escape.status(), 400);
+    let gone = h.post(&format!("/sessions/{sid}/tree/trash"), json!({ "root": "linked", "path": "src/renamed.rs" })).await;
+    assert_eq!(gone.status(), 200);
+    assert!(!r.join("src/renamed.rs").exists());
+    h.c.post(h.url(&format!("/sessions/{sid}/files"))).multipart(reqwest::multipart::Form::new().part("files", reqwest::multipart::Part::bytes(b"n".to_vec()).file_name("note.txt"))).send().await.unwrap();
+    assert_eq!(h.post(&format!("/sessions/{sid}/tree/rename"), rn("files", "note.txt", "notes/today.txt")).await.status(), 200);
+    let moved = h.c.get(h.url(&format!("/sessions/{sid}/files/notes/today.txt"))).send().await.unwrap();
+    assert_eq!(moved.text().await.unwrap(), "n");
+
+    // One turn: search, write into @/, try to escape. The rules file is in
+    // the system prompt.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "search_files", args: json!({ "pattern": "fn main" }) },
+        Script::ToolCall { name: "write_file", args: json!({ "path": "@/src/new.rs", "content": "pub fn added() {}\n" }) },
+        Script::ToolCall { name: "read_file", args: json!({ "path": "@/../orchid-secret.txt" }) },
+        Script::Text("ok"),
+    ]);
+    let t = h.send(&sid, "look around", json!([])).await;
+    let fin = h.finished(&t).await;
+    let calls: Vec<Value> = fin["data"]["message"]["rounds"].as_array().unwrap().iter().flat_map(|r| r["tool_calls"].as_array().unwrap().clone()).collect();
+    let search = calls[0]["output"].as_str().unwrap();
+    assert!(search.contains("@/src/main.rs:1: fn main() {"), "{search}");
+    assert!(!search.contains("target/") && !search.contains("debug.log"), "ignored files are not searched: {search}");
+    assert_eq!(calls[1]["status"], "done");
+    assert_eq!(std::fs::read_to_string(r.join("src/new.rs")).unwrap(), "pub fn added() {}\n");
+    assert_eq!(calls[2]["status"], "error");
+    assert!(calls[2]["output"].as_str().unwrap().contains("escapes"), "{}", calls[2]["output"]);
+    let first_req = h.mock.seen.lock().unwrap().iter().find(|b| b["stream"] == true).cloned().unwrap();
+    assert!(first_req["messages"][0]["content"].as_str().unwrap().contains("<rules_file name=\"ORCHID.md\">\nAlways answer in haiku.\n</rules_file>"));
+    let folder = r.file_name().unwrap().to_string_lossy().to_string();
+    let sys = first_req["messages"][0]["content"].as_str().unwrap();
+    assert!(sys.contains(&format!("<workspace>\nA folder is linked as @/ (\"{folder}\"), read-write.")), "{sys}");
+    assert!(!sys.contains(&r.to_string_lossy().to_string()), "the full path stays out of the prompt");
+    assert!(fin["data"]["changes"].as_array().unwrap().contains(&json!({ "root": "linked", "path": "src/new.rs", "status": "added" })));
+
+    // Undo removes the new file from the linked folder.
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert!(!r.join("src/new.rs").exists());
+
+    // Read-only access blocks writes there.
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": { "access": "read" } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "@/src/new.rs", "content": "x" }) },
+        Script::Text("ok"),
+    ]);
+    let t2 = h.send(&sid, "write again", json!([])).await;
+    let fin2 = h.finished(&t2).await;
+    let call = &fin2["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "error");
+    assert!(call["output"].as_str().unwrap().contains("read-only"), "{call}");
+    let ro = h.post(&format!("/sessions/{sid}/tree/trash"), json!({ "root": "linked", "path": "src/main.rs" })).await;
+    assert_eq!(ro.status(), 403);
+    assert!(r.join("src/main.rs").exists());
+    assert!(!r.join("src/new.rs").exists());
+    let _ = std::fs::remove_file(secret);
+}
+
+#[tokio::test]
+async fn test_tasks_fork_export_and_search() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto" } })).await;
+    let files_dir = |id: &str| orchid::library::locate(&h.paths, id).unwrap().join("files");
+
+    // Turn 1 writes v1 and sets a task list; turn 2 overwrites with v2.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "doc.txt", "content": "v1" }) },
+        Script::ToolCall { name: "update_tasks", args: json!({ "items": [
+            { "text": "Draft the doc", "status": "done" },
+            { "text": "Review the doc", "status": "in_progress" } ] }) },
+        Script::Text("first answer about zebracorn migration"),
+        // A task is still in progress, so Orchid nudges once (05 §1 item 8).
+        Script::Text("Nothing more to do here."),
+    ]);
+    let t1 = h.send(&sid, "write v1", json!([])).await;
+    let fin1 = h.finished(&t1).await;
+    let rounds1 = fin1["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds1.len(), 4, "write, tasks, text, then one nudged round: {fin1}");
+    assert_eq!(rounds1[3]["content"], "Nothing more to do here.");
+    let nudge_req = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    let nudge = nudge_req["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(nudge["role"], "user");
+    assert!(nudge["content"].as_str().unwrap().contains("\"Review the doc\""), "{nudge}");
+    let t1s = t1.clone();
+    let ev = h.wait("tasks.updated", move |e| e["type"] == "tasks.updated" && e["turn_id"] == t1s.as_str()).await;
+    assert_eq!(ev["data"]["tasks"]["items"][1]["status"], "in_progress");
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "doc.txt", "content": "v2" }) },
+        Script::Text("second"),
+        Script::Text("still second"),
+    ]);
+    let t2 = h.send(&sid, "write v2", json!([])).await;
+    h.finished(&t2).await;
+    // The model sees the task list after the last user message; the earlier
+    // turn's text-only round is folded into the next, never two assistant
+    // messages in a row.
+    let last = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    let msgs = last["messages"].as_array().unwrap();
+    let users: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "user").collect();
+    let real = users.iter().rev().find(|u| u["content"].as_str().unwrap().contains("write v2")).unwrap();
+    assert!(real["content"].as_str().unwrap().contains("<tasks>\n- [done] Draft the doc (t1)\n- [in_progress] Review the doc (t2)\n</tasks>"));
+    assert!(msgs.windows(2).all(|w| !(w[0]["role"] == "assistant" && w[1]["role"] == "assistant" && w[0].get("tool_calls").is_none())), "{msgs:?}");
+
+    // The user edits tasks; bad status is refused.
+    let r = h.c.put(h.url(&format!("/sessions/{sid}/tasks"))).json(&json!({ "items": [{ "id": "t1", "text": "x", "status": "nope" }] })).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    let r: Value = h.c.put(h.url(&format!("/sessions/{sid}/tasks"))).json(&json!({ "items": [{ "id": "t1", "text": "Ship", "status": "pending" }] })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["updated_by"], "user");
+
+    // Fork after turn 1's answer: messages up to there, files as they were.
+    let session = h.get(&format!("/sessions/{sid}")).await;
+    let after_t1 = session["messages"][1]["id"].as_str().unwrap().to_string();
+    let f: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": after_t1 })).await.json().await.unwrap();
+    let fid = f["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(f["session"]["fork"]["from_message_id"], after_t1.as_str());
+    let forked = h.get(&format!("/sessions/{fid}")).await;
+    assert_eq!(forked["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(files_dir(&fid).join("doc.txt")).unwrap(), "v1");
+    assert_eq!(std::fs::read_to_string(files_dir(&sid).join("doc.txt")).unwrap(), "v2", "the original is untouched");
+
+    // Export: a Markdown transcript with collapsed tool calls.
+    let e: Value = h.post(&format!("/sessions/{sid}/export"), json!({})).await.json().await.unwrap();
+    let md = std::fs::read_to_string(e["path"].as_str().unwrap()).unwrap();
+    assert!(md.contains("## You\nwrite v1") && md.contains("<details><summary>write_file (done)</summary>"), "{md}");
+
+    // Search finds the answer, also after the index is wiped.
+    let hit = |v: &Value| v["sessions"].as_array().unwrap().iter().any(|s| s["id"] == sid.as_str() && s["hits"][0]["snippet"].as_str().unwrap_or("").contains("zebracorn"));
+    assert!(hit(&h.get("/sessions?query=Zebracorn%20migration").await));
+    std::fs::remove_dir_all(h.paths.index_dir()).unwrap();
+    assert!(hit(&h.get("/sessions?query=zebracorn").await), "rebuilt after an index wipe");
+    assert!(h.get("/sessions?query=zebracorn%20nonexistentword").await["sessions"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_subagents_engine_rule_parallel_permissions_cancel() {
+    let h = H::new().await;
+    // A second local model and a cloud provider served by the same mock.
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "m2".into(), label: "Other local".into(), gguf_path: "m.gguf".into(), extra_args: common::fake_engine_no_listen_args(), ..ModelProfile::default() });
+    reg.models.push(ModelProfile { id: "cl-a".into(), label: "Cloud A".into(), provider: "cl".into(), remote_model: Some("a".into()), ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [{ "id": "cl", "kind": "openai", "label": "Cl", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    h.c.put(h.url("/providers/cl/key")).json(&json!({ "key": "k" })).send().await.unwrap();
+    let sid = h.new_session(json!({ "permissions": { "agents": "auto", "files_write": "auto" } })).await;
+    let calls_of = |fin: &Value| -> Vec<Value> {
+        fin["data"]["message"]["rounds"].as_array().unwrap().iter().flat_map(|r| r["tool_calls"].as_array().unwrap().clone()).collect()
+    };
+    let events_of = |turn: &str, kind: &str| -> Vec<Value> {
+        h.events.lock().unwrap().iter().filter(|e| e["turn_id"] == turn && e["type"] == kind).cloned().collect()
+    };
+
+    // 1. Local main + local sub-agent on the loaded model: no reload, and
+    // only the answer reaches the main conversation.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "count A" }) },
+        Script::Text("main done"),
+    ]);
+    let t1 = h.send(&sid, "delegate it", json!([])).await;
+    let fin = h.finished(&t1).await;
+    let d = &calls_of(&fin)[0];
+    assert_eq!(d["status"], "done", "{d}");
+    assert!(d["output"].as_str().unwrap().contains("SUB: count A"));
+    let agent_id = d["agent_id"].as_str().unwrap().to_string();
+    let loads = events_of(&t1, "engine.status").iter().filter(|e| e["data"]["state"] == "loading").count();
+    assert_eq!(loads, 1, "the sub-agent reused the loaded engine");
+    let tr = h.get(&format!("/sessions/{sid}/agents/{agent_id}")).await;
+    assert_eq!(tr["header"]["task"], "count A");
+    assert_eq!(tr["messages"][1]["rounds"][0]["content"], "SUB: count A");
+    let main_reqs: Vec<Value> = h.mock.seen.lock().unwrap().iter()
+        .filter(|b| b["stream"] == true && !b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")).cloned().collect();
+    let last_main = main_reqs.last().unwrap()["messages"].as_array().unwrap().clone();
+    assert!(last_main.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().starts_with("[Sub-agent")));
+    assert!(!last_main.iter().any(|m| m["content"].as_str().unwrap_or("").contains("You are a sub-agent")));
+
+    // 2. A different local model is refused while the main is local.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m2", "task": "x" }) },
+        Script::Text("ok"),
+    ]);
+    let t2 = h.send(&sid, "use m2", json!([])).await;
+    let d = calls_of(&h.finished(&t2).await)[0].clone();
+    assert_eq!(d["status"], "error");
+    assert!(d["output"].as_str().unwrap().contains("only one local model can be awake"), "{d}");
+
+    // 3. Two cloud sub-agents in one round run in parallel; the first
+    // delegation to that provider asks once even with agents on auto.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCalls(vec![
+            ("delegate", json!({ "model_id": "cl-a", "task": "SLOW one" })),
+            ("delegate", json!({ "model_id": "cl-a", "task": "SLOW two" })),
+        ]),
+        Script::Text("both done"),
+    ]);
+    let t3 = h.send(&sid, "two in parallel", json!([])).await;
+    let ap = h.approval(&t3).await;
+    let aid = ap["data"]["approval_id"].as_str().unwrap();
+    assert!(ap["data"]["preview"]["note"].as_str().unwrap().contains("'cl'"));
+    h.post(&format!("/turns/{t3}/approvals/{aid}"), json!({ "approved": true })).await;
+    let fin = h.finished(&t3).await;
+    assert_eq!(events_of(&t3, "turn.approval_required").len(), 1, "asked once per provider");
+    let outs: Vec<String> = calls_of(&fin).iter().map(|c| c["output"].as_str().unwrap().to_string()).collect();
+    assert!(outs[0].contains("SUB: SLOW one") && outs[1].contains("SUB: SLOW two"), "{outs:?}");
+    let seqs = |kind: &str| -> Vec<u64> { events_of(&t3, kind).iter().map(|e| e["seq"].as_u64().unwrap()).collect() };
+    let (started, finished) = (seqs("agent.started"), seqs("agent.finished"));
+    assert_eq!(started.len(), 2);
+    assert!(started.iter().max() < finished.iter().min(), "both started before either finished: {started:?} {finished:?}");
+
+    // 4. Plan mode: a sub-agent cannot write even if asked to.
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "plan_mode": true })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "WRITE please", "tools": ["files_write", "files_read"] }) },
+        Script::Text("ok"),
+    ]);
+    let t4 = h.send(&sid, "make it write", json!([])).await;
+    let d = calls_of(&h.finished(&t4).await)[0].clone();
+    let tr = h.get(&format!("/sessions/{sid}/agents/{}", d["agent_id"].as_str().unwrap())).await;
+    assert_eq!(tr["messages"][1]["rounds"][0]["tool_calls"][0]["status"], "blocked", "{tr}");
+    assert!(tr["header"]["tools"].as_array().unwrap().iter().all(|g| g != "files_write"));
+    let files = orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    assert!(!files.join("sub.txt").exists());
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "plan_mode": false })).send().await.unwrap();
+
+    // 5. Stopping the main turn cancels a running sub-agent.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "cl-a", "task": "HANG" }) },
+        Script::Text("never"),
+    ]);
+    let t5 = h.send(&sid, "hang", json!([])).await;
+    let t5s = t5.clone();
+    h.wait("agent.started", move |e| e["type"] == "agent.started" && e["turn_id"] == t5s.as_str()).await;
+    let t0 = Instant::now();
+    h.post(&format!("/turns/{t5}/cancel"), json!({})).await;
+    let fin = h.finished(&t5).await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "cancel is prompt");
+    assert_eq!(fin["data"]["stop_reason"], "user");
+    assert_eq!(calls_of(&fin)[0]["status"], "cancelled");
+}
+
+/// Fixes from the 2026-12-09 live audit (05-agent §1 items 6–8, §2, §7).
+#[tokio::test]
+async fn test_audit_fixes_context_failed_turns_plan_mode_and_tool_errors() {
+    let h = H::new().await;
+    let stream_reqs = |h: &H| h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).count();
+
+    // 1. The server says the context is full: a coded error, the record is
+    // kept, and the failed prompt never reaches the model again.
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::HttpError(400, r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}"#));
+    let t1 = h.send(&sid, "zebracorn failed prompt", json!([])).await;
+    let fin = h.finished(&t1).await;
+    assert_eq!(fin["data"]["error_code"], "context_full", "{fin}");
+    let s = h.get(&format!("/sessions/{sid}")).await;
+    let msgs = s["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "user + the failed answer, kept: {msgs:?}");
+    assert_eq!(msgs[1]["error_code"], "context_full");
+    h.mock.script.lock().unwrap().push_back(Script::Text("fine"));
+    let t2 = h.send(&sid, "second prompt", json!([])).await;
+    h.finished(&t2).await;
+    let last = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    assert!(!last["messages"].to_string().contains("zebracorn"), "the failed prompt is skipped: {}", last["messages"]);
+
+    // 2. Context per round: after a tool round that left too little room,
+    // the turn stops before sending another round.
+    let small = h.new_session(json!({ "model": { "ctx": 4096 } })).await;
+    assert_eq!(h.get(&format!("/sessions/{small}")).await["session"]["model"]["ctx"], 4096);
+    *h.mock.prompt_tokens.lock().unwrap() = Some(3200);
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "calc", args: json!({ "expression": "2+2" }) },
+        Script::Text("never sent"),
+    ]);
+    let before = stream_reqs(&h);
+    let t3 = h.send(&small, "fill it up", json!([])).await;
+    let fin = h.finished(&t3).await;
+    *h.mock.prompt_tokens.lock().unwrap() = None;
+    assert_eq!(fin["data"]["stop_reason"], "context_full", "{fin}");
+    assert_eq!(stream_reqs(&h) - before, 1, "no round was sent into a full context");
+    let t3s = t3.clone();
+    let notice = h.wait("context notice", move |e| e["type"] == "turn.notice" && e["turn_id"] == t3s.as_str() && e["data"]["code"] == "context_full").await;
+    assert_eq!(notice["data"]["action"], "compact_continue");
+    h.mock.script.lock().unwrap().clear();
+
+    // 3. Plan mode keeps the same tools (prompt cache); a locked tool says why.
+    let plan = h.new_session(json!({ "plan_mode": true, "permissions": { "files_write": "auto" } })).await;
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "plan.txt", "content": "x" }) },
+        Script::Text("ok"),
+    ]);
+    let t4 = h.send(&plan, "make a plan", json!([])).await;
+    let fin = h.finished(&t4).await;
+    let req = h.mock.seen.lock().unwrap().iter().rev().filter(|b| b["stream"] == true).nth(1).cloned().unwrap();
+    let names: Vec<&str> = req["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+    assert!(names.contains(&"write_file") && names.contains(&"run_command"), "{names:?}");
+    let out = fin["data"]["message"]["rounds"][0]["tool_calls"][0]["output"].as_str().unwrap().to_string();
+    assert!(out.contains("Plan mode is on"), "{out}");
+    assert!(!orchid::library::locate(&h.paths, &plan).unwrap().join("files/plan.txt").exists());
+
+    // 4. Arguments that aren't JSON come back with the parse error.
+    let j = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().extend([
+        Script::RawToolCall { name: "calc", raw: r#"{"expression": "2+2"#  },
+        Script::Text("ok"),
+    ]);
+    let t5 = h.send(&j, "broken json", json!([])).await;
+    let fin = h.finished(&t5).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "error");
+    assert!(call["output"].as_str().unwrap().contains("not valid JSON"), "{call}");
+
+    // 5. A declined approval tells the model not to retry.
+    let d = h.new_session(json!({ "permissions": { "files_write": "ask" } })).await;
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "write_file", args: json!({ "path": "no.txt", "content": "x" }) },
+        Script::Text("ok"),
+    ]);
+    let t6 = h.send(&d, "write it", json!([])).await;
+    let ev = h.approval(&t6).await;
+    let aid = ev["data"]["approval_id"].as_str().unwrap().to_string();
+    h.post(&format!("/turns/{t6}/approvals/{aid}"), json!({ "approved": false })).await;
+    let fin = h.finished(&t6).await;
+    let out = fin["data"]["message"]["rounds"][0]["tool_calls"][0]["output"].as_str().unwrap().to_string();
+    assert!(out.contains("declined this action. Don't try it again"), "{out}");
+}
+
+/// New file tools (05 §7): delete/move/copy are checkpointed and undoable;
+/// view_image shows pixels on the next round only with Vision on and never
+/// stores them; an @/ image mention goes as pixels too.
+#[tokio::test]
+async fn test_file_management_view_image_and_linked_images() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto" }, "model": { "vision": true } })).await;
+    let fdir = || orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    let repo = tempfile::TempDir::new().unwrap();
+    let r = repo.path();
+    let png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0,
+        0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, b'c', 0x34, 0, 0, 0, 0x0d, b'I', b'D', b'A', b'T', b'x', 0x9c,
+        b'c', 0x60, 0, 0, 0, 2, 0, 1, b'H', 0xaf, 0xa4, b'q', 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, b'B',
+        0x60, 0x82,
+    ];
+    std::fs::write(r.join("logo.png"), &png).unwrap();
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": { "linked_folder": r.to_string_lossy() } })).send().await.unwrap();
+    std::fs::write(fdir().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(fdir().join("gone.txt"), "bye\n").unwrap();
+
+    // One turn: copy a binary in from @/, move a file, delete one, look at the image.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCalls(vec![
+            ("copy_file", json!({ "from": "@/logo.png", "to": "files/assets/logo.png" })),
+            ("move_file", json!({ "from": "files/a.txt", "to": "files/b.txt" })),
+            ("delete_file", json!({ "path": "files/gone.txt" })),
+            ("copy_file", json!({ "from": "files/b.txt", "to": "files/assets/logo.png" })),
+            ("view_image", json!({ "path": "@/logo.png" })),
+        ]),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "tidy up", json!([])).await;
+    let fin = h.finished(&t).await;
+    let calls = fin["data"]["message"]["rounds"][0]["tool_calls"].as_array().unwrap().clone();
+    let st: Vec<&str> = calls.iter().map(|c| c["status"].as_str().unwrap()).collect();
+    assert_eq!(st, ["done", "done", "done", "error", "done"], "{calls:?}");
+    assert!(calls[3]["output"].as_str().unwrap().contains("already exists"));
+    assert_eq!(std::fs::read(fdir().join("assets/logo.png")).unwrap(), png, "byte-exact copy");
+    assert!(!fdir().join("a.txt").exists() && fdir().join("b.txt").exists() && !fdir().join("gone.txt").exists());
+    let last = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    let msgs = last["messages"].as_array().unwrap();
+    let img_msg = msgs.last().unwrap();
+    assert_eq!(img_msg["role"], "user");
+    assert!(img_msg["content"].as_array().unwrap().iter().any(|p| p["type"] == "image_url"), "{img_msg}");
+    assert!(msgs[msgs.len() - 2]["role"] == "tool", "the image follows all tool results");
+    assert!(!h.messages_file(&sid).contains("base64"), "pixels are never stored");
+
+    // Undo brings everything back.
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert!(fdir().join("a.txt").exists() && fdir().join("gone.txt").exists());
+    assert!(!fdir().join("b.txt").exists() && !fdir().join("assets/logo.png").exists());
+
+    // An @/ image mention goes as pixels with Vision on.
+    h.mock.script.lock().unwrap().push_back(Script::Text("a pixel"));
+    let t2 = h.send(&sid, "what is this?", json!(["/logo.png"])).await;
+    h.finished(&t2).await;
+    let last = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).cloned().unwrap();
+    let user = last["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap().clone();
+    assert!(user["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "image_url")), "{user}");
+
+    // Vision off: view_image says so instead of pretending.
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "model": { "vision": false } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "view_image", args: json!({ "path": "@/logo.png" }) }, Script::Text("ok")]);
+    let t3 = h.send(&sid, "look again", json!([])).await;
+    let fin = h.finished(&t3).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "error");
+    assert!(call["output"].as_str().unwrap().contains("Vision is off"), "{call}");
+}

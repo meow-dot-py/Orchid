@@ -1,0 +1,10 @@
+//! Inference: local llama-server engine, per-session reasoning effort and
+//! generation-settings resolution.
+pub mod diagnostics;
+pub mod effort;
+pub mod engine;
+pub mod engines;
+pub mod generation;
+pub mod providers;
+
+pub use effort::Effort;

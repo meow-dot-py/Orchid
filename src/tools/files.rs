@@ -1,0 +1,787 @@
+use crate::library::workspace::{self, linked_read_only, GitIgnore, WsPath};
+use crate::library::{get_meta, list_files as session_list_files, SessionMeta};
+use crate::profile::config::load_config;
+use crate::platform::paths::RuntimePaths;
+use calamine::{open_workbook_auto, Reader};
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use regex::Regex;
+use serde_json::{json, Value};
+use similar::TextDiff;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+fn meta_of(paths: &RuntimePaths, session_id: &str) -> Result<SessionMeta, String> {
+    get_meta(paths, session_id).map_err(|e| e.to_string())
+}
+
+/// Resolve a tool path in the session's workspace (spec 05 §6).
+fn ws(paths: &RuntimePaths, session_id: &str, raw: &str) -> Result<(SessionMeta, WsPath), String> {
+    let meta = meta_of(paths, session_id)?;
+    let w = workspace::resolve(paths, &meta, raw, false)?;
+    // `@/files/…` usually means the session folder, not a files/ folder
+    // inside the linked one (seen live with Qwen3.5 9B).
+    if w.root == "linked" && (w.rel == "files" || w.rel.starts_with("files/")) && !w.root_dir.join("files").exists() {
+        return Err(format!(
+            "{} is inside the linked folder, which has no files/ folder. Session files are written files/… (without @/).",
+            w.display()
+        ));
+    }
+    Ok((meta, w))
+}
+
+/// Refuse writes into a read-only linked folder.
+fn check_writable(meta: &SessionMeta, w: &WsPath) -> Result<(), String> {
+    if w.root == "linked" && linked_read_only(meta) {
+        return Err(format!("{} is in the linked folder, which is read-only for this session.", w.display()));
+    }
+    Ok(())
+}
+
+/// Walk from `start` (a path inside the root), down to `max_depth` folder
+/// levels below it, keeping files that pass `keep`. The cap counts kept files
+/// only, so a filter can never be starved by files it would drop.
+fn walk_filtered(
+    root_dir: &Path,
+    ignore: &GitIgnore,
+    cap: usize,
+    start: &str,
+    max_depth: Option<usize>,
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<(String, std::path::PathBuf, u64)> {
+    let mut out = Vec::new();
+    let start = start.trim_matches('/');
+    let base = if start.is_empty() { root_dir.to_path_buf() } else { root_dir.join(start) };
+    let base_depth = if start.is_empty() { 0 } else { start.split('/').count() };
+    let mut stack = vec![(base, start.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if ignore.is_ignored(&child, ft.is_dir()) {
+                continue;
+            }
+            if ft.is_dir() {
+                let depth = child.split('/').count() - base_depth;
+                if max_depth.is_none_or(|m| depth <= m) {
+                    stack.push((e.path(), child));
+                }
+            } else if keep(&child) {
+                out.push((child, e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)));
+                if out.len() >= cap {
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Roots of the session as (prefix, dir, ignore rules).
+fn roots(paths: &RuntimePaths, meta: &SessionMeta) -> Vec<(&'static str, std::path::PathBuf, GitIgnore)> {
+    let mut v = Vec::new();
+    if let Ok(w) = workspace::resolve(paths, meta, "files/", true) {
+        v.push(("files", w.root_dir, GitIgnore::default()));
+    }
+    if let Some(dir) = workspace::linked_dir(meta) {
+        let gi = GitIgnore::load(&dir);
+        v.push(("@", dir, gi));
+    }
+    v
+}
+
+const LIST_CAP: usize = 400;
+
+pub fn run_list_files(
+    paths: &RuntimePaths,
+    session_id: &str,
+    root: Option<&str>,
+    glob: Option<&str>,
+    path: Option<&str>,
+    max_depth: Option<usize>,
+) -> Result<Value, String> {
+    let meta = meta_of(paths, session_id)?;
+    let glob_re = match glob.filter(|g| !g.trim().is_empty()) {
+        Some(g) => Some(Regex::new(&format!("^(?:.*/)?{}$", workspace::glob_to_regex(g.trim()))).map_err(|e| format!("Bad glob: {e}"))?),
+        None => None,
+    };
+    let want = |prefix: &str| match root {
+        Some(r) if r.starts_with('@') || r == "linked" => prefix == "@",
+        Some(r) if r.starts_with("files") => prefix == "files",
+        _ => true,
+    };
+    let mut sections = Vec::new();
+    for (prefix, dir, gi) in roots(paths, &meta).into_iter().filter(|(p, _, _)| want(p)) {
+        let start = path.unwrap_or("").trim().trim_start_matches("@/").trim_start_matches("files/").trim_matches('/');
+        if start.split('/').any(|p| p == "..") {
+            return Err("path can't go above the root".into());
+        }
+        if prefix == "files" && glob_re.is_none() && start.is_empty() && max_depth.is_none() {
+            // files/ keeps its mention tiers (inline / pointer / image).
+            let files = session_list_files(paths, session_id)?;
+            let lines: Vec<String> = files
+                .into_iter()
+                .map(|f| {
+                    let meta = f.lines.map(|ln| format!("{ln} lines")).unwrap_or_else(|| format!("{} bytes", f.size));
+                    format!("- files/{} ({meta}, tier={})", f.name, f.tier)
+                })
+                .collect();
+            sections.push(if lines.is_empty() { "files/ is empty.".to_string() } else { format!("files/:\n{}", lines.join("\n")) });
+            continue;
+        }
+        // The glob filters while walking: the cap counts matches only.
+        let keep = |rel: &str| glob_re.as_ref().is_none_or(|re| re.is_match(rel));
+        let all = walk_filtered(&dir, &gi, LIST_CAP + 1, start, max_depth, &keep);
+        let matched: Vec<&(String, std::path::PathBuf, u64)> = all.iter().collect();
+        let mut lines: Vec<String> = matched.iter().take(LIST_CAP).map(|(rel, _, size)| format!("- {prefix}/{rel} ({size} bytes)")).collect();
+        if matched.len() > LIST_CAP {
+            lines.push(format!("… more than {LIST_CAP}; narrow it with path, max_depth or a glob"));
+        }
+        let label = if prefix == "@" { "@/ (linked folder)" } else { "files/" };
+        sections.push(if lines.is_empty() { format!("{label}: no matching files.") } else { format!("{label}:\n{}", lines.join("\n")) });
+    }
+    if sections.is_empty() {
+        return Err("No such root: use files/ or @/ (when a folder is linked).".into());
+    }
+    Ok(json!({ "output": sections.join("\n\n") }))
+}
+
+const SEARCH_MAX_MATCHES: usize = 200;
+const SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
+
+/// Regex search across the workspace, respecting `.gitignore` (05 §9).
+pub fn run_search_files(paths: &RuntimePaths, session_id: &str, pattern: &str, glob: Option<&str>) -> Result<Value, String> {
+    run_search_files_opts(paths, session_id, pattern, &SearchOpts { glob, ..SearchOpts::default() })
+}
+
+fn extract_xml_paragraphs(xml_bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut reader = XmlReader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut current_p = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"p" {
+                    in_p = true;
+                    current_p.clear();
+                } else if in_p && name.as_ref() == b"t" {
+                    in_t = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"t" {
+                    in_t = false;
+                } else if name.as_ref() == b"p" {
+                    in_p = false;
+                    out.push(current_p.clone());
+                    current_p.clear();
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_p && in_t {
+                    if let Ok(decoded) = e.unescape() {
+                        current_p.push_str(&decoded);
+                    }
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if in_p && in_t {
+                    current_p.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML parse error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+fn extract_document_lines(path: &Path, start: usize, end: usize) -> Result<Vec<String>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_lowercase()))
+        .unwrap_or_default();
+
+    let mut collected = Vec::new();
+    let push_line = |buf: &mut Vec<String>, idx: &mut usize, line: String| -> bool {
+        *idx += 1;
+        if *idx >= start && *idx <= end {
+            buf.push(line);
+        }
+        *idx < end
+    };
+
+    let mut idx = 0usize;
+
+    match ext.as_str() {
+        ".pdf" => {
+            let path_owned = path.to_path_buf();
+            let pdf_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut doc = lopdf::Document::load(&path_owned)
+                    .map_err(|e| format!("Failed to open PDF: {e}"))?;
+                if doc.is_encrypted() {
+                    let _ = doc.decrypt("");
+                }
+                let pages = doc.get_pages();
+                let mut page_lines = Vec::new();
+                for (i, (&page_num, _)) in pages.iter().enumerate() {
+                    page_lines.push(format!("--- Page {} ---", i + 1));
+                    match doc.extract_text(&[page_num]) {
+                        Ok(txt) => {
+                            for ln in txt.lines() {
+                                page_lines.push(ln.to_string());
+                            }
+                        }
+                        Err(e) => {
+                            page_lines
+                                .push(format!("[Page {} text extraction notice: {e}]", i + 1));
+                        }
+                    }
+                }
+                if page_lines.is_empty() {
+                    page_lines.push("[PDF contains no extractable pages]".to_string());
+                }
+                Ok::<Vec<String>, String>(page_lines)
+            }));
+            let lines = match pdf_res {
+                Ok(Ok(l)) => l,
+                Ok(Err(msg)) => return Err(msg),
+                Err(_) => {
+                    return Err(
+                        "Failed to parse PDF document (malformed or unsupported PDF structure)"
+                            .to_string(),
+                    )
+                }
+            };
+            for ln in lines {
+                if !push_line(&mut collected, &mut idx, ln) {
+                    break;
+                }
+            }
+        }
+        ".xlsx" | ".xls" | ".ods" => {
+            let mut wb =
+                open_workbook_auto(path).map_err(|e| format!("Failed to open spreadsheet: {e}"))?;
+            let names = wb.sheet_names();
+            'sheets: for sheet_name in names {
+                if !push_line(&mut collected, &mut idx, format!("### Sheet: {sheet_name}")) {
+                    break 'sheets;
+                }
+                if let Ok(range) = wb.worksheet_range(&sheet_name) {
+                    for row in range.rows() {
+                        let has_val = row.iter().any(|c| !matches!(c, calamine::Data::Empty));
+                        if has_val {
+                            let joined = row
+                                .iter()
+                                .map(|c| {
+                                    if matches!(c, calamine::Data::Empty) {
+                                        String::new()
+                                    } else {
+                                        c.to_string()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            if !push_line(&mut collected, &mut idx, joined) {
+                                break 'sheets;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ".docx" | ".pptx" => {
+            let file = File::open(path).map_err(|e| format!("Failed opening archive: {e}"))?;
+            let mut archive =
+                ZipArchive::new(file).map_err(|e| format!("Invalid Office zip archive: {e}"))?;
+
+            let slide_re = Regex::new(r"^ppt/slides/slide([0-9]+)\.xml$").unwrap();
+            let entry_names: Vec<String> = if ext == ".docx" {
+                vec!["word/document.xml".to_string()]
+            } else {
+                let mut slides: Vec<(usize, String)> = archive
+                    .file_names()
+                    .filter_map(|n| {
+                        slide_re
+                            .captures(n)
+                            .and_then(|c| c[1].parse::<usize>().ok())
+                            .map(|num| (num, n.to_string()))
+                    })
+                    .collect();
+                slides.sort_by_key(|(num, _)| *num);
+                slides.into_iter().map(|(_, n)| n).collect()
+            };
+
+            'entries: for (slide_idx, name) in entry_names.iter().enumerate() {
+                if ext == ".pptx"
+                    && !push_line(
+                        &mut collected,
+                        &mut idx,
+                        format!("--- Slide {} ---", slide_idx + 1),
+                    )
+                {
+                    break 'entries;
+                }
+                let mut entry = archive
+                    .by_name(name)
+                    .map_err(|e| format!("Missing {name} in archive: {e}"))?;
+                let mut xml_bytes = Vec::new();
+                entry
+                    .read_to_end(&mut xml_bytes)
+                    .map_err(|e| format!("Failed reading {name}: {e}"))?;
+                for para in extract_xml_paragraphs(&xml_bytes)? {
+                    if !push_line(&mut collected, &mut idx, para) {
+                        break 'entries;
+                    }
+                }
+            }
+        }
+        _ => {
+            let file = File::open(path).map_err(|e| format!("Failed opening file: {e}"))?;
+            let mut reader = BufReader::new(file);
+            let mut raw_line = Vec::new();
+            while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
+                let line_str = String::from_utf8_lossy(&raw_line)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                raw_line.clear();
+                if !push_line(&mut collected, &mut idx, line_str) {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(collected)
+}
+
+/// A NUL byte in the first 8 KB: not text (the same test search_files uses).
+fn looks_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 8192];
+    let n = File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    buf[..n].contains(&0)
+}
+
+/// Lines in a text file, counted without loading it whole.
+fn count_text_lines(path: &Path) -> Option<usize> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let (mut buf, mut lines, mut last) = (vec![0u8; 64 * 1024], 0usize, b'\n');
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        lines += buf[..n].iter().filter(|b| **b == b'\n').count();
+        last = buf[n - 1];
+    }
+    Some(if last == b'\n' { lines } else { lines + 1 })
+}
+
+pub fn run_read_file(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<Value, String> {
+    let (_, w) = ws(paths, session_id, rel_path)?;
+    let target = w.abs.clone();
+    if !target.is_file() {
+        return Err(format!("File not found: {}", w.display()));
+    }
+    let rel_path = w.display();
+    let rel_path = rel_path.as_str();
+
+    let start = start_line.max(1);
+    let mut end = end_line.max(start);
+    let max_lines = load_config(paths)
+        .map(|c| c.limits.read_file_max_lines)
+        .unwrap_or_default()
+        .max(1);
+    if end - start > max_lines {
+        end = start + max_lines;
+    }
+
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_document = matches!(ext.as_str(), "pdf" | "docx" | "pptx" | "xlsx");
+    let total_lines = if is_document { None } else { count_text_lines(&target) };
+    if !is_document && looks_binary(&target) {
+        let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        let kind = if ext.is_empty() { "binary".to_string() } else { format!(".{ext}") };
+        return Err(format!("{rel_path} is a binary file ({kind}, {size} bytes): read_file reads text and documents only."));
+    }
+
+    let slice_lines = extract_document_lines(&target, start, end)?;
+    if slice_lines.is_empty() {
+        return Ok(json!({ "output": format!("{rel_path} has no lines in the requested range.") }));
+    }
+
+    let numbered: Vec<String> = slice_lines
+        .iter()
+        .enumerate()
+        .map(|(offset, ln)| {
+            let clipped: String = ln.chars().take(11000).collect();
+            format!("{}: {}", start + offset, clipped)
+        })
+        .collect();
+    let last = start + slice_lines.len() - 1;
+    let header = match total_lines {
+        Some(total) => format!("[{rel_path} · lines {start}–{last} of {total}]"),
+        None => format!("[{rel_path} · lines {start}–{last}]"),
+    };
+    Ok(json!({ "output": format!("{header}\n{}", numbered.join("\n")) }))
+}
+
+pub fn run_write_file(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    content: &str,
+) -> Result<Value, String> {
+    run_write_file_mode(paths, session_id, rel_path, content, false)
+}
+
+/// `append` adds to the end, creating the file when missing (05 §7).
+pub fn run_write_file_mode(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    content: &str,
+    append: bool,
+) -> Result<Value, String> {
+    let (meta, w) = ws(paths, session_id, rel_path)?;
+    check_writable(&meta, &w)?;
+    if append && w.abs.is_file() {
+        let mut bytes = fs::read(&w.abs).map_err(|e| format!("Failed reading {}: {e}", w.display()))?;
+        bytes.extend_from_slice(content.as_bytes());
+        write_bytes(&w, &bytes)?;
+        let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
+        return Ok(json!({
+            "output": format!("Appended {} lines to {} (now {size} bytes).", content.lines().count(), w.display()),
+            "artifacts_changed": true,
+        }));
+    }
+    write_bytes(&w, content.as_bytes())?;
+    let lines = content.lines().count();
+    let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({
+        "output": format!("Wrote {} ({lines} lines, {size} bytes).", w.display()),
+        "artifacts_changed": true,
+    }))
+}
+
+pub fn compute_edit_patch(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<(String, String), String> {
+    compute_edits_patch(paths, session_id, rel_path, &[(old_text.to_string(), new_text.to_string())])
+}
+
+/// Several replacements in order, each matching exactly once in the text as
+/// it stands after the previous ones; all or nothing (05 §7).
+pub fn compute_edits_patch(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    edits: &[(String, String)],
+) -> Result<(String, String), String> {
+    let (_, w) = ws(paths, session_id, rel_path)?;
+    let target = w.abs.clone();
+    if !target.is_file() {
+        return Err(format!("File not found: {}", w.display()));
+    }
+    let bytes = fs::read(&target).map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
+    let original = String::from_utf8_lossy(&bytes).into_owned();
+    if edits.is_empty() {
+        return Err("No edits given".into());
+    }
+
+    let mut updated = original.clone();
+    for (n, (old_text, new_text)) in edits.iter().enumerate() {
+        let which = if edits.len() > 1 { format!(" (edit {} of {})", n + 1, edits.len()) } else { String::new() };
+        if old_text.is_empty() {
+            return Err(format!("old_text cannot be empty when editing {rel_path}{which}"));
+        }
+        let matches = updated.match_indices(old_text.as_str()).count();
+        if matches == 0 {
+            return Err(format!("old_text not found in {rel_path}{which}; nothing was changed"));
+        }
+        if matches > 1 {
+            return Err(format!(
+                "old_text matched {matches} times in {rel_path}{which}; provide more surrounding context. Nothing was changed"
+            ));
+        }
+        updated = updated.replacen(old_text.as_str(), new_text, 1);
+    }
+    let diff = TextDiff::from_lines(&original, &updated)
+        .unified_diff()
+        .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
+        .to_string();
+    Ok((updated, diff.trim_end_matches('\n').to_string()))
+}
+
+/// `edits: [{old_text, new_text}]`, or the single `old_text`/`new_text`.
+pub fn edits_from_args(args: &Value) -> Vec<(String, String)> {
+    let one = |v: &Value| {
+        (
+            v.get("old_text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            v.get("new_text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        )
+    };
+    match args.get("edits").and_then(|e| e.as_array()) {
+        Some(list) if !list.is_empty() => list.iter().map(one).collect(),
+        _ => vec![one(args)],
+    }
+}
+
+pub fn preview_edit_file(paths: &RuntimePaths, session_id: &str, args: &Value) -> Value {
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    match compute_edits_patch(paths, session_id, path, &edits_from_args(args)) {
+        Ok((_, diff_text)) => json!({ "kind": "diff", "path": path, "diff": diff_text }),
+        Err(exc) => {
+            json!({ "kind": "diff", "path": path, "diff": format!("@@ Validation error: {exc} @@") })
+        }
+    }
+}
+
+pub fn preview_write_file(args: &Value) -> Value {
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let verb = if args.get("append").and_then(|v| v.as_bool()).unwrap_or(false) { "append to" } else { "write_file:" };
+    let all_lines: Vec<&str> = content.lines().collect();
+    let mut preview: Vec<String> = all_lines
+        .iter()
+        .take(40)
+        .map(|ln| format!("+ {ln}"))
+        .collect();
+    if all_lines.len() > 40 {
+        preview.push("... (truncated preview)".to_string());
+    }
+    json!({
+        "kind": "diff",
+        "path": path,
+        "diff": format!("@@ {verb} {path} @@\n{}", preview.join("\n"))
+    })
+}
+
+pub fn run_edit_file(
+    paths: &RuntimePaths,
+    session_id: &str,
+    rel_path: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<Value, String> {
+    run_edit_file_many(paths, session_id, rel_path, &[(old_text.to_string(), new_text.to_string())])
+}
+
+/// Apply `edits` (see `compute_edits_patch`) and write once.
+pub fn run_edit_file_many(paths: &RuntimePaths, session_id: &str, rel_path: &str, edits: &[(String, String)]) -> Result<Value, String> {
+    let (meta, w) = ws(paths, session_id, rel_path)?;
+    check_writable(&meta, &w)?;
+    let (updated, diff) = compute_edits_patch(paths, session_id, rel_path, edits)?;
+    write_bytes(&w, updated.as_bytes())?;
+    let what = if edits.len() > 1 { format!("{} edits", edits.len()) } else { "edit".to_string() };
+    Ok(json!({
+        "output": format!("Applied {what} to {}:\n{diff}", w.display()),
+        "artifacts_changed": true,
+    }))
+}
+
+fn write_bytes(w: &WsPath, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = w.abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating folders for {}: {e}", w.display()))?;
+    }
+    fs::write(&w.abs, bytes).map_err(|e| format!("Failed writing {}: {e}", w.display()))
+}
+
+/// The two ends of a move or copy, checked: the source is a file, the target
+/// doesn't exist, and neither is in a read-only linked folder.
+fn two_paths(paths: &RuntimePaths, session_id: &str, from: &str, to: &str, writes_source: bool) -> Result<(WsPath, WsPath), String> {
+    let (meta, a) = ws(paths, session_id, from)?;
+    let (_, b) = ws(paths, session_id, to)?;
+    if !a.abs.is_file() {
+        return Err(format!("{} is not a file (folders: use run_command).", a.display()));
+    }
+    if writes_source {
+        check_writable(&meta, &a)?;
+    }
+    check_writable(&meta, &b)?;
+    let same = a.abs.to_string_lossy().eq_ignore_ascii_case(&b.abs.to_string_lossy());
+    if b.abs.exists() && !(same && writes_source) {
+        return Err(format!("{} already exists; pick another name or delete it first.", b.display()));
+    }
+    if let Some(parent) = b.abs.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating folders for {}: {e}", b.display()))?;
+    }
+    Ok((a, b))
+}
+
+/// `delete_file`: one file; checkpointed by the turn, so Undo restores it.
+pub fn run_delete_file(paths: &RuntimePaths, session_id: &str, rel_path: &str) -> Result<Value, String> {
+    let (meta, w) = ws(paths, session_id, rel_path)?;
+    check_writable(&meta, &w)?;
+    if w.abs.is_dir() {
+        return Err(format!("{} is a folder; delete_file removes files only.", w.display()));
+    }
+    if !w.abs.is_file() {
+        return Err(format!("File not found: {}", w.display()));
+    }
+    let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
+    fs::remove_file(&w.abs).map_err(|e| format!("Failed deleting {}: {e}", w.display()))?;
+    Ok(json!({ "output": format!("Deleted {} ({size} bytes). Undo in the Changes panel brings it back.", w.display()), "artifacts_changed": true }))
+}
+
+/// `move_file`: rename or move a file, across `files/` and `@/` too.
+pub fn run_move_file(paths: &RuntimePaths, session_id: &str, from: &str, to: &str) -> Result<Value, String> {
+    let (a, b) = two_paths(paths, session_id, from, to, true)?;
+    if fs::rename(&a.abs, &b.abs).is_err() {
+        // Another drive: copy, then remove.
+        fs::copy(&a.abs, &b.abs).map_err(|e| format!("Failed moving {}: {e}", a.display()))?;
+        fs::remove_file(&a.abs).map_err(|e| format!("Copied, but failed removing {}: {e}", a.display()))?;
+    }
+    Ok(json!({ "output": format!("Moved {} to {}.", a.display(), b.display()), "artifacts_changed": true }))
+}
+
+/// `copy_file`: byte-exact copy, binaries included.
+pub fn run_copy_file(paths: &RuntimePaths, session_id: &str, from: &str, to: &str) -> Result<Value, String> {
+    let (a, b) = two_paths(paths, session_id, from, to, false)?;
+    let n = fs::copy(&a.abs, &b.abs).map_err(|e| format!("Failed copying {}: {e}", a.display()))?;
+    Ok(json!({ "output": format!("Copied {} to {} ({n} bytes).", a.display(), b.display()), "artifacts_changed": true }))
+}
+
+/// Largest image `view_image` sends.
+pub const VIEW_IMAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// `view_image`: check the path and return `(display path, abs path, mime)`;
+/// the turn loop attaches the pixels to the next round.
+pub fn check_view_image(paths: &RuntimePaths, session_id: &str, rel_path: &str) -> Result<(String, std::path::PathBuf, &'static str), String> {
+    let (_, w) = ws(paths, session_id, rel_path)?;
+    if !w.abs.is_file() {
+        return Err(format!("File not found: {}", w.display()));
+    }
+    let ext = w.abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return Err(format!("{} is not an image view_image can show (png, jpg, webp, gif).", w.display())),
+    };
+    let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
+    if size > VIEW_IMAGE_MAX_BYTES {
+        return Err(format!("{} is {size} bytes; view_image shows images up to 10 MB.", w.display()));
+    }
+    Ok((w.display(), w.abs, mime))
+}
+
+/// Options for `search_files` beyond the pattern (05 §7).
+#[derive(Default)]
+pub struct SearchOpts<'a> {
+    pub glob: Option<&'a str>,
+    pub root: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub case_insensitive: bool,
+    /// Lines shown before and after each hit, 0–3.
+    pub context: usize,
+}
+
+const DOC_EXTS: [&str; 4] = ["pdf", "docx", "pptx", "xlsx"];
+
+/// Regex search with scoping, case, context lines and document text.
+pub fn run_search_files_opts(paths: &RuntimePaths, session_id: &str, pattern: &str, o: &SearchOpts) -> Result<Value, String> {
+    let meta = meta_of(paths, session_id)?;
+    let re = regex::RegexBuilder::new(pattern).case_insensitive(o.case_insensitive).build().map_err(|e| format!("Bad regex: {e}"))?;
+    let glob_re = match o.glob.filter(|g| !g.trim().is_empty()) {
+        Some(g) => Some(Regex::new(&format!("^(?:.*/)?{}$", workspace::glob_to_regex(g.trim()))).map_err(|e| format!("Bad glob: {e}"))?),
+        None => None,
+    };
+    let want = |prefix: &str| match o.root {
+        Some(r) if r.starts_with('@') || r == "linked" => prefix == "@",
+        Some(r) if r.starts_with("files") => prefix == "files",
+        _ => true,
+    };
+    let start = o.path.unwrap_or("").trim().trim_start_matches("@/").trim_start_matches("files/").trim_matches('/');
+    if start.split('/').any(|p| p == "..") {
+        return Err("path can't go above the root".into());
+    }
+    let ctx_n = o.context.min(3);
+    let keep = |rel: &str| glob_re.as_ref().is_none_or(|g| g.is_match(rel));
+    let mut hits: Vec<String> = Vec::new();
+    let mut matched = 0usize;
+    let mut files_hit = 0;
+    'roots: for (prefix, dir, gi) in roots(paths, &meta).into_iter().filter(|(p, _, _)| want(p)) {
+        for (rel, abs, size) in walk_filtered(&dir, &gi, 20_000, start, None, &keep) {
+            if size > SEARCH_MAX_FILE {
+                continue;
+            }
+            let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let lines: Vec<String> = if DOC_EXTS.contains(&ext.as_str()) {
+                match extract_document_lines(&abs, 1, 100_000) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                }
+            } else {
+                let Ok(bytes) = fs::read(&abs) else { continue };
+                if bytes.iter().take(8192).any(|b| *b == 0) {
+                    continue; // binary
+                }
+                String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
+            };
+            let mut any = false;
+            let mut shown_to = 0usize; // lines already printed, so context doesn't repeat
+            for (i, line) in lines.iter().enumerate() {
+                if !re.is_match(line) {
+                    continue;
+                }
+                any = true;
+                matched += 1;
+                let from = i.saturating_sub(ctx_n).max(shown_to);
+                let to = (i + ctx_n + 1).min(lines.len());
+                if ctx_n > 0 && from > shown_to && !hits.is_empty() {
+                    hits.push("--".into());
+                }
+                for (k, l) in lines.iter().enumerate().take(to).skip(from) {
+                    let clipped: String = l.trim_end().chars().take(200).collect();
+                    let sep = if k == i { ':' } else { '-' };
+                    hits.push(format!("{prefix}/{rel}{sep}{}{sep} {}", k + 1, clipped.trim_start()));
+                }
+                shown_to = to;
+                if matched >= SEARCH_MAX_MATCHES {
+                    hits.push(format!("… stopped at {SEARCH_MAX_MATCHES} matches; narrow the pattern, root, path or glob"));
+                    break 'roots;
+                }
+            }
+            files_hit += usize::from(any);
+        }
+    }
+    if matched == 0 {
+        return Ok(json!({ "output": format!("No matches for /{pattern}/.") }));
+    }
+    Ok(json!({ "output": format!("{matched} matching lines in {files_hit} files:\n{}", hits.join("\n")) }))
+}

@@ -1,0 +1,159 @@
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+@import "katex/dist/katex.min.css";
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter Variable", "Inter", "Segoe UI Variable", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+
+  --color-obsidian-bg: #0D0F12;
+  --color-obsidian-surface: #14171D;
+  --color-obsidian-elevated: #1C2029;
+  --color-obsidian-border: #252A36;
+  --color-obsidian-text: #E6E8EE;
+  --color-obsidian-muted: #8B92A5;
+
+  --color-orchid-blue: #3B82F6;
+  --color-orchid-amber: #E3B341;
+  --color-orchid-emerald: #3FB950;
+  --color-orchid-crimson: #F85149;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background-color: #0D0F12;
+  color: #E6E8EE;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #252A36;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #363D4E;
+}
+
+@keyframes subtlePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.animate-subtle-pulse {
+  animation: subtlePulse 1.4s ease-in-out infinite;
+}
+
+@keyframes orchidPulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.04); }
+}
+
+.animate-orchid-pulse {
+  animation: orchidPulse 2s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@keyframes orchidSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.animate-orchid-spin {
+  animation: orchidSpin 4.2s linear infinite;
+  transform-origin: center;
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-pop-in {
+  animation: popIn 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.ambient-noise {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+}
+
+.pywebview-drag-region {
+  -webkit-app-region: drag;
+}
+
+.pywebview-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.katex-display {
+  margin: 0.45rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+/* Obsidian highlight.js theme */
+.hljs {
+  background: transparent;
+  color: #E6E8EE;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-link {
+  color: #60A5FA;
+}
+.hljs-string,
+.hljs-title,
+.hljs-name,
+.hljs-type,
+.hljs-attribute,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-addition {
+  color: #3FB950;
+}
+.hljs-number,
+.hljs-meta,
+.hljs-built_in,
+.hljs-variable,
+.hljs-template-variable {
+  color: #E3B341;
+}
+.hljs-comment,
+.hljs-quote,
+.hljs-deletion {
+  color: #8B92A5;
+}
+
+/* Keyboard focus is always visible (checklist I6). Mouse clicks don't show it.
+   Text fields are left out: they count as focus-visible on every click, and
+   their own border already lights up. */
+:where(button, a, select, input[type="checkbox"], input[type="radio"], input[type="range"], [role="separator"], [tabindex]:not(textarea):not(input)):focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
+}

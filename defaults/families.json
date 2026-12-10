@@ -1,0 +1,260 @@
+{
+  "_comment": "Model-family knowledge as data (spec 04-inference §3.1). The scanner picks the first family whose `match` substring appears in the lowercased GGUF file name; the last family has an empty `match` and catches everything else. `effort_wire` is merged into each chat request as-is. Add a family here instead of adding code. The generic family also holds the generation defaults every family inherits unless it sets its own: `budgets` (max_tokens per effort), `thinking_budget` (thinking tokens per effort), `loop_guard`, `dry`, and the `think_open`/`think_close` markers.",
+  "moe_match": [
+    "a3b",
+    "-moe",
+    "_moe",
+    "mixtral",
+    "8x7b",
+    "8x22b",
+    "a22b"
+  ],
+  "thinking_match": [
+    "qwen3",
+    "qwen3.5",
+    "qwen4",
+    "qwq",
+    "deepseek-r1",
+    "thinking",
+    "reason"
+  ],
+  "families": [
+    {
+      "id": "qwen4",
+      "match": [
+        "qwen4"
+      ],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [
+        "--lazy-mode",
+        "on",
+        "-ot",
+        "per_layer_token_embd=CPU"
+      ],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.02,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.02,
+          "presence_penalty": 1.5,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_wire": {
+        "off": {
+          "chat_template_kwargs": {
+            "enable_thinking": false
+          }
+        },
+        "low": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "low"
+        },
+        "med": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "high"
+        },
+        "high": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "xhigh"
+        }
+      }
+    },
+    {
+      "id": "qwen3.5",
+      "match": [
+        "qwen3.5",
+        "qwen3_5"
+      ],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [
+        "--no-mmproj-offload"
+      ],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.02,
+          "presence_penalty": 1.5,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.02,
+          "presence_penalty": 1.5,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_wire": {
+        "off": {
+          "chat_template_kwargs": {
+            "enable_thinking": false
+          }
+        },
+        "low": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "low"
+        },
+        "med": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "medium"
+        },
+        "high": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "inkling",
+      "match": [
+        "inkling"
+      ],
+      "thinking": true,
+      "force_moe": true,
+      "default_cpu_moe": 18,
+      "kv_quant": {
+        "dense": "q8_0",
+        "moe": "q8_0"
+      },
+      "cache_reuse": 0,
+      "extra_args": [
+        "--no-mmproj-offload"
+      ],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.02,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.02,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_wire": {
+        "off": {
+          "chat_template_kwargs": {
+            "reasoning_effort": "none"
+          }
+        },
+        "low": {
+          "chat_template_kwargs": {
+            "reasoning_effort": "low"
+          }
+        },
+        "med": {
+          "chat_template_kwargs": {
+            "reasoning_effort": "medium"
+          }
+        },
+        "high": {
+          "chat_template_kwargs": {
+            "reasoning_effort": "high"
+          }
+        }
+      }
+    },
+    {
+      "id": "generic",
+      "match": [],
+      "thinking": null,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": null,
+      "effort_wire": {
+        "off": {
+          "chat_template_kwargs": {
+            "enable_thinking": false
+          }
+        },
+        "low": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "low"
+        },
+        "med": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "medium"
+        },
+        "high": {
+          "chat_template_kwargs": {
+            "enable_thinking": true
+          },
+          "reasoning_effort": "high"
+        }
+      },
+      "budgets": {
+        "off": 4096,
+        "low": 8192,
+        "med": 16384,
+        "high": 32768
+      },
+      "thinking_budget": {
+        "off": 0,
+        "low": 512,
+        "med": 2048,
+        "high": 8192
+      },
+      "loop_guard": {
+        "span_chars": 96,
+        "repeats": 3,
+        "distinct_ratio": 0.15,
+        "window_words": 512
+      },
+      "dry": {
+        "multiplier": 0.0,
+        "retry_multiplier": 0.8,
+        "base": 1.75,
+        "allowed_length": 2,
+        "penalty_last_n": 2048
+      },
+      "think_open": "<think>\n",
+      "think_close": "\n</think>\n\n"
+    }
+  ],
+  "family_defaults": {
+    "force_moe": false,
+    "default_cpu_moe": 34,
+    "kv_quant": {
+      "dense": "q8_0",
+      "moe": null
+    }
+  }
+}

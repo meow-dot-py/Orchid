@@ -1,0 +1,17 @@
+{
+  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Every provider speaks the OpenAI-compatible chat API; `kind` only picks the preset. Nothing here is a model id.",
+  "presets": [
+    {
+      "kind": "gemini",
+      "label": "Google Gemini",
+      "id": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"
+    },
+    {
+      "kind": "openai",
+      "label": "OpenAI-compatible",
+      "id": "",
+      "base_url": ""
+    }
+  ]
+}

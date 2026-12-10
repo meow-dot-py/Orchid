@@ -1,0 +1,43 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local binaries, models & runtime configs (repo root only: the
+# shipped defaults/config.json is source)
+/bin/
+/models/
+/config.json
+/models.json
+target/
+/orchid.exe
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Old local data folder (personal; never published)
+/data/
+
+# Claude Code local settings
+.claude/
+
+# Local model weights & staging downloads
+*.gguf
+*.crdownload
+DOWNLOADS, MOVE FILES AND DELETE LATER/
+
+# Machine-local deny-list for the no-hardcoding guard test (never commit)
+tests/fixtures/deny-strings.txt
+# Dev Home/Runtime (spec 03 §1)
+.dev/
+
+# Playwright output
+frontend/test-results/
+frontend/playwright-report/
+
+# Specs, reports and mockups: our working docs, kept out of the public repo
+# (a separate local git repo lives in docs/).
+/docs/

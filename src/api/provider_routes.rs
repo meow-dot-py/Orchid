@@ -1,0 +1,172 @@
+//! Providers (spec 06 §2): endpoints without keys, key operations against
+//! the credential store, connection test, model listing and adding models.
+
+use super::{api_code, ApiResult, AppState};
+use crate::inference::providers::{load_providers, presets, provider_endpoint, save_providers, validate, ProviderConfig, ProvidersFile};
+use crate::profile::config::{load_models, save_models, ModelProfile};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// Providers as the UI sees them: config plus `has_key`, never the key.
+pub(crate) fn providers_view(state: &AppState) -> Value {
+    let file = load_providers(&state.paths).unwrap_or_default();
+    let list: Vec<Value> = file
+        .providers
+        .iter()
+        .map(|p| {
+            let mut v = json!(p);
+            v["has_key"] = json!(state.creds.has(&p.id));
+            v
+        })
+        .collect();
+    json!({ "providers": list, "presets": presets()["presets"] })
+}
+
+fn find(state: &AppState, id: &str) -> ApiResult<ProviderConfig> {
+    load_providers(&state.paths)
+        .unwrap_or_default()
+        .providers
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| api_code(StatusCode::NOT_FOUND, "not_found", format!("No provider '{id}'")))
+}
+
+pub(crate) async fn get_providers_ep(State(state): State<AppState>) -> Json<Value> {
+    Json(providers_view(&state))
+}
+
+pub(crate) async fn put_providers_ep(State(state): State<AppState>, Json(body): Json<ProvidersFile>) -> ApiResult<Json<Value>> {
+    validate(&body).map_err(|e| api_code(StatusCode::BAD_REQUEST, "invalid", e))?;
+    let old = load_providers(&state.paths).unwrap_or_default();
+    save_providers(&state.paths, &body).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()))?;
+    // Keys of removed providers go too.
+    for p in old.providers.iter().filter(|p| !body.providers.iter().any(|n| n.id == p.id)) {
+        let _ = state.creds.delete(&p.id);
+    }
+    Ok(Json(providers_view(&state)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct KeyReq {
+    key: String,
+}
+
+pub(crate) async fn put_key_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(body): Json<KeyReq>) -> ApiResult<Json<Value>> {
+    find(&state, &id)?;
+    let key = body.key.trim();
+    if key.is_empty() {
+        return Err(api_code(StatusCode::BAD_REQUEST, "invalid", "The key is empty"));
+    }
+    state.creds.set(&id, key).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "credential_store", e))?;
+    Ok(Json(json!({ "has_key": true })))
+}
+
+pub(crate) async fn delete_key_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Value>> {
+    state.creds.delete(&id).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "credential_store", e))?;
+    Ok(Json(json!({ "has_key": false })))
+}
+
+/// `GET {base_url}/models` with the key: model ids with their context size
+/// when the API reports one, or a coded error.
+async fn list_remote(state: &AppState, id: &str) -> Result<Vec<(String, Option<u64>)>, (String, String)> {
+    let p = find(state, id).map_err(|_| ("not_found".to_string(), format!("No provider '{id}'")))?;
+    let ep = provider_endpoint(&p, &state.creds).map_err(|e| (e.code.to_string(), e.message))?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| ("provider".into(), e.to_string()))?;
+    let resp = http
+        .get(&ep.models_url)
+        .headers(ep.headers.clone())
+        .send()
+        .await
+        .map_err(|e| ("provider".to_string(), format!("{}: {e}", p.label)))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let e = crate::inference::providers::http_error(&ep, status, &body);
+        return Err((e.code.to_string(), e.message));
+    }
+    let v: Value = resp.json().await.map_err(|e| ("provider".to_string(), e.to_string()))?;
+    let mut ids: Vec<(String, Option<u64>)> = v["data"]
+        .as_array()
+        .or_else(|| v["models"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim_start_matches("models/").to_string();
+                    // OpenRouter: context_length; Groq: context_window; Gemini native: inputTokenLimit.
+                    let ctx = ["context_length", "context_window", "inputTokenLimit", "max_context_length"]
+                        .iter()
+                        .find_map(|k| m[*k].as_u64().or_else(|| m["top_provider"][*k].as_u64()));
+                    Some((id, ctx))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup_by(|a, b| a.0 == b.0);
+    Ok(ids)
+}
+
+pub(crate) async fn test_provider_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Json<Value> {
+    match list_remote(&state, &id).await {
+        Ok(models) => Json(json!({ "ok": true, "models": models.len() })),
+        Err((code, message)) => Json(json!({ "ok": false, "error": { "code": code, "message": message } })),
+    }
+}
+
+pub(crate) async fn fetch_models_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Value>> {
+    let models = list_remote(&state, &id).await.map_err(|(code, msg)| {
+        let status = if code == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_GATEWAY };
+        api_code(status, &code, msg)
+    })?;
+    let contexts: serde_json::Map<String, Value> = models.iter().filter_map(|(id, c)| c.map(|c| (id.clone(), json!(c)))).collect();
+    let ids: Vec<&String> = models.iter().map(|(id, _)| id).collect();
+    Ok(Json(json!({ "models": ids, "contexts": contexts })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AddModelsReq {
+    remote_models: Vec<String>,
+    /// Context sizes from Fetch models, when the provider reported them.
+    #[serde(default)]
+    contexts: std::collections::HashMap<String, u64>,
+}
+
+/// Model entry ids: `<provider>-<remote>`, lowercase, safe characters.
+fn entry_id(provider: &str, remote: &str) -> String {
+    let slug: String = remote
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
+        .collect();
+    format!("{provider}-{}", slug.trim_matches('-'))
+}
+
+pub(crate) async fn add_models_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(body): Json<AddModelsReq>) -> ApiResult<Json<Value>> {
+    find(&state, &id)?;
+    let mut reg = load_models(&state.paths).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()))?;
+    let mut added = Vec::new();
+    for remote in body.remote_models.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+        let eid = entry_id(&id, remote);
+        if reg.models.iter().any(|m| m.id == eid) {
+            continue;
+        }
+        let mut m = ModelProfile {
+            id: eid.clone(),
+            label: remote.to_string(),
+            provider: id.clone(),
+            remote_model: Some(remote.to_string()),
+            ..ModelProfile::default()
+        };
+        if let Some(c) = body.contexts.get(remote).filter(|c| **c >= 1024) {
+            m.default_ctx = (*c).min(u32::MAX as u64) as u32;
+        }
+        reg.models.push(m);
+        added.push(eid);
+    }
+    let reg = save_models(&state.paths, reg).map_err(|e| api_code(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()))?;
+    Ok(Json(json!({ "models": reg.models, "added": added })))
+}

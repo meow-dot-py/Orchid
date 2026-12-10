@@ -1,0 +1,120 @@
+// Settings → Engine → Engine & device (spec 04-inference §2.1, 07-ui):
+// every llama.cpp build under engine/<name>/, its devices, the choice
+// (auto by default), Refresh, and which download fits which GPU.
+import { useEffect, useState } from 'react';
+import { ChevronRight, RefreshCw } from 'lucide-react';
+import { api } from '../../api/client';
+import type { AppConfig, EnginesInfo } from '../../api/types';
+import { btnCls, SectionTitle } from './parts';
+
+const selectCls =
+  'h-8 px-2 rounded-md bg-obsidian-bg border border-obsidian-border text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue/60';
+
+const gbFree = (mb: number) => `${(mb / 1024).toFixed(1)} GB free`;
+
+export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
+  const [info, setInfo] = useState<EnginesInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = (refresh: boolean) => {
+    setBusy(true);
+    (refresh ? api.refreshEngines() : api.getEngines())
+      .then(setInfo)
+      .catch((e) => onToast(String(e)))
+      .finally(() => setBusy(false));
+  };
+  useEffect(() => load(false), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const save = async (patch: Partial<AppConfig>) => {
+    try {
+      onConfigSaved(await api.saveConfig({ ...config, ...patch }));
+      setInfo(await api.getEngines());
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const engines = info?.engines || [];
+  const chosen = engines.find((e) => e.name === config.engine);
+  const devices = (chosen ? [chosen] : engines.filter((e) => !e.error)).flatMap((e) => e.devices.map((d) => ({ ...d, engine: e.name })));
+  const uniqueDevices = devices.filter((d, i) => devices.findIndex((x) => x.id === d.id) === i);
+
+  return (
+    <section>
+      <div className="flex items-center justify-between mb-2">
+        <SectionTitle title="Engine & device" hint="Any llama.cpp build in its own folder under engine/. Auto picks the GPU with the most free memory." />
+        <button type="button" onClick={() => load(true)} disabled={busy} className={btnCls}>
+          <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} /> Refresh
+        </button>
+      </div>
+      <div className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 text-obsidian-muted">
+            Engine
+            <select aria-label="Engine" className={selectCls} value={config.engine} onChange={(e) => void save({ engine: e.target.value, engine_device: 'auto' })}>
+              <option value="auto">auto</option>
+              {engines.map((e) => (
+                <option key={e.name} value={e.name}>
+                  {e.name}
+                  {e.build ? ` (build ${e.build})` : ''}
+                  {e.error ? ' (not working)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 text-obsidian-muted">
+            Device
+            <select aria-label="Device" className={selectCls} value={config.engine_device} onChange={(e) => void save({ engine_device: e.target.value })}>
+              <option value="auto">auto</option>
+              {uniqueDevices.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.id} · {d.name} · {gbFree(d.free_mb)}
+                </option>
+              ))}
+              <option value="cpu">cpu (no GPU)</option>
+            </select>
+          </label>
+        </div>
+        {info?.selected.error ? (
+          <div className="text-[11.5px] text-orchid-amber">{info.selected.error}</div>
+        ) : info?.selected.engine ? (
+          <div data-testid="engine-selected" className="font-mono text-[11px] text-obsidian-muted">
+            Next load uses {info.selected.engine}
+            {info.selected.device ? ` · ${info.selected.device}` : ' · llama.cpp decides the device'}
+          </div>
+        ) : null}
+        <div className="space-y-1 pt-1 border-t border-obsidian-border">
+          {engines.length === 0 && !busy && <div className="text-[11px] text-obsidian-muted">No engine folders found under engine/.</div>}
+          {engines.map((e) => (
+            <div key={e.name} className="flex items-start gap-2 font-mono text-[11px]">
+              <span className={`w-1.5 h-1.5 mt-1.5 rounded-full shrink-0 ${e.error ? 'bg-orchid-crimson' : 'bg-orchid-emerald'}`} />
+              <span className="text-obsidian-text shrink-0">{e.name}</span>
+              <span className="text-obsidian-muted min-w-0 break-words">
+                {e.error ? e.error : `${e.build ? `build ${e.build} · ` : ''}${e.devices.length ? e.devices.map((d) => d.id).join(', ') : 'CPU only'}`}
+              </span>
+            </div>
+          ))}
+        </div>
+        {info?.guide && (
+          <details className="group pt-1 border-t border-obsidian-border">
+            <summary className="flex items-center gap-1 cursor-pointer list-none text-obsidian-text select-none">
+              <ChevronRight className="w-3 h-3 transition-transform group-open:rotate-90" /> Which download?
+            </summary>
+            <div className="mt-2 space-y-2">
+              <p className="text-[11.5px] text-obsidian-muted leading-relaxed">{info.guide.intro}</p>
+              {info.guide.rows.map((r) => (
+                <div key={r.gpu} className="text-[11.5px]">
+                  <div className="text-obsidian-text">{r.gpu}</div>
+                  <div className="font-mono text-[10.5px] text-orchid-blue/90 break-all">{r.zip}</div>
+                  <div className="text-obsidian-muted">{r.note}</div>
+                </div>
+              ))}
+              <button type="button" className={btnCls} onClick={() => void api.openUrl(info.guide!.releases_url)}>
+                Open llama.cpp releases
+              </button>
+            </div>
+          </details>
+        )}
+      </div>
+    </section>
+  );
+}

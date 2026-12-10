@@ -1,0 +1,258 @@
+// Settings sections: Profile, Engine, Permissions, Shortcuts, About.
+import { useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { api } from '../../api/client';
+import type { AppConfig, EditionInfo, EngineStatus, PermissionLevel } from '../../api/types';
+import { EngineChoice } from './EngineChoice';
+import { LastRequests } from './LastRequests';
+import { btnCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
+
+export function ProfileSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
+  const [which, setWhich] = useState<'instructions' | 'about'>('instructions');
+  const [text, setText] = useState({ instructions: '', about: '' });
+  const [saved, setSaved] = useState({ instructions: '', about: '' });
+  useEffect(() => {
+    Promise.all([api.getInstructions(), api.getAboutMe()])
+      .then(([i, a]) => {
+        setText({ instructions: i.content, about: a.content });
+        setSaved({ instructions: i.content, about: a.content });
+      })
+      .catch(() => {});
+  }, []);
+  const save = async () => {
+    try {
+      if (which === 'instructions') await api.saveInstructions(text.instructions);
+      else await api.saveAboutMe(text.about);
+      setSaved((s) => ({ ...s, [which]: text[which] }));
+      onToast(which === 'instructions' ? 'Saved Instructions' : 'Saved About me');
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+  return (
+    <div className="flex flex-col h-full min-h-0 space-y-3">
+      <SectionTitle
+        title="Profile"
+        hint="Instructions go first in every chat's prompt. About me is a short note about you, added to chats where it is turned on."
+      />
+      <div className="flex items-center gap-1">
+        {(['instructions', 'about'] as const).map((k) => (
+          <button key={k} type="button" onClick={() => setWhich(k)} className={`${btnCls} ${which === k ? 'border-orchid-blue text-orchid-blue' : ''}`}>
+            {k === 'instructions' ? 'Instructions' : 'About me'}
+            {text[k] !== saved[k] && <span className="w-1.5 h-1.5 rounded-full bg-orchid-amber" />}
+          </button>
+        ))}
+      </div>
+      {which === 'about' && (
+        <Toggle
+          checked={config.about_me_default}
+          onChange={async (v) => onConfigSaved(await api.saveConfig({ ...config, about_me_default: v }))}
+          label="Turn on About me in new chats"
+        />
+      )}
+      <textarea
+        value={text[which]}
+        onChange={(e) => setText((t) => ({ ...t, [which]: e.target.value }))}
+        className="flex-1 min-h-[220px] w-full p-3 rounded-lg bg-obsidian-bg border border-obsidian-border font-mono text-xs leading-relaxed text-obsidian-text focus:outline-none focus:border-orchid-blue resize-none"
+      />
+      <div className="flex justify-between items-center">
+        <span className="text-[11px] text-obsidian-muted">Presets and commands are Markdown files in Profile\presets and Profile\commands.</span>
+        <button type="button" onClick={save} disabled={text[which] === saved[which]} className={primaryBtnCls}>
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface Memory {
+  loaded: boolean;
+  dedicated_mb?: number;
+  shared_mb?: number;
+  spill?: boolean;
+  unavailable?: boolean;
+}
+
+/** Settings → Engine (checklist G4): status, GPU memory with a spill hint, logs, last requests. */
+export function EngineSection({
+  engine,
+  sessionId,
+  config,
+  onConfigSaved,
+  onToast,
+}: {
+  engine: EngineStatus;
+  sessionId: string | null;
+  config: AppConfig;
+  onConfigSaved: (c: AppConfig) => void;
+  onToast: (m: string) => void;
+}) {
+  const [mem, setMem] = useState<Memory | null>(null);
+  const [logs, setLogs] = useState<string[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const tick = () =>
+      fetch('/api/engine/memory')
+        .then((r) => r.json())
+        .then((m) => alive && setMem(m))
+        .catch(() => {});
+    tick();
+    const t = setInterval(tick, 3000);
+    api.engineLogs().then((r) => setLogs(r.logs)).catch(() => {});
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+  const gb = (mb?: number) => `${((mb || 0) / 1024).toFixed(1)} GB`;
+  return (
+    <div className="space-y-5">
+      <section>
+        <SectionTitle title="Engine" hint="The local llama-server. Cloud models don't use it." />
+        <div className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 space-y-1.5 text-xs">
+          <div className="text-obsidian-text">
+            {engine.state === 'ready' || engine.state === 'loading' ? `${engine.model_label || engine.model_id} · ${Math.round(engine.ctx / 1024)}K context · ${engine.state}` : 'No model loaded'}
+          </div>
+          {engine.engine && (engine.state === 'ready' || engine.state === 'loading') && (
+            <div className="font-mono text-[11px] text-obsidian-muted">
+              on {engine.engine}
+              {engine.device ? ` · ${engine.device}` : ''}
+            </div>
+          )}
+          {engine.notice && <div className="text-[11.5px] text-orchid-amber">{engine.notice}</div>}
+          {mem?.loaded && !mem.unavailable && (
+            <>
+              <div className="font-mono text-[11px] text-obsidian-muted">
+                VRAM in use {gb(mem.dedicated_mb)} · shared (system RAM read by the GPU) {gb(mem.shared_mb)}
+              </div>
+              {mem.spill ? (
+                <div className="text-[11.5px] text-orchid-amber">
+                  The model doesn't fit in VRAM: the GPU reads part of it from system RAM, which slows every reply. Put more
+                  experts on the CPU (Models → Experts on CPU), use a smaller context, or a smaller quant.
+                </div>
+              ) : (
+                <div className="text-[11.5px] text-orchid-emerald">Fits in VRAM.</div>
+              )}
+            </>
+          )}
+          {mem?.unavailable && <div className="text-[11px] text-obsidian-muted">GPU memory counters are not available on this system.</div>}
+        </div>
+      </section>
+      <EngineChoice config={config} onConfigSaved={onConfigSaved} onToast={onToast} />
+      <section>
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-xs font-semibold text-obsidian-text">Log</span>
+          <button type="button" onClick={() => api.engineLogs().then((r) => setLogs(r.logs))} className={btnCls}>
+            <RefreshCw className="w-3 h-3" /> Refresh
+          </button>
+        </div>
+        <pre className="font-mono text-[11px] leading-relaxed p-3 rounded-lg bg-obsidian-bg border border-obsidian-border text-obsidian-muted h-48 overflow-y-auto whitespace-pre-wrap">
+          {logs.length ? logs.join('\n') : 'No log yet. Load a model to see its output.'}
+        </pre>
+      </section>
+      <section>
+        <LastRequests sessionId={sessionId} />
+      </section>
+    </div>
+  );
+}
+
+const GROUPS: Array<[string, string]> = [
+  ['calc', 'Calculator'],
+  ['files_read', 'Read workspace files'],
+  ['files_write', 'Write workspace files'],
+  ['run_python', 'Run Python'],
+  ['shell', 'Run PowerShell commands'],
+  ['web_search', 'Web search'],
+  ['fetch_url', 'Fetch web pages'],
+  ['recaps', 'Read other chats’ recaps'],
+  ['agents', 'Sub-agents (delegate)'],
+];
+
+/** Settings → Permissions: defaults for new chats (05 §5). */
+export function PermissionsSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
+  const set = async (group: string, level: PermissionLevel) => {
+    try {
+      onConfigSaved(await api.saveConfig({ ...config, permission_defaults: { ...config.permission_defaults, [group]: level } }));
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+  return (
+    <div>
+      <SectionTitle
+        title="Permissions"
+        hint="Defaults for new chats; each chat can change its own. Python and PowerShell run with your Windows account's rights, not in a sandbox."
+      />
+      <div className="space-y-1.5">
+        {GROUPS.map(([g, label]) => (
+          <div key={g} className="flex items-center justify-between gap-3 rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
+            <span className="text-xs text-obsidian-text">{label}</span>
+            <div className="inline-flex p-0.5 rounded-lg bg-obsidian-bg border border-obsidian-border">
+              {(['off', 'ask', 'auto'] as PermissionLevel[]).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => set(g, lvl)}
+                  className={`px-2.5 py-0.5 rounded-md font-mono text-[11px] ${
+                    (config.permission_defaults[g] || 'off') === lvl ? 'bg-obsidian-elevated text-obsidian-text' : 'text-obsidian-muted hover:text-obsidian-text'
+                  }`}
+                >
+                  {lvl}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export const SHORTCUTS: Array<[string, string]> = [
+  ['Ctrl+N', 'New chat'],
+  ['Ctrl+K', 'Command palette'],
+  ['Ctrl+F', 'Search chats'],
+  ['Ctrl+Shift+F', 'Find in this chat'],
+  ['Ctrl+B', 'Toggle sidebar'],
+  ['Ctrl+\\', 'Toggle right panel'],
+  ['Ctrl+L', 'Focus the message box'],
+  ['Enter', 'Send · queue while an answer runs'],
+  ['Ctrl+Enter', 'Interrupt the answer and send now'],
+  ['Esc', 'Stop the answer · close a panel'],
+  ['↑', 'Recall your last message (empty box)'],
+  ['Shift+Tab', 'Toggle Plan mode'],
+  ['Shift+Enter', 'New line'],
+  ['Ctrl+= / Ctrl+- / Ctrl+0', 'Zoom in / out / reset'],
+  ['Ctrl+/', 'This shortcut list'],
+];
+
+export function ShortcutsSection() {
+  return (
+    <div>
+      <SectionTitle title="Shortcuts" />
+      <div className="space-y-1">
+        {SHORTCUTS.map(([k, what]) => (
+          <div key={k} className="flex items-center justify-between gap-4 px-2 py-1.5 rounded-md hover:bg-obsidian-elevated/40">
+            <span className="text-xs text-obsidian-text">{what}</span>
+            <kbd className="font-mono text-[11px] px-1.5 py-0.5 rounded border border-obsidian-border bg-obsidian-bg text-obsidian-muted">{k}</kbd>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function AboutSection({ edition, apiVersion }: { edition?: EditionInfo; apiVersion?: number }) {
+  return (
+    <div className="space-y-3 text-xs">
+      <SectionTitle title="About Orchid" hint="A local-first AI studio: one local model at a time through llama.cpp, cloud models when you want them, and tools under your control." />
+      <div className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 font-mono text-[11px] text-obsidian-muted space-y-1">
+        <div>Edition: {edition?.mode === 'keiki' ? 'Keiki (portable)' : 'Main'}</div>
+        <div>API version: {apiVersion ?? '?'}</div>
+        <div>Home: {edition?.home}</div>
+        <div>Runtime: {edition?.runtime}</div>
+      </div>
+    </div>
+  );
+}

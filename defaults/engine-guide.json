@@ -1,0 +1,11 @@
+{
+  "releases_url": "https://github.com/ggml-org/llama.cpp/releases",
+  "intro": "Orchid runs any llama.cpp build. Download the release zip that fits your GPU and unzip it into its own folder under engine/ (for example engine/cuda/). Refresh, then pick it here.",
+  "rows": [
+    { "gpu": "NVIDIA (GeForce RTX/GTX)", "zip": "llama-b<build>-bin-win-cuda-<version>-x64.zip, plus the matching cudart-llama-bin-win-cuda-<version>-x64.zip in the same folder", "note": "Usually the fastest on NVIDIA. The Vulkan build works too." },
+    { "gpu": "AMD (Radeon)", "zip": "llama-b<build>-bin-win-vulkan-x64.zip", "note": "Vulkan is the safe choice. A ROCm/HIP build (win-hip-…) can be faster on supported cards." },
+    { "gpu": "Intel (Arc, Iris Xe)", "zip": "llama-b<build>-bin-win-vulkan-x64.zip or win-sycl-x64.zip", "note": "SYCL needs Intel's oneAPI runtime; Vulkan needs nothing extra." },
+    { "gpu": "Apple Silicon (macOS)", "zip": "llama-b<build>-bin-macos-arm64.zip", "note": "Uses Metal. Orchid runs in the browser on macOS (beta)." },
+    { "gpu": "No GPU / CPU only", "zip": "llama-b<build>-bin-win-cpu-x64.zip", "note": "Any build can also run on the CPU: pick the device \"cpu\"." }
+  ]
+}

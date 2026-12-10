@@ -1,0 +1,263 @@
+// REST client for API v2 (spec 06) plus the event-stream subscription.
+import { recordToMessage, toPatch, toView } from './adapter';
+import type {
+  AppConfig,
+  BootstrapPayload,
+  ChatMessage,
+  EngineStatus,
+  FlavorData,
+  HardwareInfo,
+  ModelProfile,
+  PresetData,
+  SessionDetail,
+  SessionFileInfo,
+  SessionSummary,
+  ProviderInfo,
+  ProviderPreset,
+  ChangedFile,
+  CheckpointTurn,
+  TreeEntry,
+  TaskItem,
+  TaskList,
+  SearchHit, EnginesInfo } from './types';
+import type { BusEvent, MessageRecordWire, SessionMetaWire, TurnMode } from './wire';
+
+/** API error with the stable code from `{ error: { code, message } }`. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public code: string,
+    public status: number
+  ) {
+    super(message);
+  }
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    let code = 'http_error';
+    try {
+      const data = await res.json();
+      if (data?.error?.message) msg = String(data.error.message);
+      if (data?.error?.code) code = String(data.error.code);
+    } catch {
+      // non-JSON body
+    }
+    throw new ApiError(msg, code, res.status);
+  }
+  return res.json() as Promise<T>;
+}
+
+const jsonHeaders = { 'Content-Type': 'application/json' };
+const post = (body?: unknown): RequestInit => ({
+  method: 'POST',
+  headers: jsonHeaders,
+  body: JSON.stringify(body ?? {}),
+});
+const put = (body: unknown): RequestInit => ({ method: 'PUT', headers: jsonHeaders, body: JSON.stringify(body) });
+const sid = (id: string) => `/api/sessions/${encodeURIComponent(id)}`;
+const filePath = (id: string, path: string) =>
+  `${sid(id)}/files/${path.split('/').map(encodeURIComponent).join('/')}`;
+
+interface SessionPayloadWire {
+  session: SessionMetaWire;
+  messages: MessageRecordWire[];
+  files: SessionFileInfo[];
+  recap: string;
+  rules_file?: string | null;
+  tasks?: TaskList;
+}
+
+export interface SessionPayload {
+  session: SessionDetail;
+  files: SessionFileInfo[];
+  recap: string;
+}
+
+const toPayload = (p: SessionPayloadWire): SessionPayload => ({
+  session: { ...toView(p.session, p.messages), rules_file: p.rules_file ?? null, tasks: p.tasks },
+  files: p.files,
+  recap: p.recap,
+});
+
+export const api = {
+  bootstrap: () => req<BootstrapPayload>('/api/bootstrap'),
+
+  getConfig: () => req<AppConfig>('/api/config'),
+  saveConfig: (cfg: Partial<AppConfig>) => req<AppConfig>('/api/config', put(cfg)),
+
+  saveModels: (models: ModelProfile[]) => req<{ models: ModelProfile[] }>('/api/models', put({ models })),
+  getCheckpoints: (id: string) => req<{ turns: CheckpointTurn[] }>(`${sid(id)}/checkpoints`),
+  getCheckpointDiff: (id: string, turnId: string) =>
+    req<{ turn_id: string; files: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/diff`),
+  undoCheckpoint: (id: string, turnId: string, paths?: string[]) =>
+    req<{ restored: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/undo`, post({ paths })),
+  redoCheckpoint: (id: string, turnId: string, paths?: string[]) =>
+    req<{ reapplied: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/redo`, post({ paths })),
+  searchWorkspace: (id: string, q: string) =>
+    req<{ files: string[] }>(`/api/sessions/${encodeURIComponent(id)}/workspace/search?q=${encodeURIComponent(q)}`),
+  getTree: (id: string, root: 'files' | 'linked', path = '') =>
+    req<{ root: string; path: string; entries: TreeEntry[] }>(
+      `${sid(id)}/tree?root=${root}&path=${encodeURIComponent(path)}`
+    ),
+  getTasks: (id: string) => req<TaskList>(`${sid(id)}/tasks`),
+  putTasks: (id: string, items: TaskItem[]) => req<TaskList>(`${sid(id)}/tasks`, put({ items })),
+  forkSession: (id: string, messageId: string) =>
+    req<{ session: SessionMetaWire }>(`${sid(id)}/fork`, post({ message_id: messageId })),
+  exportSession: (id: string) => req<{ path: string }>(`${sid(id)}/export`, post()),
+  searchSessions: (query: string) => req<{ sessions: SearchHit[] }>(`/api/sessions?query=${encodeURIComponent(query)}`),
+  agentTranscript: (id: string, agentId: string) =>
+    req<{ header: Record<string, unknown>; messages: { rounds?: unknown[] }[] }>(
+      `${sid(id)}/agents/${encodeURIComponent(agentId)}`
+    ),
+  openUrl: (url: string) => req<{ opened: string }>('/api/system/open-url', post({ url })),
+  notify: (title: string, body: string) => req<{ shown: boolean; reason?: string }>('/api/system/notify', post({ title, body })),
+  pickFolder: () => req<{ path: string | null }>('/api/system/pick-folder', post()),
+  getProviders: () => req<{ providers: ProviderInfo[]; presets: ProviderPreset[] }>('/api/providers'),
+  saveProviders: (providers: ProviderInfo[]) =>
+    req<{ providers: ProviderInfo[]; presets: ProviderPreset[] }>(
+      '/api/providers',
+      put({ providers: providers.map(({ has_key: _h, ...p }) => p) })
+    ),
+  setProviderKey: (id: string, key: string) =>
+    req<{ has_key: boolean }>(`/api/providers/${encodeURIComponent(id)}/key`, put({ key })),
+  deleteProviderKey: (id: string) =>
+    req<{ has_key: boolean }>(`/api/providers/${encodeURIComponent(id)}/key`, { method: 'DELETE' }),
+  testProvider: (id: string) =>
+    req<{ ok: boolean; models?: number; error?: { code: string; message: string } }>(
+      `/api/providers/${encodeURIComponent(id)}/test`,
+      post()
+    ),
+  fetchProviderModels: (id: string) =>
+    req<{ models: string[]; contexts?: Record<string, number> }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
+  addProviderModels: (id: string, remoteModels: string[], contexts?: Record<string, number>) =>
+    req<{ models: ModelProfile[]; added: string[] }>(
+      `/api/providers/${encodeURIComponent(id)}/models`,
+      post({ remote_models: remoteModels, contexts })
+    ),
+  scanModels: (directory: string) => req<{ models: ModelProfile[] }>('/api/models/scan', post({ directory })),
+
+  getInstructions: () => req<{ content: string }>('/api/profile/instructions'),
+  saveInstructions: (content: string) => req<{ content: string }>('/api/profile/instructions', put({ content })),
+  getAboutMe: () => req<{ content: string }>('/api/profile/about-me'),
+  saveAboutMe: (content: string) => req<{ content: string }>('/api/profile/about-me', put({ content })),
+
+  savePreset: (name: string, content: string) =>
+    req<PresetData>(`/api/presets/${encodeURIComponent(name)}`, put({ content })),
+  getFlavor: () => req<FlavorData>('/api/flavor'),
+  systemHardware: () => req<HardwareInfo>('/api/system/hardware'),
+  migrate: (from: string) => req<Record<string, unknown>>('/api/system/migrate', post({ from })),
+
+  engineStatus: () => req<EngineStatus>('/api/engine'),
+  engineLogs: () => req<{ logs: string[] }>('/api/engine/logs'),
+  getEngines: () => req<EnginesInfo>('/api/engine/engines'),
+  refreshEngines: () => req<EnginesInfo>('/api/engine/engines/refresh', post()),
+  lastRequests: (sessionId: string) =>
+    req<{ requests: unknown[] }>(`/api/engine/requests?session_id=${encodeURIComponent(sessionId)}`),
+  engineLoad: (model_id: string, ctx: number, vision: boolean) =>
+    req<EngineStatus>('/api/engine/load', post({ model_id, ctx, vision })),
+  engineUnload: () => req<EngineStatus>('/api/engine/unload', post()),
+
+  listSessions: () => req<{ sessions: SessionSummary[] }>('/api/sessions'),
+  /** Create with every composer setting in one call (title omitted = provisional + auto-title). */
+  createSession: async (payload: {
+    title?: string;
+    preset: string;
+    model_id?: string;
+    ctx: number;
+    settings?: Partial<SessionDetail>;
+  }) =>
+    toPayload(
+      await req<SessionPayloadWire>(
+        '/api/sessions',
+        post({
+          title: payload.title,
+          preset: payload.preset,
+          model_id: payload.model_id,
+          ctx: payload.ctx,
+          patch: payload.settings ? toPatch(payload.settings) : undefined,
+        })
+      )
+    ),
+  getSession: async (id: string) => toPayload(await req<SessionPayloadWire>(sid(id))),
+  /** PATCH with a v2 `session.json` patch as is (e.g. `workspace`). */
+  patchSessionRaw: (id: string, patch: Record<string, unknown>) =>
+    req<{ session: SessionMetaWire }>(sid(id), { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify(patch) }),
+  patchSession: async (id: string, patch: Partial<SessionDetail>) => {
+    const r = await req<{ session: SessionMetaWire }>(sid(id), {
+      method: 'PATCH',
+      headers: jsonHeaders,
+      body: JSON.stringify(toPatch(patch)),
+    });
+    return r.session;
+  },
+  deleteSession: (id: string) => req<{ deleted: boolean }>(sid(id), { method: 'DELETE' }),
+  truncateSession: async (id: string, keep_count: number) =>
+    toPayload(await req<SessionPayloadWire>(`${sid(id)}/truncate`, post({ keep_count }))),
+  rewindSession: async (id: string, message_id: string) =>
+    toPayload(await req<SessionPayloadWire>(`${sid(id)}/rewind`, post({ message_id }))),
+  reloadAboutMe: (id: string) => req<{ session: SessionMetaWire }>(`${sid(id)}/about-me/reload`, post()),
+  compactSession: (id: string) =>
+    req<{ compacted: boolean; reason?: string; session: SessionMetaWire }>(`${sid(id)}/compact`, post()),
+  openSessionFolder: (id: string) => req<{ opened: string }>(`${sid(id)}/open-folder`, post()),
+  saveRecap: (id: string, content: string) => req<{ content: string }>(`${sid(id)}/recap`, put({ content })),
+  refreshRecap: (id: string) => req<{ content: string }>(`${sid(id)}/recap/refresh`, post()),
+
+  listFiles: (id: string) => req<{ files: SessionFileInfo[] }>(`${sid(id)}/files`),
+  uploadFiles: (id: string, files: File[]) => {
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    return req<{ uploaded: string[]; files: SessionFileInfo[] }>(`${sid(id)}/files`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  getFileText: async (id: string, path: string): Promise<string> => {
+    const res = await fetch(filePath(id, path));
+    if (!res.ok) throw new Error(`Failed to read ${path}`);
+    return res.text();
+  },
+  saveFileText: (id: string, path: string, content: string) =>
+    req<{ saved: string; files: SessionFileInfo[] }>(filePath(id, path), put({ content })),
+  renameInTree: (id: string, root: 'files' | 'linked', from: string, to: string) =>
+    req<{ root: string; from: string; to: string }>(`${sid(id)}/tree/rename`, post({ root, from, to })),
+  trashInTree: (id: string, root: 'files' | 'linked', path: string) =>
+    req<{ root: string; trashed: string; recycle_bin: boolean }>(`${sid(id)}/tree/trash`, post({ root, path })),
+  deleteFile: (id: string, path: string) =>
+    req<{ deleted: string; files: SessionFileInfo[] }>(filePath(id, path), { method: 'DELETE' }),
+  openFileInWindows: (id: string, path: string) => req<{ opened: boolean }>(`${filePath(id, path)}/open`, post()),
+
+  /** Start a turn; progress arrives on the event stream. 409 = engine_busy / turn_active. */
+  startTurn: (id: string, text: string, mentions: string[], mode: TurnMode = 'normal') =>
+    req<{ turn_id: string }>(`${sid(id)}/turns`, post({ text, mentions, mode })),
+  cancelTurn: (turnId: string) => req<{ cancelled: boolean }>(`/api/turns/${encodeURIComponent(turnId)}/cancel`, post()),
+  approveTool: (turnId: string, approvalId: string, approved: boolean) =>
+    req<{ resolved: boolean }>(
+      `/api/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}`,
+      post({ approved })
+    ),
+};
+
+/** The saved assistant message carried by `turn.finished`. */
+export function finishedMessage(data: Record<string, unknown>): ChatMessage | null {
+  const rec = data.message as MessageRecordWire | undefined;
+  return rec ? recordToMessage(rec) : null;
+}
+
+/**
+ * One long-lived subscription to `GET /api/events` (spec 06 §3). EventSource
+ * reconnects by itself and sends `Last-Event-ID`, so missed events replay.
+ */
+export function subscribeEvents(since: number, onEvent: (ev: BusEvent) => void): () => void {
+  const es = new EventSource(`/api/events?since=${since}`);
+  es.onmessage = (msg) => {
+    try {
+      onEvent(JSON.parse(msg.data) as BusEvent);
+    } catch {
+      // ignore malformed frame
+    }
+  };
+  return () => es.close();
+}

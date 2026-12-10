@@ -1,0 +1,533 @@
+pub mod calc;
+pub mod exec_web;
+pub mod files;
+pub mod recaps;
+
+use crate::permissions::{
+    effective_permission, ExecutionController, PermissionLevel, PermissionMap,
+};
+use crate::platform::paths::RuntimePaths;
+use crate::profile::config::load_config;
+use serde_json::{json, Value};
+
+/// Safety bounds for the configurable output firewall (`limits.tool_output_max_chars`):
+/// data may tune the cap but never disable it or let a single result flood the context.
+pub const TOOL_OUTPUT_CAP_BOUNDS: (usize, usize) = (1_000, 50_000);
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub description: &'static str,
+    pub is_subprocess: bool,
+}
+
+pub fn all_tool_defs() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "calc",
+            group: "calc",
+            description: "Evaluate exact arithmetic, rationals, scientific math, or date offsets (delegate symbolic algebra to run_python).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "edit_file",
+            group: "files_write",
+            description: "Replace exact literal text in a workspace file (files/… or @/… for the linked folder): old_text/new_text for one change, or edits: [{old_text, new_text}, …] for several in one call (applied in order, each must match exactly once, all or nothing).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "fetch_url",
+            group: "fetch_url",
+            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "list_files",
+            group: "files_read",
+            description: "List workspace files: files/ (session files) and @/ (the linked folder, if any). Optional root (\"files\" or \"@\"), glob (e.g. \"**/*.rs\"), path (start below the root, e.g. \"src\") and max_depth (folder levels below path).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "list_recaps",
+            group: "recaps",
+            description: "List recaps (short summaries) of other sessions, with their ids.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "read_file",
+            group: "files_read",
+            description: "Read paginated lines of a workspace file, files/… or @/… (.txt, .md, code, .pdf, .docx, .xlsx, .pptx).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "read_recap",
+            group: "recaps",
+            description: "Read another session's full recap and its files listing, by session_id.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "run_command",
+            group: "shell",
+            description: "Execute a PowerShell command in the workspace root: the linked folder if any, else files/ (30s timeout).",
+            is_subprocess: true,
+        },
+        ToolDef {
+            name: "run_python",
+            group: "run_python",
+            description: "Run Python code in the workspace root: the linked folder if any, else files/ (20s timeout).",
+            is_subprocess: true,
+        },
+        ToolDef {
+            name: "search_files",
+            group: "files_read",
+            description: "Regex search across workspace files (files/ and @/), skipping .gitignore'd and binary files; PDF, DOCX, PPTX and XLSX are searched as text. Optional glob, root (\"files\" or \"@\"), path (a folder to search in), case_insensitive, and context (0-3 lines around each hit).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "delegate",
+            group: "agents",
+            description: "Hand one focused task to another model (a sub-agent) and get its final answer back. It does not see this conversation: put everything it needs in task, and attach workspace files with files. Call list_models first to pick an available model. Local models can only be the one already loaded; cloud models can run several at once.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "list_models",
+            group: "agents",
+            description: "List the models available for delegate: id, local or cloud, thinking, vision, context, and whether each can be used right now (with the reason if not).",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "update_tasks",
+            group: "tasks",
+            description: "Replace the session's task list. For multi-step work, keep exactly one item in_progress and mark items done as you finish them. Statuses: pending, in_progress, done, dropped.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "web_search",
+            group: "web_search",
+            description: "Search the web via DuckDuckGo.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "write_file",
+            group: "files_write",
+            description: "Create or overwrite a workspace file: files/… (session files) or @/… (the linked folder). append: true adds to the end instead (creating the file if needed), for building a long file in parts.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "delete_file",
+            group: "files_write",
+            description: "Delete one workspace file (files/… or @/…). Folders aren't deleted. Undo in the Changes panel restores it.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "move_file",
+            group: "files_write",
+            description: "Move or rename a workspace file, also between files/ and @/. The target must not exist.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "copy_file",
+            group: "files_write",
+            description: "Copy a workspace file byte for byte (binaries too, e.g. an image or font from @/ into files/). The target must not exist.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "view_image",
+            group: "files_read",
+            description: "Look at an image (png, jpg, webp, gif) from files/ or @/: it is shown to you with your next step.",
+            is_subprocess: false,
+        },
+    ]
+}
+
+pub fn find_tool_def(name: &str) -> Option<ToolDef> {
+    all_tool_defs().into_iter().find(|t| t.name == name)
+}
+
+fn tool_parameters(name: &str) -> Value {
+    match name {
+        "calc" => json!({
+            "type": "object",
+            "properties": {
+                "expression": { "type": "string", "description": "Math or date expression" }
+            },
+            "required": ["expression"]
+        }),
+        "edit_file" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "old_text": { "type": "string", "description": "For one change" },
+                "new_text": { "type": "string" },
+                "edits": {
+                    "type": "array",
+                    "description": "Several changes in one call, applied in order",
+                    "items": {
+                        "type": "object",
+                        "properties": { "old_text": { "type": "string" }, "new_text": { "type": "string" } },
+                        "required": ["old_text", "new_text"]
+                    }
+                }
+            },
+            "required": ["path"]
+        }),
+        "delete_file" | "view_image" => json!({
+            "type": "object",
+            "properties": { "path": { "type": "string", "description": "files/… or @/…" } },
+            "required": ["path"]
+        }),
+        "move_file" | "copy_file" => json!({
+            "type": "object",
+            "properties": {
+                "from": { "type": "string", "description": "files/… or @/…" },
+                "to": { "type": "string", "description": "files/… or @/…; must not exist" }
+            },
+            "required": ["from", "to"]
+        }),
+        "fetch_url" => json!({
+            "type": "object",
+            "properties": { "url": { "type": "string" } },
+            "required": ["url"]
+        }),
+        "list_recaps" | "list_models" => json!({ "type": "object", "properties": {} }),
+        "list_files" => json!({
+            "type": "object",
+            "properties": {
+                "root": { "type": "string", "description": "\"files\" or \"@\"; both when omitted" },
+                "glob": { "type": "string", "description": "e.g. **/*.md" },
+                "path": { "type": "string", "description": "folder to start in, inside the root, e.g. src" },
+                "max_depth": { "type": "integer", "description": "folder levels below path; 0 = only that folder" }
+            }
+        }),
+        "delegate" => json!({
+            "type": "object",
+            "properties": {
+                "model_id": { "type": "string", "description": "A model id from list_models" },
+                "task": { "type": "string", "description": "What to do and what to return. The sub-agent sees nothing else." },
+                "effort": { "type": "string", "enum": ["off", "low", "med", "high"] },
+                "instructions": { "type": "string", "description": "Optional extra system prompt (role, style)" },
+                "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool groups it may use, e.g. [\"files_read\", \"calc\"]; default read-only. Never more than this chat allows." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to attach: files/… or @/…" }
+            },
+            "required": ["model_id", "task"]
+        }),
+        "update_tasks" => json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "text": { "type": "string" },
+                            "status": { "type": "string", "enum": ["pending", "in_progress", "done", "dropped"] }
+                        },
+                        "required": ["text", "status"]
+                    }
+                }
+            },
+            "required": ["items"]
+        }),
+        "search_files" => json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Regular expression" },
+                "glob": { "type": "string", "description": "Only files matching this glob" },
+                "root": { "type": "string", "description": "\"files\" or \"@\"; both when omitted" },
+                "path": { "type": "string", "description": "Only inside this folder, e.g. src" },
+                "case_insensitive": { "type": "boolean" },
+                "context": { "type": "integer", "description": "Lines before and after each hit, 0-3" }
+            },
+            "required": ["pattern"]
+        }),
+        "read_file" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "start_line": { "type": "integer", "default": 1 },
+                "end_line": { "type": "integer", "default": 150 }
+            },
+            "required": ["path"]
+        }),
+        "read_recap" => json!({
+            "type": "object",
+            "properties": { "session_id": { "type": "string" } },
+            "required": ["session_id"]
+        }),
+        "run_command" => json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+        "run_python" => json!({
+            "type": "object",
+            "properties": { "code": { "type": "string" } },
+            "required": ["code"]
+        }),
+        "web_search" => json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "max_results": { "type": "integer", "default": 5 }
+            },
+            "required": ["query"]
+        }),
+        "write_file" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "append": { "type": "boolean", "description": "Add to the end instead of overwriting" }
+            },
+            "required": ["path", "content"]
+        }),
+        _ => json!({ "type": "object", "properties": {} }),
+    }
+}
+
+pub fn get_active_schemas(session_perms: &PermissionMap, plan_mode: bool) -> Vec<Value> {
+    let mut defs = all_tool_defs();
+    defs.sort_by(|a, b| a.name.cmp(b.name));
+    defs.into_iter()
+        .filter(|td| {
+            effective_permission(td.group, session_perms, plan_mode) != PermissionLevel::Off
+        })
+        .map(|td| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": td.name,
+                    "description": td.description,
+                    "parameters": tool_parameters(td.name),
+                }
+            })
+        })
+        .collect()
+}
+
+pub fn truncate_output(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let omitted = count - max_chars;
+    let clipped: String = text.chars().take(max_chars).collect();
+    format!(
+        "{clipped}\n\n[TRUNCATED: {} chars omitted (~{} tokens) by Orchid context firewall. Narrow your range or query.]",
+        format_with_commas(omitted),
+        format_with_commas(omitted / 4),
+    )
+}
+
+fn format_with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn build_approval_preview(
+    paths: &RuntimePaths,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+) -> Value {
+    match name {
+        "edit_file" => files::preview_edit_file(paths, session_id, args),
+        "write_file" => files::preview_write_file(args),
+        "delete_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            json!({ "kind": "generic", "args": args, "note": format!("Deletes {p}. Undo in the Changes panel restores it.") })
+        }
+        "move_file" | "copy_file" => {
+            let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            let verb = if name == "move_file" { "Moves" } else { "Copies" };
+            json!({ "kind": "generic", "args": args, "note": format!("{verb} {from} to {to}.") })
+        }
+        "run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "kind": "shell",
+                "command": cmd,
+                "risky": exec_web::detect_risky_command(cmd),
+            })
+        }
+        "run_python" => {
+            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "kind": "python",
+                "code": code,
+            })
+        }
+        "delegate" => {
+            let model_id = args.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let provider = crate::profile::config::get_model_by_id(paths, model_id).ok().flatten().map(|m| m.provider).unwrap_or_default();
+            let note = if provider.is_empty() || provider == crate::inference::providers::LOCAL {
+                "Runs on the local engine.".to_string()
+            } else {
+                format!("Sends the task and attached files to the cloud provider '{provider}'.")
+            };
+            json!({ "kind": "generic", "args": args, "note": note })
+        }
+        _ => json!({ "kind": "generic", "args": args }),
+    }
+}
+
+pub async fn dispatch_tool(
+    paths: &RuntimePaths,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+    ctrl: &ExecutionController,
+) -> Value {
+    let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
+    let output_cap = limits
+        .tool_output_max_chars
+        .clamp(TOOL_OUTPUT_CAP_BOUNDS.0, TOOL_OUTPUT_CAP_BOUNDS.1);
+    let res: Result<Value, String> = match name {
+        "calc" => {
+            let expr = args
+                .get("expression")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            calc::run_calc(expr, limits.calc_timeout_s).await
+        }
+        "list_recaps" => Ok(recaps::run_list_recaps(paths, session_id)),
+        "read_recap" => {
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            recaps::run_read_recap(paths, sid)
+        }
+        "list_files" => {
+            let root = args.get("root").and_then(|v| v.as_str());
+            let glob = args.get("glob").and_then(|v| v.as_str());
+            let path = args.get("path").and_then(|v| v.as_str());
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).map(|d| d as usize);
+            files::run_list_files(paths, session_id, root, glob, path, max_depth)
+        }
+        "update_tasks" => {
+            let items: Vec<crate::library::tasks::TaskItem> = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|i| crate::library::tasks::TaskItem {
+                            id: i.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            text: i.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            status: i.get("status").and_then(|v| v.as_str()).unwrap_or("pending").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::library::tasks::write_tasks(paths, session_id, items, "agent").map(|t| {
+                let done = t.items.iter().filter(|i| i.status == "done").count();
+                json!({ "output": format!("Task list updated: {} items, {done} done.", t.items.len()), "tasks": t })
+            })
+        }
+        "search_files" => {
+            let p = paths.clone();
+            let sid = session_id.to_string();
+            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+            let (glob, root, path) = (s("glob"), s("root"), s("path"));
+            let case_insensitive = args.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+            let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            tokio::task::spawn_blocking(move || {
+                let o = files::SearchOpts { glob: glob.as_deref(), root: root.as_deref(), path: path.as_deref(), case_insensitive, context };
+                files::run_search_files_opts(&p, &sid, &pattern, &o)
+            })
+                .await
+                .unwrap_or_else(|e| Err(format!("search_files task panic: {e}")))
+        }
+        "read_file" => {
+            let p = paths.clone();
+            let sid = session_id.to_string();
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(150) as usize;
+            tokio::task::spawn_blocking(move || files::run_read_file(&p, &sid, &rel, start, end))
+                .await
+                .unwrap_or_else(|e| Err(format!("read_file task panic: {e}")))
+        }
+        "write_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+            files::run_write_file_mode(paths, session_id, rel, content, append)
+        }
+        "edit_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            files::run_edit_file_many(paths, session_id, rel, &files::edits_from_args(args))
+        }
+        "delete_file" => files::run_delete_file(paths, session_id, args.get("path").and_then(|v| v.as_str()).unwrap_or("")),
+        "move_file" | "copy_file" => {
+            let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            if name == "move_file" {
+                files::run_move_file(paths, session_id, from, to)
+            } else {
+                files::run_copy_file(paths, session_id, from, to)
+            }
+        }
+        "view_image" => files::check_view_image(paths, session_id, args.get("path").and_then(|v| v.as_str()).unwrap_or(""))
+            .map(|(shown, _, _)| json!({ "output": format!("Showing {shown}: you'll see it with your next step.") })),
+        "run_python" => {
+            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            exec_web::run_python_tool(paths, session_id, code, ctrl).await
+        }
+        "run_command" => {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            exec_web::run_command_tool(paths, session_id, command, ctrl).await
+        }
+        "web_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_r = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5) as usize;
+            exec_web::run_web_search(q, max_r, &limits).await
+        }
+        "fetch_url" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            exec_web::run_fetch_url(url, &limits).await
+        }
+        // Run by the turn itself (it needs the engine, keys and events).
+        "list_models" | "delegate" => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
+        _ => return json!({ "output": format!("Unknown tool: {name}"), "error": true }),
+    };
+
+    match res {
+        Ok(mut val) => {
+            let out = val
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "output".to_string(),
+                    Value::String(truncate_output(&out, output_cap)),
+                );
+            }
+            val
+        }
+        Err(exc) => json!({
+            "output": truncate_output(&format!("Tool error ({name}): {exc}"), output_cap),
+            "error": true,
+        }),
+    }
+}

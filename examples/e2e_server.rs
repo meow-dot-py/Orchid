@@ -1,0 +1,341 @@
+//! Test fixture for the Playwright UI tests (`frontend/tests/e2e`): runs the
+//! real Orchid API + embedded UI on a temp Home, with a scripted, slow mock
+//! llama-server, so UI flows can be tested without a model or GPU.
+//!
+//! Usage: `cargo run --example e2e_server -- <port>`
+//!
+//! `ORCHID_E2E_DEMO=1` turns it into the README screenshot set
+//! (`frontend/tests/screens`): realistic model names, and a prompt containing
+//! "landing page" plays a whole agent turn (tasks, a written HTML file, a
+//! Markdown summary).
+//!
+//! The same executable doubles as the fake engine child process: when the
+//! engine spawns it with llama-server arguments it just stays alive.
+//! Never shipped.
+
+use axum::body::Body;
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use orchid::api::{build_router, AppState};
+use orchid::inference::providers::{save_providers, ProviderConfig, ProvidersFile};
+use orchid::platform::credentials::CredentialStore;
+use orchid::platform::paths::RuntimePaths;
+use orchid::profile::config::{save_config, save_models, AppConfig, ModelProfile, ModelsRegistry};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn sse(v: Value) -> String {
+    format!("data: {v}\n\n")
+}
+
+fn demo() -> bool {
+    std::env::var("ORCHID_E2E_DEMO").is_ok_and(|v| v == "1")
+}
+
+const DEMO_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fern & Crumb</title>
+<style>
+  body { margin: 0; font-family: Georgia, serif; background: #fbf7f0; color: #2b2118; }
+  header { padding: 72px 8vw 56px; background: linear-gradient(135deg, #f4e3c8, #fbf7f0); }
+  h1 { font-size: 56px; margin: 0 0 12px; letter-spacing: -1px; }
+  p.lead { font-size: 20px; max-width: 34em; color: #5b4636; }
+  a.cta { display: inline-block; margin-top: 18px; padding: 12px 22px; border-radius: 999px; background: #3b6e4f; color: #fff; text-decoration: none; font-family: system-ui, sans-serif; }
+  section { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; padding: 40px 8vw; }
+  .card { background: #fff; border-radius: 16px; padding: 22px; box-shadow: 0 6px 24px rgba(60, 40, 20, .08); }
+  .card h3 { margin: 0 0 6px; }
+  .card span { color: #8a6d52; font-family: system-ui, sans-serif; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fern &amp; Crumb</h1>
+  <p class="lead">Sourdough, cardamom buns and slow mornings. Baked before sunrise, gone by noon.</p>
+  <a class="cta" href="#menu">See today's bakes</a>
+</header>
+<section id="menu">
+  <div class="card"><h3>Country loaf</h3><span>48-hour sourdough · $9</span></div>
+  <div class="card"><h3>Cardamom knots</h3><span>brown butter glaze · $4</span></div>
+  <div class="card"><h3>Rye &amp; fig</h3><span>dark rye, toasted walnuts · $11</span></div>
+</section>
+</body>
+</html>
+"##;
+
+const DEMO_SUMMARY: &str = "Done! I built a one-page site for **Fern & Crumb** in `files/index.html`:\n\n\
+- a warm hero with the tagline and a *See today's bakes* button\n\
+- a three-card menu that wraps on small screens\n\
+- no dependencies: plain HTML and one `<style>` block\n\n\
+The palette lives in a few lines, so it's easy to tweak:\n\n\
+```css\nbody   { background: #fbf7f0; color: #2b2118; }\na.cta  { background: #3b6e4f; }\n.card  { border-radius: 16px; }\n```\n\n\
+Open it in the **Files** panel to preview it, or ask me to add an order form.";
+
+/// The README demo turn: tasks, then the file, then tasks done, then a summary.
+fn demo_turn(tools_done: usize) -> Response {
+    let thinking = [
+        "The user wants a landing page for a small bakery. ",
+        "Plan: list the steps, write one self-contained HTML file, ",
+        "keep it warm and simple, then summarise.",
+    ];
+    let call = |id: &str, name: &str, args: Value| json!({ "index": 0, "id": id, "function": { "name": name, "arguments": args.to_string() } });
+    let tasks = |s: [&str; 3]| json!({ "items": [
+        { "text": "Sketch the sections", "status": s[0] },
+        { "text": "Write files/index.html", "status": s[1] },
+        { "text": "Check the layout", "status": s[2] } ] });
+    let step = match tools_done {
+        0 => Some(call("d_tasks", "update_tasks", tasks(["done", "in_progress", "pending"]))),
+        1 => Some(call("d_write", "write_file", json!({ "path": "index.html", "content": DEMO_HTML }))),
+        2 => Some(call("d_done", "update_tasks", tasks(["done", "done", "done"]))),
+        _ => None,
+    };
+    let stream = async_stream::stream! {
+        if tools_done == 0 {
+            for piece in thinking {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "reasoning_content": piece } }] })));
+            }
+        }
+        match step {
+            Some(tc) => yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [tc] } }] }))),
+            None => {
+                for word in DEMO_SUMMARY.split_inclusive(' ') {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "content": word } }] })));
+                }
+            }
+        }
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 2310, "completion_tokens": 412, "prompt_tokens_details": { "cached_tokens": 1890 } },
+            "timings": { "predicted_per_second": 22.6, "prompt_per_second": 228.0 } })));
+        yield Ok("data: [DONE]\n\n".to_string());
+    };
+    Response::builder().header("Content-Type", "text/event-stream").body(Body::from_stream(stream)).unwrap()
+}
+
+/// Streams thinking for ~3 s, then an answer that echoes the user's text, so
+/// tests can act mid-turn and tell turns apart.
+async fn mock_chat(Json(body): Json<Value>) -> Response {
+    if !body["stream"].as_bool().unwrap_or(false) {
+        let title = if demo() { "Bakery landing page" } else { "E2E Title" };
+        let resp = json!({ "choices": [{ "message": { "content": title } }] });
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .body(Body::from(resp.to_string()))
+            .unwrap();
+    }
+    let last_user = body["messages"]
+        .as_array()
+        .and_then(|m| m.iter().rev().find(|x| x["role"] == "user"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_string();
+    // The README demo turn (ORCHID_E2E_DEMO=1).
+    if demo() && body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "user" && x["content"].as_str().is_some_and(|c| c.contains("landing page")))) {
+        let done = body["messages"].as_array().map(|m| m.iter().filter(|x| x["role"] == "tool").count()).unwrap_or(0);
+        return demo_turn(done);
+    }
+    // A sub-agent (its own system prompt) answers from its task.
+    if body["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent")) {
+        let task = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+        let stream = async_stream::stream! {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": format!("Sub answer to: {task}") } }] })));
+            yield Ok("data: [DONE]\n\n".to_string());
+        };
+        return Response::builder().header("Content-Type", "text/event-stream").body(Body::from_stream(stream)).unwrap();
+    }
+    // "WRITE" / "TASKS" in the message: one tool call first (write_file to
+    // files/note.txt, or update_tasks), then a short answer once the tool
+    // result is in.
+    let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
+    let tool_call = if after_tool {
+        None
+    } else if last_user.contains("WRITE") {
+        Some(json!({ "index": 0, "id": "c_write", "function": { "name": "write_file",
+            "arguments": json!({ "path": "note.txt", "content": "written by the model\n" }).to_string() } }))
+    } else if last_user.contains("DELEGATE") {
+        Some(json!({ "index": 0, "id": "c_delegate", "function": { "name": "delegate",
+            "arguments": json!({ "model_id": "e2e", "task": "List three orchid colors." }).to_string() } }))
+    } else if last_user.contains("TASKS") {
+        Some(json!({ "index": 0, "id": "c_tasks", "function": { "name": "update_tasks",
+            "arguments": json!({ "items": [ { "text": "Plan the work", "status": "done" },
+                                            { "text": "Do the work", "status": "in_progress" } ] }).to_string() } }))
+    } else {
+        None
+    };
+    if tool_call.is_some() || after_tool {
+        let stream = async_stream::stream! {
+            match tool_call {
+                Some(tc) => yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [tc] } }] }))),
+                None => yield Ok(sse(json!({ "choices": [{ "delta": { "content": "Tool step finished." } }] }))),
+            }
+            yield Ok("data: [DONE]\n\n".to_string());
+        };
+        return Response::builder()
+            .header("Content-Type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
+    // "LOOP" in the message makes the model repeat itself, unless the request
+    // carries the anti-repetition of a retry (DRY runs only then, decision 0022).
+    let retrying = body["dry_multiplier"].as_f64().unwrap_or(0.0) > 0.0;
+    if last_user.contains("LOOP") && !retrying {
+        let stream = async_stream::stream! {
+            for _ in 0..300 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": "Hi is a greeting. " } }] })));
+            }
+            yield Ok("data: [DONE]\n\n".to_string());
+        };
+        return Response::builder()
+            .header("Content-Type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
+    let stream = async_stream::stream! {
+        for i in 0..10 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "reasoning_content": format!("step {i}. ") } }] })));
+        }
+        // "SLOWTYPE" stretches the writing phase so tests can watch it.
+        let pause = if last_user.contains("SLOWTYPE") { 250 } else { 60 };
+        let filler = if last_user.contains("SLOWTYPE") { " and some more words to write slowly" } else { "" };
+        for word in format!("Answer to: {last_user}{filler}").split_inclusive(' ') {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            yield Ok(sse(json!({ "choices": [{ "delta": { "content": word } }] })));
+        }
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 50, "completion_tokens": 10 } })));
+        yield Ok("data: [DONE]\n\n".to_string());
+    };
+    Response::builder()
+        .header("Content-Type", "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// A mock OpenAI-compatible cloud provider: only the key `good` works.
+async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer good") {
+        return Response::builder().status(401).body(Body::from("bad key")).unwrap();
+    }
+    let last_user = body["messages"]
+        .as_array()
+        .and_then(|m| m.iter().rev().find(|x| x["role"] == "user"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let text = format!("Cloud answer to: {last_user}");
+    let stream = async_stream::stream! {
+        yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": text } }] })));
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 12, "completion_tokens": 4 } })));
+        yield Ok("data: [DONE]\n\n".to_string());
+    };
+    Response::builder()
+        .header("Content-Type", "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Probed as an engine (04-inference §2.1): answer like a real build.
+    if args.iter().any(|a| a == "--version") {
+        println!("version: 0.0.0-e2e (build 4242, commit e2e)");
+        return;
+    }
+    if args.iter().any(|a| a == "--list-devices") {
+        println!("Available devices:
+  Vulkan0: Mock GPU (8192 MiB, 6144 MiB free)");
+        return;
+    }
+    // Spawned by the engine as "llama-server": stay alive, the mock answers HTTP.
+    if args.iter().any(|a| a == "--fake-no-listen") {
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    let port: u16 = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(5199);
+
+    let llama = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llama_port = llama.local_addr().unwrap().port();
+    let mock = Router::new()
+        .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route("/v1/chat/completions", post(mock_chat))
+        .route("/cloud/v1/chat/completions", post(cloud_chat));
+    tokio::spawn(async move { axum::serve(llama, mock).await.ok() });
+
+    // Demo mode shows a realistic model id in the answer footer.
+    let local_id = if demo() { "qwen3.5-9b" } else { "e2e" };
+    let home = tempfile::TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(home.path(), false);
+    paths.ensure_dirs().unwrap();
+    save_config(
+        &paths,
+        AppConfig {
+            llama_port,
+            llama_server_path: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            default_model_id: local_id.into(),
+            ..AppConfig::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(paths.home.join("e2e.gguf"), b"w").unwrap();
+    save_models(
+        &paths,
+        ModelsRegistry {
+            models: vec![ModelProfile {
+                id: local_id.into(),
+                label: if demo() { "Qwen3.5 9B".into() } else { "E2E Mock".into() },
+                gguf_path: "e2e.gguf".into(),
+                extra_args: vec!["--fake-no-listen".into()],
+                ..ModelProfile::default()
+            }, ModelProfile {
+                id: "mockcloud-m".into(),
+                label: if demo() { "Gemini 2.5 Flash".into() } else { "Mock Cloud Model".into() },
+                provider: "mockcloud".into(),
+                remote_model: Some("m".into()),
+                default_ctx: 1_048_576,
+                ..ModelProfile::default()
+            }],
+        },
+    )
+    .unwrap();
+
+    // Demo mode: one calm greeting at any hour, for the welcome screenshot.
+    if demo() {
+        let mut flavor: Value = serde_json::from_str(&orchid::profile::defaults::text("flavor.json")).unwrap();
+        let calm = json!(["What's on the bench today?"]);
+        flavor["greetings"] = json!({ "morning": calm, "afternoon": calm, "evening": calm, "late_night": calm });
+        std::fs::create_dir_all(paths.profile_dir()).unwrap();
+        std::fs::write(paths.flavor_json_path(), serde_json::to_string_pretty(&flavor).unwrap()).unwrap();
+    }
+
+    // A cloud provider with its key in a memory-only store: tests never touch
+    // the real Windows Credential Manager.
+    save_providers(
+        &paths,
+        &ProvidersFile {
+            providers: vec![ProviderConfig {
+                id: "mockcloud".into(),
+                kind: "openai".into(),
+                label: if demo() { "Gemini".into() } else { "Mock Cloud".into() },
+                base_url: format!("http://127.0.0.1:{llama_port}/cloud/v1"),
+                default_headers: Default::default(),
+            }],
+        },
+    )
+    .unwrap();
+    let creds = CredentialStore::new(true);
+    creds.set("mockcloud", "good").unwrap();
+
+    let mut state = AppState::with_credentials(paths, creds);
+    state.use_recycle_bin = false;
+    let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let api = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    println!("e2e server on http://127.0.0.1:{port} (home {})", home.path().display());
+    axum::serve(api, app).await.unwrap();
+}

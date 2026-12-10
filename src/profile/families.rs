@@ -1,0 +1,168 @@
+//! Model families (`families.json`): how to recognize a model family from its
+//! file name, what local defaults the scanner seeds, and how reasoning effort
+//! is expressed on the wire. Pure data; the code only matches and merges.
+
+use super::config::{ModelProfile, SamplerProfile};
+use super::defaults;
+use crate::inference::generation::{DrySettings, LoopGuardCfg, PerEffort};
+use crate::inference::Effort;
+use crate::platform::paths::RuntimePaths;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KvQuantByKind {
+    pub dense: Option<String>,
+    pub moe: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenerationPair {
+    pub thinking: SamplerProfile,
+    pub instruct: SamplerProfile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Family {
+    pub id: String,
+    /// Lowercase substrings of the GGUF file name. Empty = catch-all.
+    #[serde(rename = "match")]
+    pub match_any: Vec<String>,
+    /// `null` = decide from the top-level `thinking_match` tags.
+    pub thinking: Option<bool>,
+    #[serde(default)]
+    pub force_moe: Option<bool>,
+    #[serde(default)]
+    pub default_cpu_moe: Option<i32>,
+    #[serde(default)]
+    pub kv_quant: Option<KvQuantByKind>,
+    pub cache_reuse: i32,
+    pub extra_args: Vec<String>,
+    pub generation: Option<GenerationPair>,
+    /// Effort (`off|low|med|high`) -> JSON object merged into the request.
+    pub effort_wire: BTreeMap<String, Map<String, Value>>,
+    /// `max_tokens` per effort. Unset = the generic family's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budgets: Option<PerEffort>,
+    /// Thinking tokens per effort. Unset = the generic family's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<PerEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard: Option<LoopGuardCfg>,
+    /// DRY used when a sampler profile has none (local models only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry: Option<DrySettings>,
+    /// Markers that open and close a reasoning block in this family's
+    /// template, used to close reasoning with an assistant prefill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_open: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_close: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FamilyDefaults {
+    pub force_moe: bool,
+    pub default_cpu_moe: i32,
+    pub kv_quant: KvQuantByKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Families {
+    pub moe_match: Vec<String>,
+    pub thinking_match: Vec<String>,
+    pub families: Vec<Family>,
+    pub family_defaults: FamilyDefaults,
+}
+
+impl Families {
+    /// The shipped `defaults/families.json`.
+    pub fn shipped() -> Self {
+        serde_json::from_str(&defaults::text("families.json"))
+            .expect("defaults/families.json matches the Families schema")
+    }
+
+    /// The catch-all family (empty `match`), which holds the generation
+    /// defaults other families inherit.
+    pub fn generic(&self) -> Option<&Family> {
+        self.families.iter().find(|f| f.match_any.is_empty())
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&Family> {
+        self.families.iter().find(|f| f.id == id)
+    }
+
+    /// First family whose `match` substring occurs in `haystack`
+    /// (lowercased), else the catch-all family.
+    pub fn match_name(&self, haystack: &str) -> &Family {
+        let low = haystack.to_lowercase();
+        self.families
+            .iter()
+            .find(|f| f.match_any.iter().any(|m| low.contains(m.as_str())))
+            .or_else(|| self.families.iter().find(|f| f.match_any.is_empty()))
+            .unwrap_or_else(|| &self.families[self.families.len() - 1])
+    }
+
+    /// Family of a registered model: its explicit `family`, else matched from
+    /// id + file name (models registered before `family` existed).
+    pub fn for_model(&self, model: &ModelProfile) -> &Family {
+        model
+            .family
+            .as_deref()
+            .and_then(|id| self.by_id(id))
+            .unwrap_or_else(|| self.match_name(&format!("{} {}", model.id, model.gguf_path)))
+    }
+
+    pub fn is_moe(&self, family: &Family, file_name_lower: &str) -> bool {
+        family.force_moe.unwrap_or(self.family_defaults.force_moe)
+            || self
+                .moe_match
+                .iter()
+                .any(|tag| file_name_lower.contains(tag.as_str()))
+    }
+
+    pub fn supports_thinking(&self, family: &Family, file_name_lower: &str) -> bool {
+        family.thinking.unwrap_or_else(|| {
+            self.thinking_match
+                .iter()
+                .any(|tag| file_name_lower.contains(tag.as_str()))
+        })
+    }
+
+    pub fn default_cpu_moe(&self, family: &Family) -> i32 {
+        family
+            .default_cpu_moe
+            .unwrap_or(self.family_defaults.default_cpu_moe)
+    }
+
+    pub fn kv_quant(&self, family: &Family, is_moe: bool) -> Option<String> {
+        let by_kind = family
+            .kv_quant
+            .as_ref()
+            .unwrap_or(&self.family_defaults.kv_quant);
+        if is_moe {
+            by_kind.moe.clone()
+        } else {
+            by_kind.dense.clone()
+        }
+    }
+
+    pub fn effort_wire(&self, family: &Family, effort: Effort) -> Map<String, Value> {
+        family
+            .effort_wire
+            .get(effort.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The user's `families.json` in the profile if present and valid, else the
+/// shipped copy.
+pub fn load_families(paths: &RuntimePaths) -> Families {
+    fs::read_to_string(paths.families_json_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(Families::shipped)
+}

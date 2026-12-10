@@ -1,0 +1,1 @@
+Your task list still has open items: {open}. Continue with the next step now: call the tool you need directly, without announcing it first. If the work is actually done, update the task list and say so in one line.

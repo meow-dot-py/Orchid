@@ -1,0 +1,229 @@
+//! Cloud providers end to end (spec 04-inference §1, roadmap Phase 4 gate):
+//! a mock OpenAI-compatible provider covers keys, model listing, adding
+//! models, the per-session confirmation, a tool round, 401, 429 and Offline.
+
+use axum::body::Body;
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use orchid::api::{build_router, AppState};
+use orchid::platform::credentials::CredentialStore;
+use orchid::platform::paths::RuntimePaths;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+struct Cloud {
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn sse(v: Value) -> String {
+    format!("data: {v}\n\n")
+}
+
+fn auth_of(h: &HeaderMap) -> String {
+    h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+fn refuse(auth: &str) -> Option<Response> {
+    match auth {
+        "Bearer good" => None,
+        "Bearer broke" => Some((StatusCode::TOO_MANY_REQUESTS, "quota exceeded").into_response()),
+        _ => Some((StatusCode::UNAUTHORIZED, "bad key").into_response()),
+    }
+}
+
+async fn models(headers: HeaderMap) -> Response {
+    if let Some(r) = refuse(&auth_of(&headers)) {
+        return r;
+    }
+    Json(json!({ "data": [{ "id": "models/gemini-x", "context_length": 1048576 }, { "id": "gemini-y" }] })).into_response()
+}
+
+async fn chat(AxumState(st): AxumState<Cloud>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let auth = auth_of(&headers);
+    st.seen.lock().unwrap().push((auth.clone(), body.clone()));
+    if let Some(r) = refuse(&auth) {
+        return r;
+    }
+    let has_tool = body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
+    let stream = async_stream::stream! {
+        if has_tool {
+            yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": "It is 42." } }] })));
+        } else {
+            yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1",
+                "function": { "name": "calc", "arguments": "{\"expression\":\"6*7\"}" } }] } }] })));
+        }
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 30, "completion_tokens": 5 } })));
+        yield Ok("data: [DONE]\n\n".to_string());
+    };
+    Response::builder().header("Content-Type", "text/event-stream").body(Body::from_stream(stream)).unwrap()
+}
+
+struct H {
+    _tmp: tempfile::TempDir,
+    base: String,
+    cloud_base: String,
+    paths: RuntimePaths,
+    cloud: Cloud,
+    c: reqwest::Client,
+    events: Arc<Mutex<Vec<Value>>>,
+}
+
+impl H {
+    async fn new() -> Self {
+        let cloud = Cloud::default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_base = format!("http://{}/v1beta/openai", l.local_addr().unwrap());
+        let r = Router::new()
+            .route("/v1beta/openai/models", get(models))
+            .route("/v1beta/openai/chat/completions", post(chat))
+            .with_state(cloud.clone());
+        tokio::spawn(async move { axum::serve(l, r).await.ok() });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = RuntimePaths::for_test(tmp.path(), false);
+        paths.ensure_dirs().unwrap();
+        let mut state = AppState::with_credentials(paths.clone(), CredentialStore::new(true));
+        state.use_recycle_bin = false;
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", api.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(api, build_router(state).into_make_service_with_connect_info::<SocketAddr>()).await.ok() });
+
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let resp = c.get(format!("{base}/api/events?since=0")).send().await.unwrap();
+        let sink = events.clone();
+        tokio::spawn(async move {
+            let mut s = resp.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(Ok(chunk)) = s.next().await {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    if let Some(rest) = String::from_utf8_lossy(&line).trim_end().strip_prefix("data:") {
+                        if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                            sink.lock().unwrap().push(v);
+                        }
+                    }
+                }
+            }
+        });
+        H { _tmp: tmp, base, cloud_base, paths, cloud, c, events }
+    }
+
+    fn url(&self, p: &str) -> String {
+        format!("{}/api{p}", self.base)
+    }
+    async fn send(&self, method: reqwest::Method, p: &str, body: Value) -> (u16, Value) {
+        let r = self.c.request(method, self.url(p)).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+    async fn post(&self, p: &str, body: Value) -> (u16, Value) {
+        self.send(reqwest::Method::POST, p, body).await
+    }
+    async fn put(&self, p: &str, body: Value) -> (u16, Value) {
+        self.send(reqwest::Method::PUT, p, body).await
+    }
+    async fn finished(&self, turn: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(v) = self.events.lock().unwrap().iter().find(|e| e["type"] == "turn.finished" && e["turn_id"] == turn).cloned() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for turn {turn}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    async fn turn(&self, sid: &str) -> Value {
+        let (st, v) = self.post(&format!("/sessions/{sid}/turns"), json!({ "text": "what is 6*7?", "mentions": [] })).await;
+        assert_eq!(st, 202, "{v}");
+        self.finished(v["turn_id"].as_str().unwrap()).await
+    }
+}
+
+#[tokio::test]
+async fn test_cloud_provider_flow() {
+    let h = H::new().await;
+
+    // Providers: config without the key, then the key in the store only.
+    let (st, v) = h.put("/providers", json!({ "providers": [{ "id": "gem", "kind": "gemini", "label": "Gem", "base_url": h.cloud_base }] })).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["providers"][0]["has_key"], false);
+    assert!(v["presets"].as_array().unwrap().iter().any(|p| p["kind"] == "gemini"), "presets come from defaults");
+    let (st, v) = h.post("/providers/gem/models/fetch", json!({})).await;
+    assert_eq!(st, 502);
+    assert_eq!(v["error"]["code"], "no_key");
+    let (st, _) = h.put("/providers/gem/key", json!({ "key": "good" })).await;
+    assert_eq!(st, 200);
+    let on_disk = std::fs::read_to_string(h.paths.providers_path()).unwrap();
+    assert!(!on_disk.contains("good"), "keys never reach providers.json");
+    let (_, v) = h.post("/providers/gem/test", json!({})).await;
+    assert_eq!(v["ok"], true, "{v}");
+
+    // Models: fetched ids (prefix stripped), then added by hand with dedupe.
+    let (_, v) = h.post("/providers/gem/models/fetch", json!({})).await;
+    assert_eq!(v["models"], json!(["gemini-x", "gemini-y"]));
+    assert_eq!(v["contexts"], json!({ "gemini-x": 1048576 }), "reported context sizes come along");
+    let contexts = v["contexts"].clone();
+    let (_, v) = h.post("/providers/gem/models", json!({ "remote_models": ["gemini-x", "gemini-x", " "], "contexts": contexts })).await;
+    assert_eq!(v["added"], json!(["gem-gemini-x"]));
+    let added = v["models"].as_array().unwrap().iter().find(|m| m["id"] == "gem-gemini-x").unwrap().clone();
+    assert_eq!(added["default_ctx"], 1048576);
+
+    // A cloud session asks for confirmation first, then never touches the
+    // local engine.
+    let (_, v) = h.post("/sessions", json!({ "model_id": "gem-gemini-x" })).await;
+    let sid = v["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["session"]["model"]["provider"], "gem");
+    let (_, list) = h.send(reqwest::Method::GET, "/sessions", json!(null)).await;
+    assert_eq!(list["sessions"][0]["cloud"], true);
+    let (st, v) = h.post(&format!("/sessions/{sid}/turns"), json!({ "text": "hi", "mentions": [] })).await;
+    assert_eq!(st, 409);
+    assert_eq!(v["error"]["code"], "cloud_confirm_required");
+    assert_eq!(v["error"]["message"], "Gem");
+    h.send(reqwest::Method::PATCH, &format!("/sessions/{sid}"), json!({ "cloud_confirmed": true })).await;
+
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds[0]["tool_calls"][0]["name"], "calc");
+    assert_eq!(rounds[0]["tool_calls"][0]["output"], "42");
+    assert_eq!(rounds[1]["content"], "It is 42.");
+    assert_eq!(fin["data"]["message"]["model"]["provider"], "gem");
+    let (auth, body) = h.cloud.seen.lock().unwrap()[0].clone();
+    assert_eq!(auth, "Bearer good");
+    assert_eq!(body["model"], "gemini-x", "the provider's own model name");
+    for local_only in ["dry_multiplier", "top_k", "min_p", "thinking_budget_tokens", "return_progress"] {
+        assert!(body.get(local_only).is_none(), "{local_only} is llama.cpp-only");
+    }
+    let (_, eng) = h.send(reqwest::Method::GET, "/engine", json!(null)).await;
+    assert_eq!(eng["state"], "idle", "a cloud turn never loads the local engine");
+
+    // Rejected key and used-up quota are coded, recoverable errors.
+    h.put("/providers/gem/key", json!({ "key": "bad" })).await;
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["stop_reason"], "error");
+    assert_eq!(fin["data"]["error_code"], "auth");
+    h.put("/providers/gem/key", json!({ "key": "broke" })).await;
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["error_code"], "quota");
+
+    // Offline blocks cloud turns before they start.
+    h.put("/config", json!({ "offline": true })).await;
+    let (st, v) = h.post(&format!("/sessions/{sid}/turns"), json!({ "text": "hi", "mentions": [] })).await;
+    assert_eq!(st, 409);
+    assert_eq!(v["error"]["code"], "offline");
+    h.put("/config", json!({ "offline": false })).await;
+
+    // Removing a provider removes its key.
+    h.put("/providers", json!({ "providers": [] })).await;
+    let (_, v) = h.put("/providers", json!({ "providers": [{ "id": "gem", "kind": "gemini", "label": "Gem", "base_url": h.cloud_base }] })).await;
+    assert_eq!(v["providers"][0]["has_key"], false);
+}

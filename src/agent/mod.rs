@@ -1,0 +1,40 @@
+//! Agent: turn loop, prompt assembly, mentions, history rebuild, compaction.
+
+mod history;
+pub mod loop_guard;
+mod mentions;
+mod prompt;
+mod stream;
+mod subagent;
+mod summarize;
+mod think_split;
+mod turn;
+
+pub use mentions::resolve_mentions;
+pub use prompt::build_system_prompt;
+pub use summarize::{auto_title, compact_session, refresh_session_recap};
+pub use think_split::ThinkStreamSplitter;
+pub use turn::{stream_chat_turn, TurnCtx, TurnMode};
+
+use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+
+/// What a model call needs: the local engine and the provider keys.
+#[derive(Clone, Copy)]
+pub struct Llm<'a> {
+    pub engine: &'a crate::inference::engine::LlamaEngine,
+    pub creds: &'a crate::platform::credentials::CredentialStore,
+}
+
+pub type EmitFn =
+    std::sync::Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub(crate) fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}

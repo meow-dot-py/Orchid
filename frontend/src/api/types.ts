@@ -1,0 +1,381 @@
+export type PermissionLevel = 'off' | 'ask' | 'auto';
+export type EffortLevel = 'Off' | 'Low' | 'Med' | 'High';
+
+export interface AppConfig {
+  offline: boolean;
+  notifications: boolean;
+  host: string;
+  port: number;
+  llama_port: number;
+  llama_server_path: string;
+  engine: string;
+  engine_device: string;
+  engine_preference: string[];
+  models_dir: string;
+  default_model_id: string;
+  auto_load_on_startup: boolean;
+  about_me_default: boolean;
+  auto_title: boolean;
+  sessions_dir: string;
+  think_animation: 'pulse' | 'spin';
+  thinking_budget_field: string;
+  local_request_extra: Record<string, unknown>;
+  reasoning_budget_message: string;
+  tailscale_host: string;
+  auth_token: string;
+  idle_unload_minutes: number;
+  python_path?: string;
+  permission_defaults: Record<string, PermissionLevel>;
+  session_defaults: { title: string; preset: string; ctx: number };
+  limits?: { queue_max_per_chat?: number } & Record<string, number | undefined>;
+}
+
+export interface ModelProfile {
+  id: string;
+  label: string;
+  /** `local` or a provider id (spec 04 §1). */
+  provider?: string;
+  remote_model?: string | null;
+  type: 'dense' | 'moe';
+  gguf_path: string;
+  mmproj_path: string | null;
+  default_ctx: number;
+  default_cpu_moe: number | null;
+  mmproj_cpu_moe_delta: number;
+  kv_quant: string | null;
+  supports_thinking: boolean;
+  cache_reuse: number;
+  extra_args: string[];
+  samplers_thinking?: SamplersConfig | null;
+  samplers_instruct?: SamplersConfig | null;
+}
+
+export interface PresetData {
+  name: string;
+  label: string;
+  temperature: number;
+  min_p: number;
+  top_p: number;
+  top_k: number;
+  presence_penalty: number;
+  max_tokens: number;
+  permissions: Record<string, PermissionLevel>;
+  body: string;
+  raw: string;
+}
+
+export interface CommandData {
+  name: string;
+  description: string;
+  template: string;
+}
+
+export interface FlavorData {
+  greetings: Record<string, string[]>;
+  thinking_words: string[];
+  thinking_rotation_ms: number;
+}
+
+export interface EngineStatus {
+  state: 'idle' | 'loading' | 'ready' | 'error';
+  model_id: string | null;
+  model_label: string | null;
+  ctx: number;
+  vision: boolean;
+  error: string | null;
+  uptime_s: number;
+  engine?: string | null;
+  device?: string | null;
+  notice?: string | null;
+}
+
+/** GET /engine/engines (04-inference §2.1). */
+export interface EngineDevice {
+  id: string;
+  backend: string;
+  name: string;
+  total_mb: number;
+  free_mb: number;
+}
+export interface EngineInfo {
+  name: string;
+  path: string;
+  build: string | null;
+  devices: EngineDevice[];
+  error: string | null;
+}
+export interface EnginesInfo {
+  engines: EngineInfo[];
+  config: { engine: string; device: string };
+  selected: { engine: string | null; device: string | null; error: string | null };
+  guide: { releases_url: string; intro: string; rows: Array<{ gpu: string; zip: string; note: string }> } | null;
+}
+
+export interface SessionSummary {
+  pinned?: boolean;
+  linked?: boolean;
+  folder?: string;
+  provider?: string;
+  cloud?: boolean;
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  model_id: string;
+  preset?: string;
+  message_count: number;
+}
+
+export interface SamplersConfig {
+  temperature: number;
+  min_p: number;
+  top_p: number;
+  top_k: number;
+  presence_penalty: number;
+  repeat_penalty: number;
+  max_tokens: number;
+}
+
+export interface ToolStep {
+  type: 'tool';
+  call_id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'done' | 'error' | 'blocked' | 'timeout' | 'declined' | 'cancelled' | 'awaiting' | 'running';
+  output: string;
+  artifacts_changed?: boolean;
+  approval_id?: string;
+  preview?: {
+    kind: string;
+    path?: string;
+    diff?: string;
+    command?: string;
+    code?: string;
+    risky?: string[];
+    /** Generic previews (e.g. delegate): one line on what happens. */
+    note?: string;
+    args?: Record<string, unknown>;
+  };
+  is_subprocess?: boolean;
+  started_at?: number;
+  /** delegate calls: the sub-agent run (saved id, and live state while it runs). */
+  agent_id?: string;
+  agent?: {
+    id: string;
+    model_id: string;
+    provider: string;
+    effort: string;
+    task: string;
+    status: string;
+    text: string;
+    finished?: boolean;
+  };
+}
+
+export interface TurnTelemetry {
+  tok_per_sec?: number;
+  completion_tokens?: number;
+  prompt_tokens?: number;
+  cached_tokens?: number;
+  cache_hit_pct?: number;
+  total_ctx?: number;
+  model_id?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  mentions?: string[];
+  thinking?: string;
+  think_duration_s?: number;
+  steps?: ToolStep[];
+  telemetry?: TurnTelemetry;
+  stopped?: boolean;
+  error?: string;
+  /** Stable code of `error`: auth, quota, provider, offline, no_key. */
+  error_code?: string;
+  /** Rounds in model order (assistant only): each round's text, then its tool calls. */
+  rounds?: DisplayRound[];
+  stop_reason?: string;
+  /** When it was written (saved messages). */
+  at?: string;
+  /** Live drafts only: the status line (07-ui §4). Counts are per round. */
+  think_tokens?: number;
+  content_tokens?: number;
+  /** Live thinking clock: seconds from earlier rounds, and this round's start. */
+  think_done_s?: number;
+  think_round_start?: number;
+  /** Prompt reading progress before the first token of the round. */
+  reading?: { done: number; total: number } | null;
+  /** The round's limits: denominators of the status line. */
+  round_limits?: { max_tokens: number; thinking_budget: number | null };
+}
+
+export interface DisplayRound {
+  thinking: string;
+  content: string;
+  steps: ToolStep[];
+  /** The loop guard stopped this round; the repeated tail is collapsed. */
+  loop?: { channel: string; repeats: number };
+}
+
+/** View of a session used by components (built from the v2 wire by api/adapter). */
+export interface SessionDetail {
+  id: string;
+  title: string;
+  title_is_provisional: boolean;
+  provider: string;
+  created_at: string;
+  updated_at: string;
+  preset: string;
+  model_id: string;
+  ctx: number;
+  effort: string;
+  vision: boolean;
+  plan_mode: boolean;
+  /** The user confirmed sending this chat to its cloud provider. */
+  cloud_confirmed?: boolean;
+  /** Linked folder (spec 05 §6). */
+  workspace?: { linked_folder: string | null; access: 'read' | 'read_write' };
+  /** Rules file the linked folder adds to the prompt, if any. */
+  rules_file?: string | null;
+  tasks?: TaskList;
+  memory_enabled: boolean;
+  memory_snapshot: string | null;
+  samplers: SamplersConfig;
+  custom_samplers: boolean;
+  permissions: Record<string, PermissionLevel>;
+  compacted_summary: string;
+  used_tokens: number;
+  messages: ChatMessage[];
+}
+
+export interface SessionFileInfo {
+  name: string;
+  size: number;
+  ext: string;
+  is_image: boolean;
+  is_text: boolean;
+  lines: number | null;
+  tier: 'inline' | 'pointer' | 'image';
+}
+
+export interface EditionInfo {
+  mode: 'main' | 'keiki';
+  portable: boolean;
+  home: string;
+  runtime: string;
+}
+
+export interface GpuDeviceInfo {
+  name: string;
+  vendor: string;
+  vram_bytes: number;
+  free_vram_bytes?: number | null;
+  device?: string | null;
+  engine?: string | null;
+}
+
+export interface HardwareInfo {
+  cpu_physical_cores: number;
+  cpu_logical_cores: number;
+  ram_total_bytes: number;
+  ram_available_bytes: number;
+  gpus: GpuDeviceInfo[];
+}
+
+export interface BootstrapPayload {
+  preset_errors?: string[];
+  config: AppConfig;
+  models: ModelProfile[];
+  presets: PresetData[];
+  commands: CommandData[];
+  flavor: FlavorData;
+  engine: EngineStatus;
+  sessions: SessionSummary[];
+  edition?: EditionInfo;
+  fallback_samplers: SamplersConfig;
+  providers: ProviderInfo[];
+  provider_presets: ProviderPreset[];
+  offline: boolean;
+  api_version: number;
+  event_seq: number;
+  damaged_sessions: string[];
+}
+
+/** One file a turn changed (Changes panel, spec 05 §7). */
+export interface ChangedFile {
+  root: 'files' | 'linked';
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  undone?: boolean;
+  diff?: string | null;
+  binary?: boolean;
+}
+
+export interface CheckpointTurn {
+  turn_id: string;
+  at: string;
+  files: ChangedFile[];
+}
+
+export interface TreeEntry {
+  name: string;
+  kind: 'dir' | 'file';
+  size: number;
+  changed: boolean;
+}
+
+export interface TaskItem {
+  id: string;
+  text: string;
+  status: 'pending' | 'in_progress' | 'done' | 'dropped';
+}
+
+export interface TaskList {
+  items: TaskItem[];
+  updated_by?: string;
+  updated_at?: string;
+}
+
+/** A session search result: the sidebar row plus where the words were found. */
+export interface SearchHit extends SessionSummary {
+  hits: { message_id: string; snippet: string }[];
+}
+
+/** A cloud provider as the API shows it: config plus `has_key`, never the key. */
+export interface ProviderInfo {
+  id: string;
+  kind: string;
+  label: string;
+  base_url: string;
+  default_headers?: Record<string, string>;
+  has_key?: boolean;
+}
+
+export interface ProviderPreset {
+  kind: string;
+  label: string;
+  id: string;
+  base_url: string;
+}
+
+export interface MentionItem {
+  label: string;
+  kind: 'inline' | 'pointer' | 'image' | 'memory' | 'linked';
+  meta?: string;
+}
+
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: {
+        minimize: () => void;
+        toggle_maximize: () => void;
+        start_drag: () => void;
+        close: () => void;
+      };
+    };
+  }
+}

@@ -1,0 +1,852 @@
+//! The chat turn (spec 05 §1): engine wake, round loop with fresh permission
+//! checks, tool execution, and persistence as `messages.jsonl` records.
+//! Generation safety (spec 04 §4): resolved budgets, the thinking-budget
+//! watchdog, the loop guard, the output cap and repeated-tool-call blocking.
+
+use super::history::history_to_wire;
+use super::subagent;
+use super::mentions::resolve_mentions;
+use super::stream::{compute_telemetry, stream_llm_once, StreamEnd, StreamGuard};
+use super::EmitFn;
+use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
+use crate::inference::engine::{EngineState, LlamaEngine};
+use crate::inference::generation::{anti_repeat, apply_to_payload, resolve, ResolveInput, Resolved};
+use crate::inference::providers::{endpoint_for, Endpoint, ProviderError};
+use crate::platform::credentials::CredentialStore;
+use crate::library::checkpoints;
+use crate::library::ids::new_ulid;
+use crate::library::workspace;
+use crate::library::schema::{GenerationMode, ModelRef};
+use crate::library::{
+    append_message, get_meta, read_messages, save_meta, truncate_messages, utc_now_iso,
+    AssistantMessage, LoopInfo, MessageRecord, Round, SessionLocks, SessionMeta, StopReason,
+    ToolCallRecord, ToolStatus, UserMessage,
+};
+use crate::permissions::{effective_permission, ExecutionController, PermissionLevel};
+use crate::platform::paths::RuntimePaths;
+use crate::profile::config::{get_model_by_id, load_config, ModelProfile};
+use crate::profile::families::load_families;
+use crate::tools::{build_approval_preview, dispatch_tool, find_tool_def, get_active_schemas};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Same tool with the same arguments this many times in one turn is a loop;
+/// the next identical call is blocked (spec 04 §4.4 item 3).
+const MAX_IDENTICAL_TOOL_CALLS: usize = 3;
+/// Extra thinking tokens allowed past the engine-enforced budget before
+/// Orchid steps in (the engine also writes its budget message).
+const THINK_WATCHDOG_SLACK: u32 = 96;
+
+/// What a turn does with the conversation (spec 06 §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnMode {
+    /// A new user message.
+    #[default]
+    Normal,
+    /// Continue the last assistant message after a `max_tokens` or
+    /// `thinking_budget` stop. No user message is added.
+    Continue,
+    /// Drop the last assistant message and answer the same user message
+    /// again with stronger anti-repetition (after a `loop_guard` stop).
+    RetryAntiRepeat,
+}
+
+/// Everything a turn needs, shared by its helpers.
+pub struct TurnCtx<'a> {
+    pub paths: &'a RuntimePaths,
+    pub engine: &'a LlamaEngine,
+    pub ctrl: &'a ExecutionController,
+    pub locks: &'a SessionLocks,
+    pub requests: &'a RequestLog,
+    pub creds: &'a CredentialStore,
+    pub session_id: &'a str,
+    pub turn_id: String,
+    pub mode: TurnMode,
+    /// Claimed by the API with `ExecutionController::start_turn`.
+    pub stop: CancellationToken,
+    pub emit: EmitFn,
+}
+
+impl TurnCtx<'_> {
+    pub(super) async fn send(&self, event: &str, data: Value) {
+        (self.emit)(event.to_string(), data).await;
+    }
+
+    /// End a turn that failed before producing a message.
+    async fn fail(&self, err: impl Into<ProviderError>) {
+        let err = err.into();
+        self.send(
+            "turn.finished",
+            json!({ "stop_reason": StopReason::Error, "message_id": null, "error": err.message, "error_code": err.code }),
+        )
+        .await;
+        self.ctrl.end_turn(self.session_id);
+    }
+
+    /// Run `f` on the session's metadata under its lock, unless deleted.
+    async fn with_meta(&self, f: impl FnOnce(&mut SessionMeta)) {
+        let lock = self.locks.lock_for(self.session_id);
+        let _g = lock.lock().await;
+        if self.locks.is_deleted(self.session_id) {
+            return;
+        }
+        if let Ok(mut m) = get_meta(self.paths, self.session_id) {
+            f(&mut m);
+            let _ = save_meta(self.paths, &mut m);
+        }
+    }
+
+    async fn append(&self, record: &MessageRecord) -> Result<(), String> {
+        let lock = self.locks.lock_for(self.session_id);
+        let _g = lock.lock().await;
+        if self.locks.is_deleted(self.session_id) {
+            return Err("Session was deleted".to_string());
+        }
+        append_message(self.paths, self.session_id, record).map_err(|e| e.to_string())
+    }
+
+    async fn notice(&self, code: &str, message: &str, action: Option<&str>) {
+        self.send("turn.notice", json!({ "level": "warn", "code": code, "message": message, "action": action })).await;
+    }
+}
+
+/// Resolve the model profile for a session (its own, else the default).
+fn session_model(paths: &RuntimePaths, meta: &SessionMeta, default_id: &str) -> Result<ModelProfile, String> {
+    let model_id = if meta.model.model_id.is_empty() {
+        default_id
+    } else {
+        &meta.model.model_id
+    };
+    if model_id.is_empty() {
+        return Err("No model selected. Open Settings -> Models & Engine to add a GGUF model.".into());
+    }
+    match get_model_by_id(paths, model_id) {
+        Ok(Some(m)) => Ok(m),
+        Ok(None) => Err(format!("Model '{model_id}' not found in models.json.")),
+        Err(e) => Err(format!("models.json error: {e}")),
+    }
+}
+
+/// Rough prompt size in tokens (≈ 3 chars per token), only to keep
+/// `max_tokens` inside the context window.
+fn estimate_tokens(wire: &[Value]) -> u32 {
+    let chars: usize = wire.iter().map(|m| m.to_string().len()).sum();
+    (chars / 3) as u32
+}
+
+fn resolved_json(r: &Resolved, mode: TurnMode) -> Value {
+    json!({
+        "samplers": r.samplers,
+        "max_tokens": r.max_tokens,
+        "thinking_budget": r.thinking_budget,
+        "loop_guard": r.loop_guard,
+        "mode": format!("{mode:?}"),
+    })
+}
+
+fn outcome_name(end: &StreamEnd) -> &'static str {
+    match end {
+        StreamEnd::Done => "done",
+        StreamEnd::Length => "length",
+        StreamEnd::Loop { .. } => "loop_guard",
+        StreamEnd::ThinkingBudget => "thinking_budget",
+    }
+}
+
+/// The last turn's assistant message must be the last record (Continue and
+/// Retry act on it).
+fn last_assistant(records: &[MessageRecord]) -> Option<&AssistantMessage> {
+    match records.last() {
+        Some(MessageRecord::Assistant(a)) => Some(a),
+        _ => None,
+    }
+}
+
+pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[String]) {
+    let paths = ctx.paths;
+    let cfg = match load_config(paths) {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(format!("Config error: {e}")).await,
+    };
+    let meta = match get_meta(paths, ctx.session_id) {
+        Ok(m) => m,
+        Err(e) => return ctx.fail(format!("Session error: {e}")).await,
+    };
+    let model = match session_model(paths, &meta, &cfg.default_model_id) {
+        Ok(m) => m,
+        Err(e) => return ctx.fail(e).await,
+    };
+    let ctx_len = if meta.model.ctx > 0 { meta.model.ctx } else { model.default_ctx };
+    let ep = match endpoint_for(paths, &cfg, ctx.creds, &model) {
+        Ok(ep) => ep,
+        Err(e) => return ctx.fail(e).await,
+    };
+
+    // Continue / Retry act on the last assistant message: check before
+    // touching the engine.
+    let mut continues: Option<String> = None;
+    if ctx.mode != TurnMode::Normal {
+        let records = read_messages(paths, ctx.session_id).unwrap_or_default();
+        let Some(last) = last_assistant(&records) else {
+            return ctx.fail("Nothing to continue or retry: the last message is not an answer.".to_string()).await;
+        };
+        if ctx.mode == TurnMode::Continue {
+            continues = Some(last.id.clone());
+        } else {
+            let keep = records.len() - 1;
+            let lock = ctx.locks.lock_for(ctx.session_id);
+            let _g = lock.lock().await;
+            if let Err(e) = truncate_messages(paths, ctx.session_id, keep) {
+                return ctx.fail(format!("Could not drop the looping answer: {e}")).await;
+            }
+        }
+    }
+
+    let stop = ctx.stop.clone();
+    let turn_id = ctx.turn_id.clone();
+    let mut rounds: Vec<Round> = Vec::new();
+    let mut telemetry = Value::Null;
+    let mut stop_reason = StopReason::Done;
+    let mut user_saved = ctx.mode != TurnMode::Normal;
+
+    let result: Result<(), ProviderError> = async {
+        // 1. Engine (local models only): wake or reload as needed.
+        let mut vision_on = meta.model.vision;
+        let mut load_ms: Option<u64> = None;
+        let st = ctx.engine.status();
+        if ep.local && (st.state != EngineState::Ready
+            || !ctx.engine.proc_alive()
+            || st.model_id.as_deref() != Some(model.id.as_str())
+            || st.ctx != ctx_len
+            || st.vision != vision_on)
+        {
+            ctx.send("engine.status", json!({ "state": "loading", "model_id": model.id, "message": format!("Loading {}...", model.label) })).await;
+            let t0 = Instant::now();
+            if let Err(err) = ctx.engine.ensure_loaded(paths, &model.id, ctx_len, vision_on, Some(&stop)).await {
+                if stop.is_cancelled() {
+                    let _ = ctx.engine.unload().await;
+                }
+                return Err(err.into());
+            }
+            load_ms = Some(t0.elapsed().as_millis() as u64);
+            ctx.send("engine.status", json!(ctx.engine.status())).await;
+        }
+        if ep.local && vision_on && !ctx.engine.status().vision {
+            vision_on = false;
+            ctx.with_meta(|m| m.model.vision = false).await;
+            ctx.notice("vision_unavailable", "Vision unavailable: configure a projector for this model.", None).await;
+        }
+
+        // 2. Persist the user message (new turns only), then rebuild the
+        // wire history from disk.
+        if ctx.mode == TurnMode::Normal {
+            let (_, _, notices) = resolve_mentions(paths, ctx.session_id, mentions, vision_on);
+            for n in notices {
+                ctx.notice("mention", &n, None).await;
+            }
+            ctx.append(&MessageRecord::User(UserMessage {
+                id: new_ulid(),
+                at: utc_now_iso(),
+                text: user_text.trim().to_string(),
+                mentions: mentions.to_vec(),
+            }))
+            .await?;
+            user_saved = true;
+        }
+
+        let meta = get_meta(paths, ctx.session_id).map_err(|e| e.to_string())?;
+        let records = read_messages(paths, ctx.session_id).map_err(|e| e.to_string())?;
+        let mut wire = history_to_wire(paths, &meta, &records, vision_on);
+
+        let families = load_families(paths);
+        let custom = match (&meta.generation.mode, &meta.generation.custom) {
+            (GenerationMode::Custom, Some(c)) => Some(c),
+            _ => None,
+        };
+        let mut resolved = resolve(ResolveInput {
+            families: &families,
+            model: &model,
+            effort: meta.model.effort,
+            custom,
+            ctx_len,
+            // Clamped to the context left before every round (below).
+            prompt_tokens_estimate: 0,
+        });
+        let max_tokens_cap = resolved.max_tokens;
+        // Context used so far: the last round's prompt + completion tokens
+        // from the server, plus what was appended since (estimated).
+        let mut ctx_used: Option<u32> = None;
+        let mut added_since: Vec<Value> = Vec::new();
+        let mut nudges = 0usize;
+        if ctx.mode == TurnMode::RetryAntiRepeat {
+            resolved.samplers = anti_repeat(resolved.samplers);
+        }
+        // Continue: an answer cut inside its reasoning resumes as the answer.
+        if ctx.mode == TurnMode::Continue {
+            if let Some(last_round) = last_assistant(&records).and_then(|a| a.rounds.last()) {
+                if last_round.content.trim().is_empty() && !last_round.thinking.trim().is_empty() {
+                    wire.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, last_round.thinking.trim(), resolved.think_close) }));
+                }
+            }
+        }
+        // Cloud providers enforce their own budget; the watchdog guards the
+        // local engine only.
+        let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| {
+            if cfg.thinking_budget_field.is_empty() { b } else { b + THINK_WATCHDOG_SLACK.max(b / 4) }
+        });
+        let http = reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
+        let mut identical_calls: HashMap<String, usize> = HashMap::new();
+
+        // 3. Round loop. The final allowed round runs without tools so the
+        // model can say where it stopped (spec 05 §1).
+        let max_rounds = cfg.limits.max_tool_rounds.max(1);
+        for round_idx in 0..=max_rounds {
+            if stop.is_cancelled() {
+                break;
+            }
+            let tools_allowed = round_idx < max_rounds;
+            // Plan mode keeps the same list: templates render tools into the
+            // prompt prefix, and changing it re-reads the whole prompt. A
+            // locked tool called anyway is refused in authorize_tool.
+            let active_tools = if tools_allowed {
+                get_meta(paths, ctx.session_id)
+                    .map(|m| get_active_schemas(&m.permissions, false))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            // Context per round (05 §1 item 6).
+            let used = match ctx_used {
+                Some(u) => u + estimate_tokens(&added_since),
+                None => estimate_tokens(&wire),
+            };
+            let room = ctx_len.saturating_sub(used).saturating_sub(256);
+            if ctx_used.is_some() && room < cfg.limits.min_answer_tokens {
+                stop_reason = StopReason::ContextFull;
+                ctx.notice("context_full", "The context is full. Compact the chat to keep going.", Some("compact_continue")).await;
+                break;
+            }
+            resolved.max_tokens = max_tokens_cap.min(room.max(256)).max(1);
+
+            let mut payload = Map::new();
+            payload.insert("model".into(), json!(ep.model_name));
+            payload.insert("messages".into(), Value::Array(wire.clone()));
+            payload.insert("stream".into(), json!(true));
+            payload.insert("stream_options".into(), json!({ "include_usage": true }));
+            apply_to_payload(&resolved, &mut payload, ep.local, ctx_len, &cfg.thinking_budget_field);
+            if ep.local {
+                for (k, v) in &cfg.local_request_extra {
+                    payload.insert(k.clone(), v.clone());
+                }
+            }
+            if !active_tools.is_empty() {
+                payload.insert("tools".into(), Value::Array(active_tools));
+                payload.insert("tool_choice".into(), json!("auto"));
+            }
+
+            rounds.push(Round::default());
+            let round = rounds.last_mut().expect("just pushed");
+            ctx.send("turn.round_started", json!({ "round": round_idx, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
+
+            let mut payload = Value::Object(payload);
+            let mut guard = StreamGuard::new(resolved.loop_guard, think_limit);
+            let mut res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard).await;
+            log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard, load_ms.take());
+
+            // Reasoning past its budget: close it with a prefill and ask for
+            // the answer, once (spec 04 §4.3).
+            if matches!(res.as_ref().map(|r| &r.end), Ok(StreamEnd::ThinkingBudget)) && !stop.is_cancelled() {
+                ctx.send("turn.notice", json!({ "level": "info", "code": "thinking_budget", "message": "Thinking budget reached: asking for the answer now." })).await;
+                let mut msgs = payload["messages"].as_array().cloned().unwrap_or_default();
+                msgs.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, round.thinking.trim(), resolved.think_close) }));
+                payload["messages"] = Value::Array(msgs);
+                let mut guard2 = StreamGuard::new(resolved.loop_guard, Some(THINK_WATCHDOG_SLACK));
+                res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
+                log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard2, None);
+            }
+            let res = res?;
+
+            // A stray `</think>` in the text (no opening tag this round) means
+            // the model reasoned in plain text first: move that part to thinking.
+            if let Some(pos) = round.content.find("</think>") {
+                if !round.content[..pos].contains("<think>") {
+                    let before = round.content[..pos].trim().to_string();
+                    let after = round.content[pos + "</think>".len()..].trim_start().to_string();
+                    if after.trim().is_empty() {
+                        round.content = before;
+                    } else {
+                        if !before.is_empty() {
+                            if !round.thinking.is_empty() {
+                                round.thinking.push_str("\n\n");
+                            }
+                            round.thinking.push_str(&before);
+                        }
+                        round.content = after;
+                    }
+                }
+            }
+            if res.usage.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+                telemetry = compute_telemetry(&res.usage, res.elapsed, &model.id);
+                // The stream keeps `{ usage, timings }` side by side.
+                let p = res.usage["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+                let c = res.usage["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                if p > 0 {
+                    ctx_used = Some((p + c) as u32);
+                    added_since.clear();
+                }
+            }
+
+            match &res.end {
+                StreamEnd::Loop { channel, hit } => {
+                    round.loop_guard = Some(LoopInfo { channel: channel.to_string(), sample: hit.sample.clone(), repeats: hit.repeats });
+                    stop_reason = StopReason::LoopGuard;
+                    ctx.notice("loop_guard", "The model was repeating itself, so Orchid stopped it.", Some("retry_anti_repeat")).await;
+                    break;
+                }
+                StreamEnd::Length => {
+                    stop_reason = StopReason::MaxTokens;
+                    ctx.notice("max_tokens", "The answer reached its length limit.", Some("continue")).await;
+                    break;
+                }
+                StreamEnd::ThinkingBudget => {
+                    stop_reason = StopReason::ThinkingBudget;
+                    ctx.notice("thinking_budget", "The model kept thinking past its budget.", Some("continue")).await;
+                    break;
+                }
+                StreamEnd::Done => {}
+            }
+
+            // Some templates (seen with Qwen3.5 after a tool round) let the
+            // model answer without closing its think block, so the server
+            // files the whole answer as reasoning. Show it as the answer
+            // rather than an empty reply.
+            if res.tool_calls.is_empty()
+                && !stop.is_cancelled()
+                && round.content.trim().is_empty()
+                && !round.thinking.trim().is_empty()
+            {
+                round.content = std::mem::take(&mut round.thinking);
+                ctx.send("turn.delta", json!({ "round": round_idx, "channel": "content", "text": round.content })).await;
+            }
+            // Open tasks: a text-only round mid-work gets one nudge (05 §1 item 8).
+            if res.tool_calls.is_empty() && !stop.is_cancelled() && tools_allowed && nudges < cfg.limits.open_tasks_nudges {
+                let open: Vec<String> = crate::library::tasks::read_tasks(paths, ctx.session_id)
+                    .items
+                    .iter()
+                    .filter(|t| t.status == "in_progress" || t.status == "pending")
+                    .map(|t| format!("\"{}\"", t.text))
+                    .collect();
+                if !open.is_empty() {
+                    nudges += 1;
+                    let nudge = crate::profile::defaults::text("prompts/continue-open-tasks.md").trim().replace("{open}", &open.join(", "));
+                    let said = json!({ "role": "assistant", "content": round.content });
+                    let asked = json!({ "role": "user", "content": nudge });
+                    wire.push(said.clone());
+                    wire.push(asked.clone());
+                    added_since.push(said);
+                    added_since.push(asked);
+                    ctx.send("turn.notice", json!({ "level": "info", "code": "open_tasks", "message": "Tasks were still open, so Orchid asked the model to keep going." })).await;
+                    continue;
+                }
+            }
+            if res.tool_calls.is_empty() || stop.is_cancelled() {
+                if !tools_allowed {
+                    stop_reason = StopReason::MaxRounds;
+                }
+                break;
+            }
+
+            let call_msg = json!({ "role": "assistant", "content": round.content, "tool_calls": res.tool_calls });
+            added_since.push(call_msg.clone());
+            wire.push(call_msg);
+            // Authorize every call in order; ordinary tools run right away,
+            // delegations run after (cloud ones in parallel, 05 §13).
+            let mut slots: Vec<Option<ToolCallRecord>> = vec![None; res.tool_calls.len()];
+            let mut delegations: Vec<(usize, ToolCallRecord, subagent::Plan)> = Vec::new();
+            for (i, tc) in res.tool_calls.iter().enumerate() {
+                if stop.is_cancelled() {
+                    break;
+                }
+                let key = format!(
+                    "{}\u{0}{}",
+                    tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or(""),
+                    canonical_args(tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}")),
+                );
+                let seen = identical_calls.entry(key).or_insert(0);
+                *seen += 1;
+                if *seen > MAX_IDENTICAL_TOOL_CALLS {
+                    slots[i] = Some(blocked_repeat(&ctx, tc, round_idx).await);
+                    continue;
+                }
+                let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+                let force_ask = name == "delegate" && subagent::needs_cloud_confirmation(&ctx, tc);
+                match authorize_tool(&ctx, tc, round_idx, &stop, force_ask).await {
+                    Authorized::Finished(rec) => slots[i] = Some(rec),
+                    Authorized::Ready(mut rec, def) => match def.name {
+                        "list_models" => {
+                            rec.output = subagent::list_models_output(&ctx, &model, &ep);
+                            rec.status = ToolStatus::Done;
+                            slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
+                        }
+                        "delegate" => match subagent::plan(&ctx, &model, &ep, &rec.args) {
+                            Ok(plan) => {
+                                if force_ask {
+                                    subagent::remember_cloud_confirmation(&ctx, &plan).await;
+                                }
+                                delegations.push((i, rec, plan));
+                            }
+                            Err(e) => {
+                                rec.status = ToolStatus::Error;
+                                rec.output = e;
+                                slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
+                            }
+                        },
+                        _ => slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await),
+                    },
+                }
+            }
+            for (i, rec) in subagent::run_all(&ctx, &model, round_idx, delegations).await {
+                slots[i] = Some(rec);
+            }
+            let images = view_images(paths, ctx.session_id, slots.iter_mut().flatten(), !ep.local || vision_on);
+            for rec in slots.into_iter().flatten() {
+                let tool_msg = json!({ "role": "tool", "tool_call_id": rec.call_id, "content": rec.output });
+                added_since.push(tool_msg.clone());
+                wire.push(tool_msg);
+                rounds[round_idx].tool_calls.push(rec);
+            }
+            if !images.is_empty() {
+                wire.push(json!({ "role": "user", "content": images }));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let cancelled = stop.is_cancelled();
+    // A user stop is a stop reason, not an error (spec 03 §5).
+    let error = match &result {
+        _ if cancelled => {
+            stop_reason = StopReason::User;
+            None
+        }
+        Err(e) => {
+            stop_reason = StopReason::Error;
+            Some(e.clone())
+        }
+        Ok(()) => None,
+    };
+    let error_code = error.as_ref().map(|e| e.code);
+    let error = error.map(|e| e.message);
+
+    // Fold this turn's file changes into its checkpoint and apply retention.
+    let roots = checkpoints::roots_for(paths, ctx.session_id);
+    let changes = checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &workspace_ignored(paths, ctx.session_id)).unwrap_or_default();
+    let _ = checkpoints::prune(paths, ctx.session_id, cfg.limits.checkpoint_max_age_days, cfg.limits.checkpoint_max_mb.saturating_mul(1024 * 1024));
+
+    let changed: Vec<Value> = changes.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect();
+    let mut finished = json!({ "stop_reason": stop_reason, "message_id": null, "error": error, "error_code": error_code, "changes": changed });
+    // Saved even when it failed with no output, so the error survives a
+    // reload; history rebuild skips that pair (05 §1 item 7).
+    if user_saved {
+        // A failure before any output is stored with no rounds (03 §5).
+        if rounds.iter().all(|r| r.content.is_empty() && r.thinking.is_empty() && r.tool_calls.is_empty()) && error.is_some() {
+            rounds.clear();
+        }
+        let record = AssistantMessage {
+            id: new_ulid(),
+            at: utc_now_iso(),
+            turn_id,
+            model: ModelRef { provider: model.provider.clone(), model_id: model.id.clone() },
+            rounds,
+            stop_reason,
+            error: error.clone(),
+            error_code: error_code.map(str::to_string),
+            telemetry: if telemetry.is_null() { json!({}) } else { telemetry.clone() },
+            migrated: false,
+            continues,
+        };
+        if let Some(tot) = telemetry.get("total_ctx").and_then(|v| v.as_u64()) {
+            ctx.with_meta(|m| m.usage.context_tokens = tot).await;
+        }
+        if !telemetry.is_null() {
+            let used = get_meta(paths, ctx.session_id).map(|m| m.usage.context_tokens).unwrap_or(0);
+            let mut usage = telemetry.clone();
+            usage["context_tokens"] = json!(used);
+            ctx.send("turn.usage", usage).await;
+        }
+        if ctx.append(&MessageRecord::Assistant(record.clone())).await.is_ok() {
+            finished["message_id"] = json!(record.id);
+        }
+        finished["message"] = json!(MessageRecord::Assistant(record));
+    }
+    ctx.ctrl.end_turn(ctx.session_id);
+    ctx.send("turn.finished", finished).await;
+}
+
+/// Snapshot what a tool may change before it runs (spec 05 §7). Returns
+/// whether a checkpoint covers this call.
+fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
+    let roots = checkpoints::roots_for(ctx.paths, ctx.session_id);
+    // Every path the tool may change is snapshotted first (05 §7).
+    let snap = |rel: &str| -> bool {
+        let Ok(meta) = get_meta(ctx.paths, ctx.session_id) else { return false };
+        let Ok(w) = workspace::resolve(ctx.paths, &meta, rel, false) else { return false };
+        let Some((root, dir)) = roots.iter().find(|(n, _)| n == w.root) else { return false };
+        checkpoints::snapshot_file(ctx.paths, ctx.session_id, &ctx.turn_id, root, dir, &w.abs).is_ok()
+    };
+    let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match name {
+        "write_file" | "edit_file" | "delete_file" => snap(&arg("path")),
+        "move_file" => {
+            let a = snap(&arg("from"));
+            snap(&arg("to")) && a
+        }
+        "copy_file" => snap(&arg("to")),
+        "run_python" | "run_command" => {
+            checkpoints::snapshot_tree(ctx.paths, ctx.session_id, &ctx.turn_id, &roots, &workspace_ignored(ctx.paths, ctx.session_id)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// view_image (05 §7): the pixels go to the next round as a user message
+/// (tool messages can't carry images on most APIs) and are never stored.
+/// `can_see`: a cloud model, or a local one with Vision on.
+pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl Iterator<Item = &'a mut ToolCallRecord>, can_see: bool) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    for rec in recs {
+        if rec.name != "view_image" || rec.status != ToolStatus::Done {
+            continue;
+        }
+        if !can_see {
+            rec.status = ToolStatus::Error;
+            rec.output = "Vision is off for this chat, so the model can't see images. The user can turn it on with /vision.".into();
+            continue;
+        }
+        let rel = rec.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match crate::tools::files::check_view_image(paths, session_id, &rel)
+            .and_then(|(shown, abs, mime)| std::fs::read(&abs).map(|b| (shown, b, mime)).map_err(|e| e.to_string()))
+        {
+            Ok((shown, bytes, mime)) => {
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                parts.push(json!({ "type": "text", "text": format!("Image {shown}:") }));
+                parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }));
+            }
+            Err(e) => {
+                rec.status = ToolStatus::Error;
+                rec.output = e;
+            }
+        }
+    }
+    parts
+}
+
+/// `.gitignore` exclusions per root: the linked folder's rules; `files/`
+/// has none.
+fn workspace_ignored(paths: &RuntimePaths, session_id: &str) -> impl Fn(&str, &str) -> bool {
+    let linked = get_meta(paths, session_id).ok().as_ref().and_then(workspace::linked_dir).map(|d| workspace::GitIgnore::load(&d));
+    move |root: &str, rel: &str| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, false))
+}
+
+/// Arguments as compact JSON with sorted keys, so `{"a":1,"b":2}` and
+/// `{ "b": 2, "a": 1 }` count as the same call.
+fn canonical_args(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+/// The 4th identical call in a turn: not run, and the model is told why.
+async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> ToolCallRecord {
+    let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+    let rec = ToolCallRecord {
+        call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
+        name: tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        args: serde_json::from_str(raw_args).unwrap_or_else(|_| json!({})),
+        status: ToolStatus::Blocked,
+        output: format!(
+            "Blocked: this exact call already ran {MAX_IDENTICAL_TOOL_CALLS} times in this turn and its result will not change. Use the earlier results, or try something different."
+        ),
+        exit_code: None,
+        checkpoint: None,
+        artifacts_changed: false,
+        agent_id: None,
+    };
+    ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_request(
+    ctx: &TurnCtx<'_>,
+    ep: &Endpoint,
+    model: &ModelProfile,
+    round_idx: usize,
+    payload: &Value,
+    resolved: &Resolved,
+    res: &Result<super::stream::LlmTurnResult, ProviderError>,
+    guard: &StreamGuard,
+    load_ms: Option<u64>,
+) {
+    let mut latency = Latency { load_ms, first_thinking_ms: guard.first_think_ms, first_answer_ms: guard.first_content_ms, ..Latency::default() };
+    let outcome = match res {
+        Ok(r) => {
+            latency.absorb(&r.usage);
+            outcome_name(&r.end).to_string()
+        }
+        Err(_) if ctx.stop.is_cancelled() => "user".to_string(),
+        Err(e) => format!("{}: {}", e.code, e.message),
+    };
+    ctx.requests.push(
+        ctx.session_id,
+        RequestRecord {
+            at: utc_now_iso(),
+            turn_id: ctx.turn_id.clone(),
+            round: round_idx,
+            provider: ep.provider_id.clone(),
+            model_id: model.id.clone(),
+            payload: payload.clone(),
+            resolved: resolved_json(resolved, ctx.mode),
+            outcome,
+            latency,
+        },
+    );
+}
+
+/// Result of the permission step of a tool call.
+pub(super) enum Authorized {
+    /// Allowed (and approved if needed): run it.
+    Ready(ToolCallRecord, crate::tools::ToolDef),
+    /// Blocked, declined or cancelled: this record is final.
+    Finished(ToolCallRecord),
+}
+
+/// Send the tool's final record to the UI and return it.
+pub(super) async fn finish_tool(ctx: &TurnCtx<'_>, round_idx: usize, rec: ToolCallRecord) -> ToolCallRecord {
+    ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
+    rec
+}
+
+fn group_level(ctx: &TurnCtx<'_>, group: &str) -> PermissionLevel {
+    get_meta(ctx.paths, ctx.session_id)
+        .map(|m| effective_permission(group, &m.permissions, m.plan_mode))
+        .unwrap_or(PermissionLevel::Off)
+}
+
+/// Permission step: fresh level check, and an approval card when the level
+/// is `ask` (or `force_ask`, e.g. a first cloud delegation).
+pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken, force_ask: bool) -> Authorized {
+    let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+    let parsed: Result<Value, String> = if raw_args.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(raw_args).map_err(|e| e.to_string())
+    };
+    let args = parsed.clone().unwrap_or_else(|_| json!({}));
+    let def = find_tool_def(&name);
+    let group = def.as_ref().map(|d| d.group).unwrap_or("unknown");
+    let mut rec = ToolCallRecord {
+        call_id: call_id.clone(),
+        name: name.clone(),
+        args: args.clone(),
+        status: ToolStatus::Blocked,
+        output: String::new(),
+        exit_code: None,
+        checkpoint: None,
+        artifacts_changed: false,
+        agent_id: None,
+    };
+
+    // Arguments that aren't JSON: say why, so the model can fix the call.
+    if let Err(e) = &parsed {
+        rec.status = ToolStatus::Error;
+        rec.output = format!("The arguments for {name} were not valid JSON ({e}). Call it again with valid JSON arguments.");
+        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+    }
+
+    let level = group_level(ctx, group);
+    let plan_locked = get_meta(ctx.paths, ctx.session_id).map(|m| m.plan_mode).unwrap_or(false)
+        && crate::permissions::PLAN_LOCKED_GROUPS.contains(&group);
+    let Some(def) = def.filter(|_| level != PermissionLevel::Off) else {
+        rec.output = if plan_locked {
+            format!("Plan mode is on, so {name} can't run. Describe this step in the plan instead; it can run after the user leaves Plan mode.")
+        } else {
+            format!("Blocked: tool '{name}' is OFF in current permissions.")
+        };
+        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+    };
+
+    if level == PermissionLevel::Ask || force_ask {
+        let handle = ctx.ctrl.create_approval(ctx.session_id, group);
+        let approval_id = handle.approval_id.clone();
+        ctx.send(
+            "turn.approval_required",
+            json!({
+                "round": round_idx,
+                "approval_id": approval_id,
+                "call_id": call_id,
+                "name": name,
+                "args": args,
+                "preview": build_approval_preview(ctx.paths, ctx.session_id, &name, &args),
+                "is_subprocess": def.is_subprocess,
+            }),
+        )
+        .await;
+        let approved = handle.rx.await.unwrap_or(false);
+        ctx.ctrl.pop_approval(&approval_id);
+        if stop.is_cancelled() {
+            rec.status = ToolStatus::Cancelled;
+            rec.output = "Cancelled by user.".to_string();
+            return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        }
+        if !approved {
+            rec.status = ToolStatus::Declined;
+            rec.output = "The user declined this action. Don't try it again unless they ask.".to_string();
+            return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        }
+    }
+    Authorized::Ready(rec, def)
+}
+
+/// Run an authorized tool: checkpoint, dispatch, record.
+pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def: crate::tools::ToolDef, round_idx: usize, stop: &CancellationToken) -> ToolCallRecord {
+    let (name, args) = (rec.name.clone(), rec.args.clone());
+    if def.is_subprocess {
+        ctx.send("turn.tool_running", json!({ "round": round_idx, "call_id": rec.call_id, "name": name, "args": args, "started_at": utc_now_iso() })).await;
+    }
+    // Re-check after the approval wait: Plan mode or a revoked group wins.
+    let result = if stop.is_cancelled() || group_level(ctx, def.group) == PermissionLevel::Off {
+        json!({ "error": true, "output": "Permission revoked." })
+    } else {
+        if checkpoint_before(ctx, &name, &args) {
+            rec.checkpoint = Some(ctx.turn_id.clone());
+        }
+        dispatch_tool(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl).await
+    };
+    rec.status = if stop.is_cancelled() {
+        ToolStatus::Cancelled
+    } else if result.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ToolStatus::Timeout
+    } else if result.get("error").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Done
+    };
+    rec.output = result.get("output").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if let Some(tasks) = result.get("tasks") {
+        ctx.send("tasks.updated", json!({ "tasks": tasks })).await;
+    }
+    rec.exit_code = result.get("exit_code").and_then(|v| v.as_i64());
+    rec.artifacts_changed = result.get("artifacts_changed").and_then(|v| v.as_bool()).unwrap_or(false);
+    finish_tool(ctx, round_idx, rec).await
+}
+

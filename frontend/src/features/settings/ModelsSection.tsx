@@ -5,7 +5,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, FolderSearch, Plus, Search, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { AppConfig, ModelProfile, ProviderInfo, SamplersConfig } from '../../api/types';
-import { isCloudModel, ModelBadges } from '../composer/ModelList';
+import { fmtCtx, isCloudModel, ModelBadges } from '../composer/ModelList';
+import { FitBadge } from '../composer/FitBadge';
+import { refreshModelFit, useModelFit } from '../../state/modelFit';
 import { btnCls, Field, inputCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
 import { confirmDialog } from '../../ui/dialog';
 
@@ -73,6 +75,8 @@ export function ModelsSection({
   const [query, setQuery] = useState('');
   const [advanced, setAdvanced] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [benching, setBenching] = useState<string | null>(null);
+  const fitReport = useModelFit();
   useEffect(() => setDraft(models), [models]);
 
   const current = draft.find((m) => m.id === selected) || null;
@@ -102,6 +106,7 @@ export function ModelsSection({
     try {
       const r = await api.saveModels(draft);
       onModelsSaved(r.models);
+      void refreshModelFit();
       onToast('Saved models.json');
     } catch (e) {
       onToast(String(e));
@@ -221,6 +226,75 @@ export function ModelsSection({
                   </Field>
                 )}
               </div>
+
+              {!isCloudModel(current) && (() => {
+                const f = fitReport?.models.find((x) => x.id === current.id);
+                const saved = models.find((m) => m.id === current.id);
+                const h = f?.header;
+                const gb = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
+                const suggest = f?.estimate.suggest_cpu_moe;
+                const b = saved?.benchmark;
+                return (
+                  <div data-testid="model-fit" className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 space-y-1.5 text-xs">
+                    {h ? (
+                      <div className="font-mono text-[11px] text-obsidian-muted">
+                        {h.architecture} · {h.layers} layers
+                        {h.experts > 0 ? ` · ${h.experts_used} of ${h.experts} experts` : ''}
+                        {h.native_ctx ? ` · native ${fmtCtx(h.native_ctx)} context` : ''} · {gb(h.weights_mb)}
+                        {h.shards > 1 ? ` in ${h.shards} files` : ''}
+                      </div>
+                    ) : f?.damaged ? (
+                      <div className="text-[11.5px] text-orchid-crimson">The model file can't be read (damaged?): {f.damaged}</div>
+                    ) : null}
+                    {f && (
+                      <div className="flex items-start gap-2">
+                        <FitBadge badge={f.estimate.badge} reason={f.estimate.reason} />
+                        <span className="text-[11.5px] text-obsidian-muted">
+                          About: {f.estimate.reason}
+                          {f.estimate.kv_mb ? ` · KV cache ${gb(f.estimate.kv_mb)} at ${fmtCtx(f.ctx)}` : ''}
+                          {dirty ? ' (save to update)' : ''}
+                        </span>
+                      </div>
+                    )}
+                    {suggest !== undefined && current.type === 'moe' && suggest !== current.default_cpu_moe && (
+                      <div className="flex items-center gap-2 text-[11.5px] text-obsidian-muted">
+                        Suggested Experts on CPU: <span className="font-mono text-obsidian-text">{suggest}</span>
+                        <button type="button" className={btnCls} onClick={() => update({ default_cpu_moe: suggest })}>
+                          Use
+                        </button>
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        className={btnCls}
+                        disabled={benching !== null || dirty}
+                        title={dirty ? 'Save first' : 'Loads the model and measures tokens per second on a short fixed prompt'}
+                        onClick={async () => {
+                          setBenching(current.id);
+                          try {
+                            const r = await api.benchmarkModel(current.id);
+                            onModelsSaved(models.map((m) => (m.id === current.id ? { ...m, benchmark: r } : m)));
+                            onToast(`${current.label}: ${r.gen_tps.toFixed(1)} tok/s`);
+                          } catch (e) {
+                            onToast(String(e instanceof Error ? e.message : e));
+                          } finally {
+                            setBenching(null);
+                          }
+                        }}
+                      >
+                        {benching === current.id ? 'Benchmarking…' : 'Benchmark'}
+                      </button>
+                      {b && (
+                        <span data-testid="benchmark-result" className="font-mono text-[11px] text-obsidian-muted">
+                          {b.gen_tps.toFixed(1)} tok/s · prompt {b.prompt_tps.toFixed(0)} tok/s · {b.placement || '?'}
+                          {b.device ? ` · ${b.device}` : ''} · {fmtCtx(b.ctx)} · {b.at.slice(0, 10)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {!isCloudModel(current) && (
                 <div className="space-y-3">

@@ -5,6 +5,7 @@ mod auth;
 mod checkpoint_routes;
 mod engine_routes;
 mod file_routes;
+mod fit_routes;
 mod profile_routes;
 mod provider_routes;
 mod session_routes;
@@ -167,6 +168,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/config/agent", get(get_agent_cfg_ep))
         .route("/models", get(get_models_ep).put(put_models_ep))
         .route("/models/scan", post(scan_models_ep))
+        .route("/models/fit", get(fit_routes::models_fit_ep))
+        .route("/models/:id/benchmark", post(fit_routes::benchmark_ep))
         .route("/profile/instructions", get(get_instructions_ep).put(put_instructions_ep))
         .route("/profile/about-me", get(get_about_me_ep).put(put_about_me_ep))
         .route("/presets/:name", get(get_preset_ep).put(put_preset_ep))

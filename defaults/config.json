@@ -76,7 +76,14 @@
     "max_parallel_subagents": 3,
     "subagent_max_rounds": 6,
     "subagent_timeout_s": 600,
-    "queue_max_per_chat": 5
+    "queue_max_per_chat": 5,
+    "gguf_header_max_mb": 64,
+    "gguf_max_entries": 100000
+  },
+  "fit_estimate": {
+    "overhead_mb": 600,
+    "margin_mb": 1024,
+    "benchmark_tokens": 128
   },
   "guards": {
     "loop_guard": true,

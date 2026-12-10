@@ -13,7 +13,9 @@ import type {
   SessionDetail,
   SessionFileInfo,
   SessionSummary,
+  FitReport,
   LocalServer,
+  ModelBenchmark,
   ProviderInfo,
   ProviderPreset,
   ChangedFile,
@@ -143,6 +145,8 @@ export const api = {
       `/api/providers/${encodeURIComponent(id)}/models`,
       post({ remote_models: remoteModels, contexts })
     ),
+  modelsFit: () => req<FitReport>('/api/models/fit'),
+  benchmarkModel: (id: string) => req<ModelBenchmark>(`/api/models/${encodeURIComponent(id)}/benchmark`, post()),
   scanModels: (directory: string) => req<{ models: ModelProfile[] }>('/api/models/scan', post({ directory })),
 
   getInstructions: () => req<{ content: string }>('/api/profile/instructions'),

@@ -1748,3 +1748,50 @@ async fn test_failed_load_says_why_and_fixes_apply() {
     assert_eq!(cfg().engine_device, "cpu");
     assert_eq!(fix("format_disk").await.status(), 400);
 }
+
+/// Phase 7.9 gate (04-inference §3.3, §3.5): `/models/fit` reports the file's
+/// facts and a badge; the benchmark is refused during a turn and for cloud
+/// models, and saved on success.
+#[tokio::test]
+async fn test_models_fit_and_benchmark() {
+    use common::gguf_writer::{model, V};
+    let h = H::new().await;
+    std::fs::write(h.paths.home.join("m.gguf"), model("toy", 4, 1 << 20, 0, vec![("tokenizer.chat_template", V::Str("x".into()))])).unwrap();
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "cl-a".into(), label: "Cloud A".into(), provider: "cl".into(), remote_model: Some("a".into()), ..ModelProfile::default() });
+    reg.models.push(ModelProfile { id: "bad".into(), label: "Bad".into(), gguf_path: "mm.gguf".into(), ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+
+    let v = h.get("/models/fit").await;
+    let models = v["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "local models only: {v}");
+    let m = models.iter().find(|x| x["id"] == "m").unwrap();
+    assert_eq!(m["header"]["architecture"], "toy");
+    assert_eq!(m["header"]["layers"], 4);
+    assert_eq!(m["estimate"]["badge"], "fits", "{v}");
+    assert_eq!(v["device"]["id"], "Vulkan0");
+    let bad = models.iter().find(|x| x["id"] == "bad").unwrap();
+    assert!(bad["damaged"].is_string());
+    assert_eq!(bad["estimate"]["badge"], "unknown");
+
+    // Cloud: refused. During a turn: refused.
+    assert_eq!(h.post("/models/cl-a/benchmark", json!({})).await.status(), 400);
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let turn = h.send(&sid, "hang", json!([])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let busy = h.post("/models/m/benchmark", json!({})).await.status();
+    h.post(&format!("/turns/{turn}/cancel"), json!({})).await;
+    h.finished(&turn).await;
+    assert_eq!(busy, 409);
+    // The turn may have been cancelled before it reached the mock.
+    h.mock.script.lock().unwrap().clear();
+
+    let r = h.post("/models/m/benchmark", json!({})).await;
+    let st = r.status();
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(b["gen_tps"], 24.5);
+    let saved = orchid::profile::config::load_models(&h.paths).unwrap().models.into_iter().find(|m| m.id == "m").unwrap();
+    assert_eq!(saved.benchmark.unwrap().gen_tps, 24.5);
+}

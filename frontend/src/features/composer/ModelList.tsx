@@ -4,6 +4,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Cloud, Search } from 'lucide-react';
 import type { ModelProfile, ProviderInfo } from '../../api/types';
+import { useModelFit } from '../../state/modelFit';
+import { FitBadge } from './FitBadge';
 
 /** 131072 -> "128K", 1048576 -> "1M". */
 export function fmtCtx(n: number): string {
@@ -94,6 +96,7 @@ export function ModelList({
 }) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
+  const fit = useModelFit();
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => inputRef.current?.focus(), []);
 
@@ -184,7 +187,13 @@ export function ModelList({
                       <span className="text-xs font-medium text-obsidian-text truncate">{m.label}</span>
                       {reason && <span className="font-mono text-[10px] text-orchid-amber shrink-0">{reason}</span>}
                     </div>
-                    <ModelBadges m={m} loaded={m.id === loadedModelId} providers={providers} />
+                    <span className="flex items-center gap-1">
+                      <ModelBadges m={m} loaded={m.id === loadedModelId} providers={providers} />
+                      {(() => {
+                        const f = fit?.models.find((x) => x.id === m.id);
+                        return f && !isCloudModel(m) ? <FitBadge badge={f.estimate.badge} reason={f.estimate.reason} /> : null;
+                      })()}
+                    </span>
                   </button>
                 );
               })}

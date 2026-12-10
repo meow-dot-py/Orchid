@@ -158,6 +158,9 @@ pub struct ModelProfile {
     /// can (04-inference §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_layers: Option<i32>,
+    /// The last quick benchmark (04-inference §3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark: Option<Benchmark>,
     #[serde(default = "default_mmproj_delta")]
     pub mmproj_cpu_moe_delta: i32,
     #[serde(default = "default_kv_quant")]
@@ -198,6 +201,7 @@ impl Default for ModelProfile {
             default_ctx: default_ctx(),
             default_cpu_moe: None,
             gpu_layers: None,
+            benchmark: None,
             mmproj_cpu_moe_delta: default_mmproj_delta(),
             kv_quant: default_kv_quant(),
             supports_thinking: default_supports_thinking(),
@@ -211,6 +215,17 @@ impl Default for ModelProfile {
             loop_guard: None,
         }
     }
+}
+
+/// A quick benchmark's result (04-inference §3.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Benchmark {
+    pub at: String,
+    pub prompt_tps: f64,
+    pub gen_tps: f64,
+    pub placement: Option<String>,
+    pub device: Option<String>,
+    pub ctx: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

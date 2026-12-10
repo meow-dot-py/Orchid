@@ -30,6 +30,10 @@ pub struct Family {
     /// Lowercase substrings of the GGUF file name. Empty = catch-all.
     #[serde(rename = "match")]
     pub match_any: Vec<String>,
+    /// `general.architecture` values of the model file (04-inference §3.2);
+    /// checked before `match`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectures: Vec<String>,
     /// `null` = decide from the top-level `thinking_match` tags.
     pub thinking: Option<bool>,
     #[serde(default)]
@@ -100,6 +104,11 @@ impl Families {
 
     pub fn by_id(&self, id: &str) -> Option<&Family> {
         self.families.iter().find(|f| f.id == id)
+    }
+
+    /// The family listing this model-file architecture, if any.
+    pub fn match_arch(&self, arch: &str) -> Option<&Family> {
+        self.families.iter().find(|f| f.architectures.iter().any(|a| a.eq_ignore_ascii_case(arch)))
     }
 
     /// First family whose `match` substring occurs in `haystack`

@@ -2,7 +2,7 @@ mod models;
 mod scanner;
 
 pub use models::{
-    default_samplers_for_model, get_model_by_id, load_models, save_models, ModelKind, ModelProfile,
+    default_samplers_for_model, get_model_by_id, Benchmark, load_models, save_models, ModelKind, ModelProfile,
     ModelsRegistry, SamplerProfile,
 };
 pub use scanner::scan_models_dir;
@@ -143,6 +143,21 @@ pub struct Limits {
     pub subagent_timeout_s: u64,
     /// Messages that can wait in one chat's queue (spec 07-ui §7).
     pub queue_max_per_chat: usize,
+    /// Reading model file headers (04-inference §3.2): a header past this
+    /// size, or more keys and tensors than this, is treated as damaged.
+    pub gguf_header_max_mb: u64,
+    pub gguf_max_entries: u64,
+}
+
+/// The fit estimate's allowances (04-inference §3.3) and the benchmark length
+/// (§3.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FitEstimate {
+    /// Compute buffers and the like, on the GPU, beyond weights and KV cache.
+    pub overhead_mb: u64,
+    /// Free memory kept on the GPU (llama.cpp's `--fit-target`).
+    pub margin_mb: u64,
+    pub benchmark_tokens: u32,
 }
 
 impl Default for Limits {
@@ -168,6 +183,8 @@ pub struct AppConfig {
     /// Let llama.cpp fit models to memory (`--fit`) when the engine supports
     /// it and the model pins no layers (04-inference §2.2, decision 0033).
     pub engine_fit: bool,
+    /// Fit estimate allowances (04-inference §3.3).
+    pub fit_estimate: FitEstimate,
     /// Backends in order, for ties in `auto`.
     pub engine_preference: Vec<String>,
     pub models_dir: String,

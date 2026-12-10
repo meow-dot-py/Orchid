@@ -112,10 +112,56 @@ fn query_memory_bytes() -> (u64, u64) {
         }
         (0, 0)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo").map(|t| parse_meminfo(&t)).unwrap_or((0, 0))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let run = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let total = run("sysctl", &["-n", "hw.memsize"]).and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        let avail = run("vm_stat", &[]).map(|t| parse_vm_stat(&t)).unwrap_or(0);
+        (total, avail)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         (0, 0)
     }
+}
+
+/// Total and available RAM on this machine, bytes; 0 = unknown (04-inference §3.4).
+pub fn memory_bytes() -> (u64, u64) {
+    query_memory_bytes()
+}
+
+/// `/proc/meminfo`: `MemTotal` and `MemAvailable`, in kB.
+pub fn parse_meminfo(text: &str) -> (u64, u64) {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim_start_matches(':').split_whitespace().next()?.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+    };
+    (field("MemTotal"), field("MemAvailable"))
+}
+
+/// `vm_stat`: free, inactive and speculative pages times the page size.
+pub fn parse_vm_stat(text: &str) -> u64 {
+    let page = text
+        .lines()
+        .next()
+        .and_then(|l| l.split("page size of ").nth(1))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(4096);
+    let pages = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim_start_matches(':').trim().trim_end_matches('.').parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative")) * page
 }
 
 fn query_physical_cores() -> Option<usize> {

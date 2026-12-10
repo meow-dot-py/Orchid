@@ -71,6 +71,8 @@ export interface ModelProfile {
   default_cpu_moe: number | null;
   /** Pins -ngl; empty lets llama.cpp fit the model (04-inference §2.2). */
   gpu_layers?: number | null;
+  /** The last quick benchmark (04-inference §3.5). */
+  benchmark?: ModelBenchmark | null;
   mmproj_cpu_moe_delta: number;
   kv_quant: string | null;
   supports_thinking: boolean;
@@ -121,6 +123,50 @@ export interface EngineStatus {
   placement?: 'fit' | 'layers' | 'cpu' | null;
   /** Why the load failed, with fixes (04-inference §2.3). */
   diagnosis?: EngineDiagnosis | null;
+}
+
+export interface ModelBenchmark {
+  at: string;
+  prompt_tps: number;
+  gen_tps: number;
+  placement: string | null;
+  device: string | null;
+  ctx: number;
+}
+
+/** GET /models/fit (04-inference §3.2–3.3). */
+export type FitBadge = 'fits' | 'partial' | 'cpu' | 'too_large' | 'unknown';
+export interface ModelFit {
+  id: string;
+  ctx: number;
+  header: {
+    architecture: string;
+    name: string | null;
+    layers: number;
+    experts: number;
+    experts_used: number;
+    native_ctx: number | null;
+    weights_mb: number;
+    expert_mb: number;
+    thinking_template: boolean;
+    shards: number;
+  } | null;
+  damaged?: string;
+  estimate: {
+    badge: FitBadge;
+    reason: string;
+    gpu_mb?: number;
+    ram_mb?: number;
+    kv_mb?: number;
+    gpu_layers?: number;
+    experts_on_cpu?: number;
+    suggest_cpu_moe?: number;
+  };
+}
+export interface FitReport {
+  device: { id: string; free_mb: number } | null;
+  ram_available_mb: number;
+  models: ModelFit[];
 }
 
 /** A failed load's cause and the fixes that can help (decision 0033). */

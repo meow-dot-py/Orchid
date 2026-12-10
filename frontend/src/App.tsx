@@ -22,6 +22,7 @@ import type {
 } from './api/types';
 import { ChatStream } from './features/chat/ChatStream';
 import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
+import { refreshModelFit } from './state/modelFit';
 import { Composer } from './features/composer/Composer';
 import { ArtifactsDrawer } from './features/panels/ArtifactsDrawer';
 import { SettingsModal, type SettingsTab } from './features/settings/SettingsModal';
@@ -57,6 +58,11 @@ export default function App() {
 
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [models, setModels] = useState<ModelProfile[]>([]);
+  // Fit badges follow the models and the engine choice (04-inference §3.3).
+  const fitKey = JSON.stringify([models, config?.engine, config?.engine_device, config?.engine_fit]);
+  useEffect(() => {
+    if (models.length) void refreshModelFit();
+  }, [fitKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [providerPresets, setProviderPresets] = useState<ProviderPreset[]>([]);
   const [edition, setEdition] = useState<EditionInfo | undefined>(undefined);

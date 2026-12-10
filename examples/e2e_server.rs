@@ -214,7 +214,8 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             yield Ok(sse(json!({ "choices": [{ "delta": { "content": word } }] })));
         }
-        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 50, "completion_tokens": 10 } })));
+        yield Ok(sse(json!({ "choices": [], "usage": { "prompt_tokens": 50, "completion_tokens": 10 },
+            "timings": { "predicted_per_second": 22.6, "prompt_per_second": 228.0 } })));
         yield Ok("data: [DONE]\n\n".to_string());
     };
     Response::builder()
@@ -337,11 +338,15 @@ async fn main() {
             llama_port,
             llama_server_path: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
             default_model_id: local_id.into(),
+            fit_estimate: orchid::profile::config::FitEstimate { overhead_mb: 0, margin_mb: 6138, benchmark_tokens: 16 },
             ..AppConfig::default()
         },
     )
     .unwrap();
-    std::fs::write(paths.home.join("e2e.gguf"), b"w").unwrap();
+    // A tiny MoE model file with a real header (04-inference §3.2): 4 layers,
+    // experts of 1.5 MiB each; config leaves the mock GPU ~6 MiB, so it fits
+    // only with some experts on the CPU (the fit badge and its suggestion).
+    std::fs::write(paths.home.join("e2e.gguf"), tiny_moe_gguf()).unwrap();
     save_models(
         &paths,
         ModelsRegistry {
@@ -349,6 +354,7 @@ async fn main() {
                 id: local_id.into(),
                 label: if demo() { "Qwen3.5 9B".into() } else { "E2E Mock".into() },
                 gguf_path: "e2e.gguf".into(),
+                model_type: orchid::profile::config::ModelKind::Moe,
                 extra_args: vec!["--fake-forward-to".into(), llama_port.to_string()],
                 ..ModelProfile::default()
             }, ModelProfile {
@@ -428,4 +434,45 @@ async fn main() {
     let api = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     println!("e2e server on http://127.0.0.1:{port} (home {})", home.path().display());
     axum::serve(api, app).await.unwrap();
+}
+
+/// GGUF v3: metadata (no KV heads, so no KV cache) and 4 layers of tensors.
+fn tiny_moe_gguf() -> Vec<u8> {
+    fn s(out: &mut Vec<u8>, t: &str) {
+        out.extend((t.len() as u64).to_le_bytes());
+        out.extend(t.as_bytes());
+    }
+    let kv: [(&str, u32); 4] = [("e2e.block_count", 4), ("e2e.expert_count", 8), ("e2e.expert_used_count", 2), ("e2e.attention.head_count_kv", 0)];
+    let mut tensors: Vec<(String, u64)> = Vec::new();
+    for l in 0..4 {
+        tensors.push((format!("blk.{l}.attn_q.weight"), 256 << 10));
+        tensors.push((format!("blk.{l}.ffn_up_exps.weight"), 1536 << 10));
+    }
+    let mut out = Vec::new();
+    out.extend(b"GGUF");
+    out.extend(3u32.to_le_bytes());
+    out.extend((tensors.len() as u64).to_le_bytes());
+    out.extend((kv.len() as u64 + 1).to_le_bytes());
+    s(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    s(&mut out, "e2e");
+    for (k, v) in kv {
+        s(&mut out, k);
+        out.extend(4u32.to_le_bytes());
+        out.extend(v.to_le_bytes());
+    }
+    let mut off = 0u64;
+    for (name, size) in &tensors {
+        s(&mut out, name);
+        out.extend(1u32.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(off.to_le_bytes());
+        off += size;
+    }
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    out.resize(out.len() + off as usize, 0);
+    out
 }

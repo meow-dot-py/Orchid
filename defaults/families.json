@@ -21,6 +21,7 @@
   "families": [
     {
       "id": "qwen4",
+      "architectures": ["qwen4exp"],
       "match": [
         "qwen4"
       ],
@@ -78,6 +79,7 @@
     },
     {
       "id": "qwen3.5",
+      "architectures": ["qwen35"],
       "match": [
         "qwen3.5",
         "qwen3_5"
@@ -133,6 +135,7 @@
     },
     {
       "id": "inkling",
+      "architectures": ["inkling2_loop"],
       "match": [
         "inkling"
       ],

@@ -42,3 +42,5 @@ pub fn fake_llama_exe() -> PathBuf {
 pub fn fake_engine_forward_args(mock_port: u16) -> Vec<String> {
     vec!["--fake-forward-to".to_string(), mock_port.to_string()]
 }
+
+pub mod gguf_writer;

@@ -5,7 +5,9 @@ pub mod effort;
 pub mod engine;
 pub mod engine_diagnosis;
 pub mod engines;
+pub mod fit;
 pub mod generation;
+pub mod gguf;
 pub mod anthropic;
 pub mod providers;
 

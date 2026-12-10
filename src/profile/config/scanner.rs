@@ -66,6 +66,9 @@ pub fn scan_models_dir(paths: &RuntimePaths, directory: &str) -> io::Result<Vec<
     }
 
     let families = load_families(paths);
+    // The model file's own header (04-inference §3.2) beats file-name guesses.
+    let bounds = crate::inference::gguf::bounds(&super::load_config(paths).unwrap_or_default());
+    let header = |p: &Path| crate::inference::gguf::read_cached(p, bounds).ok();
     let mut all_ggufs = Vec::new();
     collect_ggufs(&root, &mut all_ggufs)?;
     all_ggufs.sort();
@@ -87,7 +90,7 @@ pub fn scan_models_dir(paths: &RuntimePaths, directory: &str) -> io::Result<Vec<
                 continue;
             }
         }
-        if low.contains("mmproj") {
+        if low.contains("mmproj") || header(&p).is_some_and(|h| h.architecture == "clip") {
             mmprojs.push(p);
         } else {
             weights.push(p);
@@ -106,9 +109,20 @@ pub fn scan_models_dir(paths: &RuntimePaths, directory: &str) -> io::Result<Vec<
             .to_lowercase();
         let stem = w.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
 
-        let family = families.match_name(&low);
-        let is_moe = families.is_moe(family, &low);
-        let supports_thinking = families.supports_thinking(family, &low);
+        let head = header(&w);
+        let family = head
+            .as_ref()
+            .and_then(|h| families.match_arch(&h.architecture))
+            .unwrap_or_else(|| families.match_name(&low));
+        let is_moe = match &head {
+            Some(h) => h.experts > 0,
+            None => families.is_moe(family, &low),
+        };
+        let supports_thinking = head.as_ref().is_some_and(|h| h.thinking_template) || families.supports_thinking(family, &low);
+        let ctx = match head.as_ref().and_then(|h| h.native_ctx) {
+            Some(n) if n > 0 => default_ctx().min(n.min(u32::MAX as u64) as u32),
+            _ => default_ctx(),
+        };
 
         let w_lower_stem = stem.to_lowercase();
         let w_tokens: HashSet<&str> = split_re.split(&w_lower_stem).collect();
@@ -153,7 +167,7 @@ pub fn scan_models_dir(paths: &RuntimePaths, directory: &str) -> io::Result<Vec<
             },
             gguf_path: to_slash_string(&w),
             mmproj_path: matched_mmproj,
-            default_ctx: default_ctx(),
+            default_ctx: ctx,
             default_cpu_moe: is_moe.then(|| families.default_cpu_moe(family)),
             mmproj_cpu_moe_delta: default_mmproj_delta(),
             kv_quant: families.kv_quant(family, is_moe),

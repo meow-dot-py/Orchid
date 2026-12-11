@@ -623,10 +623,11 @@ test('a failed load shows the diagnosis with fixes and Retry', async ({ page, re
   await expect(page.getByTestId('engine-diagnosis')).toHaveCount(0);
 });
 
-// Phase 7.9 gate (04-inference §3.2–3.5, decision 0034): Settings → Models
-// shows the model file's facts and a fit badge; Use applies the suggested
-// experts on CPU; Benchmark shows its result. The composer list has the badge.
-test('model fit badge, suggestion and benchmark', async ({ page }) => {
+// Phase 7.9 gate (04-inference §3.2–3.5, decisions 0034–0035): Settings →
+// Models shows the model file's facts and a fit badge; setting Experts on CPU
+// makes it Unknown with a note; Benchmark shows its result. The composer
+// list has the badge.
+test('model fit badge, unknown with own experts on CPU, and benchmark', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /Settings & Models/ }).click();
   await page.locator('nav').getByRole('button', { name: 'Models', exact: true }).click();
@@ -635,10 +636,11 @@ test('model fit badge, suggestion and benchmark', async ({ page }) => {
   await expect(fit.getByText(/e2e · 4 layers · 2 of 8 experts/)).toBeVisible();
   await expect(fit.getByTestId('fit-badge')).toHaveText('Partly on CPU');
   await expect(fit.getByText(/About: .*experts of \d layers on the CPU/)).toBeVisible();
-  await fit.getByRole('button', { name: 'Use' }).click();
-  await expect(page.getByLabel('Experts on CPU')).not.toHaveValue('');
-  await page.getByRole('button', { name: 'Save models' }).click();
   await expect(fit.getByRole('button', { name: 'Use' })).toHaveCount(0);
+  await page.getByLabel('Experts on CPU').fill('2');
+  await page.getByRole('button', { name: 'Save models' }).click();
+  await expect(fit.getByTestId('fit-badge')).toHaveText('Fit unknown');
+  await expect(fit.getByText(/compute buffer llama\.cpp sizes itself/)).toBeVisible();
   await fit.getByRole('button', { name: 'Benchmark' }).click();
   await expect(fit.getByTestId('benchmark-result')).toContainText('22.6 tok/s', { timeout: 20_000 });
 

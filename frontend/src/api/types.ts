@@ -160,7 +160,6 @@ export interface ModelFit {
     kv_mb?: number;
     gpu_layers?: number;
     experts_on_cpu?: number;
-    suggest_cpu_moe?: number;
   };
 }
 export interface FitReport {

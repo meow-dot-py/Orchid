@@ -7,6 +7,10 @@
 - **Models fit your GPU by default:** with a llama.cpp build that has `--fit`, a model without its own GPU layers setting loads with as many layers on the GPU as fit, the rest on the CPU, instead of overflowing into shared memory. Settings → Engine → *Fit models to memory*; Settings → Models → *GPU layers* pins it per model.
 - **A model that fails to load says why:** not enough GPU memory, an engine too old for the model, missing engine files, a damaged model file. Each comes with one-click fixes (*Let llama.cpp fit it*, *Lower the context*, *Run on CPU*, *Update the engine*) and **Retry**, in the chat and in Settings → Engine.
 
+- **Know before you load:** Orchid reads each model file's header itself (architecture, layers, experts, native context, size; a damaged file says so), and scanning a models folder uses it instead of guessing from file names. Settings → Models shows whether a local model fits: *Fits in VRAM*, *Partly on CPU*, *CPU only*, *Too large* or *Fit unknown*, with the reason; the composer's model list shows the same badge.
+- **Benchmark** in Settings → Models: tokens per second on a short fixed prompt, saved with the model.
+- RAM readout on Linux and macOS.
+
 **Fixed**
 - A first message whose model failed to load no longer wakes the model again for an auto-title.
 

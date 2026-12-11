@@ -48,6 +48,6 @@ fn live_estimate_for_a_model() {
     for (label, mode, cpu_moe, ctx) in [("fit", Mode::Fit, None, 8192), ("ngl 99", Mode::Layers(99), None, 8192), ("fit, experts 24", Mode::Fit, Some(24), 16384), ("fit 16K", Mode::Fit, None, 16384)] {
         let model = orchid::profile::config::ModelProfile { default_cpu_moe: cpu_moe, kv_quant: None, ..Default::default() };
         let e = estimate(&Inputs { info: &info, model: &model, ctx, mmproj_bytes: 0, mode, free_vram_mb: Some(free), ram_available_mb: 0, allow: &cfg.fit_estimate });
-        println!("{label:16} {:?} gpu {} MB ram {} MB kv {} MB layers {} experts-cpu {} suggest {:?}\n   {}", e.badge, e.gpu_mb, e.ram_mb, e.kv_mb, e.gpu_layers, e.experts_on_cpu, e.suggest_cpu_moe, e.reason);
+        println!("{label:16} {:?} gpu {} MB ram {} MB kv {} MB layers {} experts-cpu {}\n   {}", e.badge, e.gpu_mb, e.ram_mb, e.kv_mb, e.gpu_layers, e.experts_on_cpu, e.reason);
     }
 }

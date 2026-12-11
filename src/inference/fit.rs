@@ -39,9 +39,6 @@ pub struct Estimate {
     pub gpu_layers: u32,
     pub experts_on_cpu: u32,
     pub reason: String,
-    /// MoE: the smallest `default_cpu_moe` that keeps everything else on the GPU.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub suggest_cpu_moe: Option<u32>,
 }
 
 /// What the estimate needs besides the header.
@@ -136,7 +133,7 @@ pub fn estimate(inp: &Inputs) -> Estimate {
     let kv = kv_per_layer(info, inp.ctx, inp.model.kv_quant.as_deref());
     let kv_mb = kv.iter().sum::<u64>() / MB;
     let explicit_moe = if moe { inp.model.default_cpu_moe.map(|v| v.max(0) as u32) } else { None };
-    let done = |badge, s: &Split, gl, ecpu, reason: String, suggest| Estimate {
+    let done = |badge, s: &Split, gl, ecpu, reason: String| Estimate {
         badge,
         gpu_mb: s.gpu / MB,
         ram_mb: s.ram / MB,
@@ -144,40 +141,54 @@ pub fn estimate(inp: &Inputs) -> Estimate {
         gpu_layers: gl,
         experts_on_cpu: ecpu,
         reason,
-        suggest_cpu_moe: suggest,
     };
 
     let ram_ok = |s: &Split| inp.ram_available_mb == 0 || s.ram / MB <= inp.ram_available_mb;
     if inp.mode == Mode::Cpu {
         let s = split(inp, &kv, 0, 0);
         return if ram_ok(&s) {
-            done(Badge::Cpu, &s, 0, 0, format!("about {} in RAM, on the CPU", gb(s.ram)), None)
+            done(Badge::Cpu, &s, 0, 0, format!("about {} in RAM, on the CPU", gb(s.ram)))
         } else {
-            done(Badge::TooLarge, &s, 0, 0, format!("needs about {} of RAM; {} MB are free", gb(s.ram), inp.ram_available_mb), None)
+            done(Badge::TooLarge, &s, 0, 0, format!("needs about {} of RAM; {} MB are free", gb(s.ram), inp.ram_available_mb))
         };
     }
     let Some(free) = inp.free_vram_mb else {
         let s = split(inp, &kv, n, explicit_moe.unwrap_or(0));
-        return done(Badge::Unknown, &s, n, explicit_moe.unwrap_or(0), "the GPU's free memory is unknown".into(), None);
+        return done(Badge::Unknown, &s, n, explicit_moe.unwrap_or(0), "the GPU's free memory is unknown".into());
     };
     let budget = free.saturating_sub(inp.allow.margin_mb) * MB;
     let fits = |s: &Split| s.gpu <= budget;
-    let suggest = moe.then(|| (0..=n).find(|c| fits(&split(inp, &kv, n, *c)))).flatten();
+
+    // Experts on CPU set by the model: llama.cpp turns its fit off and sizes
+    // a compute buffer the file can't predict (decision 0035).
+    if let Some(ecpu) = explicit_moe {
+        let gl = match inp.mode {
+            Mode::Layers(ngl) => ngl.min(n),
+            _ => n,
+        };
+        let s = split(inp, &kv, gl, ecpu);
+        return done(
+            Badge::Unknown,
+            &s,
+            gl,
+            ecpu,
+            format!(
+                "about {} of weights and context memory on the GPU, plus a compute buffer llama.cpp sizes itself when Experts on CPU is set (it can be several GB). Benchmark to compare settings",
+                gb(s.gpu.saturating_sub(inp.allow.overhead_mb * MB))
+            ),
+        );
+    }
 
     let (gl, ecpu, s) = match inp.mode {
         Mode::Layers(ngl) => {
             let gl = ngl.min(n);
-            let ecpu = explicit_moe.unwrap_or(0);
-            (gl, ecpu, split(inp, &kv, gl, ecpu))
+            (gl, 0, split(inp, &kv, gl, 0))
         }
         _ => {
             // llama.cpp's fit: everything if it fits; on MoE models experts
             // move to the CPU first (unless the model sets its own), then
             // whole layers.
-            let mut ecpu = explicit_moe.unwrap_or(0);
-            if explicit_moe.is_none() && moe {
-                ecpu = suggest.unwrap_or(n);
-            }
+            let ecpu = if moe { (0..=n).find(|c| fits(&split(inp, &kv, n, *c))).unwrap_or(n) } else { 0 };
             let gl = (0..=n).rev().find(|g| fits(&split(inp, &kv, *g, ecpu))).unwrap_or(0);
             (gl, ecpu, split(inp, &kv, gl, ecpu))
         }
@@ -190,7 +201,6 @@ pub fn estimate(inp: &Inputs) -> Estimate {
             gl,
             ecpu,
             format!("needs about {} on the GPU and {} of RAM; {} MB of RAM are free", gb(s.gpu), gb(s.ram), inp.ram_available_mb),
-            suggest,
         );
     }
     if !fits(&s) {
@@ -205,14 +215,13 @@ pub fn estimate(inp: &Inputs) -> Estimate {
                 "as set, about {} would go on a GPU with {} free: expect a slow spill into shared memory or a failed load. Let llama.cpp fit it{}",
                 gb(s.gpu),
                 gb(free * MB),
-                if moe { ", or raise Experts on CPU" } else { ", or lower GPU layers" }
+                if moe { " (clear GPU layers)" } else { ", or lower GPU layers" }
             ),
-            suggest,
         );
     }
     if gl >= n && ecpu == 0 {
-        return done(Badge::Fits, &s, gl, ecpu, format!("about {} on the GPU, with room to spare", gb(s.gpu)), suggest);
+        return done(Badge::Fits, &s, gl, ecpu, format!("about {} on the GPU, with room to spare", gb(s.gpu)));
     }
     let what = if gl < n { format!("{gl} of {n} layers on the GPU") } else { format!("experts of {ecpu} layers on the CPU") };
-    done(Badge::Partial, &s, gl, ecpu, format!("about {} on the GPU, {} in RAM ({what})", gb(s.gpu), gb(s.ram)), suggest)
+    done(Badge::Partial, &s, gl, ecpu, format!("about {} on the GPU, {} in RAM ({what})", gb(s.gpu), gb(s.ram)))
 }

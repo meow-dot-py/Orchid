@@ -156,14 +156,14 @@ fn test_fit_estimate_badges_splits_and_suggestion() {
     let e = run(&model, Mode::Fit, Some(6 * 1024), 32 * 1024);
     assert_eq!(e.badge, Badge::Partial);
     assert_eq!(e.gpu_layers, 10);
-    assert_eq!(e.suggest_cpu_moe, Some(6));
-    assert_eq!(e.experts_on_cpu, 6);
+    assert_eq!(e.experts_on_cpu, 6, "the fewest expert layers moved that let the rest fit");
     assert!(e.gpu_mb <= 6 * 1024);
-    // The model's own Experts on CPU is kept; layers give way instead.
+    // The model's own Experts on CPU turns llama.cpp's fit off and adds a
+    // compute buffer the file can't predict: Unknown, with the note (0035).
     let pinned = ModelProfile { default_cpu_moe: Some(2), ..model.clone() };
-    let e = run(&pinned, Mode::Fit, Some(6 * 1024), 32 * 1024);
-    assert_eq!(e.experts_on_cpu, 2);
-    assert!(e.gpu_layers < 10);
+    let e = run(&pinned, Mode::Fit, Some(64 * 1024), 32 * 1024);
+    assert_eq!((e.badge, e.experts_on_cpu), (Badge::Unknown, 2));
+    assert!(e.reason.contains("compute buffer"), "{}", e.reason);
     // A fixed -ngl 99 past the GPU: partial, with the warning.
     let e = run(&model, Mode::Layers(99), Some(6 * 1024), 32 * 1024);
     assert_eq!(e.badge, Badge::Partial);

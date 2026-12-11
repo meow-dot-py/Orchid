@@ -232,7 +232,6 @@ export function ModelsSection({
                 const saved = models.find((m) => m.id === current.id);
                 const h = f?.header;
                 const gb = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
-                const suggest = f?.estimate.suggest_cpu_moe;
                 const b = saved?.benchmark;
                 return (
                   <div data-testid="model-fit" className="rounded-lg border border-obsidian-border bg-obsidian-bg/60 p-3 space-y-1.5 text-xs">
@@ -254,14 +253,6 @@ export function ModelsSection({
                           {f.estimate.kv_mb ? ` · KV cache ${gb(f.estimate.kv_mb)} at ${fmtCtx(f.ctx)}` : ''}
                           {dirty ? ' (save to update)' : ''}
                         </span>
-                      </div>
-                    )}
-                    {suggest !== undefined && current.type === 'moe' && suggest !== current.default_cpu_moe && (
-                      <div className="flex items-center gap-2 text-[11.5px] text-obsidian-muted">
-                        Suggested Experts on CPU: <span className="font-mono text-obsidian-text">{suggest}</span>
-                        <button type="button" className={btnCls} onClick={() => update({ default_cpu_moe: suggest })}>
-                          Use
-                        </button>
                       </div>
                     )}
                     <div className="flex items-center gap-2 pt-1">

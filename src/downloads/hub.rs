@@ -267,8 +267,9 @@ pub fn catalog(paths: &crate::platform::paths::RuntimePaths, vram_mb: u64) -> Va
         .or_else(|| parse(&crate::profile::defaults::text("catalog.json")))
         .unwrap_or(Value::Null);
     let mut tiers: Vec<Value> = doc["tiers"].as_array().cloned().unwrap_or_default();
-    // The largest tier this GPU reaches goes first.
-    let fits = |t: &Value| t["vram_mb"].as_u64().unwrap_or(0) <= vram_mb.max(1);
+    // The largest tier this GPU reaches goes first. Cards report a little
+    // less than their nominal size (an "8 GB" one shows 8176 MiB): 5% slack.
+    let fits = |t: &Value| t["vram_mb"].as_u64().unwrap_or(0) * 95 / 100 <= vram_mb.max(1);
     let best = tiers.iter().enumerate().filter(|(_, t)| fits(t)).max_by_key(|(_, t)| t["vram_mb"].as_u64().unwrap_or(0)).map(|(i, _)| i);
     if let Some(i) = best {
         let t = tiers.remove(i);

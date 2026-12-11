@@ -490,3 +490,16 @@ fn test_command_flags() {
     assert_eq!(flags_for(Some(&paths), "run zzzflag now")[0].label, "Custom");
     assert!(flags_for(Some(&paths), "winget install x").is_empty(), "the copy replaces the list");
 }
+
+/// The catalog's matching tier: an "8 GB" card reporting 8176 MiB gets the
+/// 8 GB tier, a 6 GB card the 6 GB one, no GPU the first tier.
+#[test]
+fn test_catalog_tier_for_this_gpu() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    let first = |vram: u64| orchid::downloads::hub::catalog(&paths, vram)["tiers"][0]["vram_mb"].as_u64().unwrap();
+    assert_eq!(first(8176), 8192);
+    assert_eq!(first(6144), 6144);
+    assert_eq!(first(0), 0);
+    assert_eq!(first(24_000), 24576);
+}

@@ -7,7 +7,9 @@ use crate::profile::config::SamplerProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const SESSION_SCHEMA: u32 = 2;
+/// 3: `model.vision` is `null` (follow the model, 04-inference §2.4) or the
+/// chat's own choice; a stored `false` from schema 2 was the old default.
+pub const SESSION_SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelSelection {
@@ -15,7 +17,9 @@ pub struct ModelSelection {
     pub model_id: String,
     pub ctx: u32,
     pub effort: Effort,
-    pub vision: bool,
+    /// `None`: the model's own vision setting; `Some`: this chat's `/vision`.
+    #[serde(default)]
+    pub vision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

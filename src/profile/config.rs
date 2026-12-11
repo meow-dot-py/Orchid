@@ -185,6 +185,9 @@ pub struct AppConfig {
     pub engine_fit: bool,
     /// Fit estimate allowances (04-inference §3.3).
     pub fit_estimate: FitEstimate,
+    /// When a local model's projector loads unless the model says
+    /// (`always` or `when_needed`, 04-inference §2.4).
+    pub vision_load_default: String,
     /// Backends in order, for ties in `auto`.
     pub engine_preference: Vec<String>,
     pub models_dir: String,

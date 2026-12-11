@@ -11,7 +11,10 @@
 - **Benchmark** in Settings → Models: tokens per second on a short fixed prompt, saved with the model.
 - RAM readout on Linux and macOS.
 
+- **Vision belongs to the model:** cloud models that see images get them with every message, with no switch (*Sees images* in Settings → Models, filled in from the provider's model list when it says); a model that can't see images is told so instead of getting an error. Local models with a projector load it *Always* or *When needed*, per model or from Settings → Engine (default *Always*); `/vision` still turns it off or on for one chat.
+
 **Fixed**
+- @-mentioned images didn't reach cloud models unless the chat's Vision switch was on.
 - A first message whose model failed to load no longer wakes the model again for an auto-title.
 
 ## 0.1.1 — 2026-12-10

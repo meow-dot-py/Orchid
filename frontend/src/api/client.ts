@@ -139,11 +139,11 @@ export const api = {
     ),
   detectLocalServers: () => req<{ servers: LocalServer[] }>('/api/providers/detect', post()),
   fetchProviderModels: (id: string) =>
-    req<{ models: string[]; contexts?: Record<string, number> }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
-  addProviderModels: (id: string, remoteModels: string[], contexts?: Record<string, number>) =>
+    req<{ models: string[]; contexts?: Record<string, number>; vision?: Record<string, boolean> }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
+  addProviderModels: (id: string, remoteModels: string[], contexts?: Record<string, number>, vision?: Record<string, boolean>) =>
     req<{ models: ModelProfile[]; added: string[] }>(
       `/api/providers/${encodeURIComponent(id)}/models`,
-      post({ remote_models: remoteModels, contexts })
+      post({ remote_models: remoteModels, contexts, vision })
     ),
   modelsFit: () => req<FitReport>('/api/models/fit'),
   benchmarkModel: (id: string) => req<ModelBenchmark>(`/api/models/${encodeURIComponent(id)}/benchmark`, post()),

@@ -1,11 +1,12 @@
 {
-  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Most providers speak the OpenAI-compatible chat API; `anthropic` speaks the native Messages API (§1.2): its headers and request extras live here as data. Nothing here is a model id.",
+  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Most providers speak the OpenAI-compatible chat API; `anthropic` speaks the native Messages API (§1.2): its headers and request extras live here as data. Nothing here is a model id. model_vision: whether a model added under this preset sees images until the user or Fetch models says otherwise (§2.4).",
   "presets": [
     {
       "kind": "gemini",
       "label": "Google Gemini",
       "id": "gemini",
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model_vision": true
     },
     {
       "kind": "anthropic",
@@ -27,13 +28,15 @@
         "cache_control": {
           "type": "ephemeral"
         }
-      }
+      },
+      "model_vision": true
     },
     {
       "kind": "openai",
       "label": "OpenAI-compatible",
       "id": "",
-      "base_url": ""
+      "base_url": "",
+      "model_vision": false
     }
   ]
 }

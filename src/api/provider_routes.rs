@@ -72,7 +72,11 @@ pub(crate) async fn delete_key_ep(State(state): State<AppState>, AxumPath(id): A
 
 /// `GET {base_url}/models` with the key: model ids with their context size
 /// when the API reports one, or a coded error.
-async fn list_remote(state: &AppState, id: &str) -> Result<Vec<(String, Option<u64>)>, (String, String)> {
+/// One listed model: id, context size and whether it takes images, when the
+/// API says.
+type Listed = (String, Option<u64>, Option<bool>);
+
+async fn list_remote(state: &AppState, id: &str) -> Result<Vec<Listed>, (String, String)> {
     let p = find(state, id).map_err(|_| ("not_found".to_string(), format!("No provider '{id}'")))?;
     let ep = provider_endpoint(&p, &state.creds).map_err(|e| (e.code.to_string(), e.message))?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| ("provider".into(), e.to_string()))?;
@@ -89,7 +93,7 @@ async fn list_remote(state: &AppState, id: &str) -> Result<Vec<(String, Option<u
         return Err((e.code.to_string(), e.message));
     }
     let v: Value = resp.json().await.map_err(|e| ("provider".to_string(), e.to_string()))?;
-    let mut ids: Vec<(String, Option<u64>)> = v["data"]
+    let mut ids: Vec<Listed> = v["data"]
         .as_array()
         .or_else(|| v["models"].as_array())
         .map(|a| {
@@ -101,7 +105,11 @@ async fn list_remote(state: &AppState, id: &str) -> Result<Vec<(String, Option<u
                     let ctx = ["context_length", "context_window", "inputTokenLimit", "max_context_length", "max_input_tokens"]
                         .iter()
                         .find_map(|k| m[*k].as_u64().or_else(|| m["top_provider"][*k].as_u64()));
-                    Some((id, ctx))
+                    // OpenRouter: architecture.input_modalities (04 §2.4).
+                    let vision = m["architecture"]["input_modalities"]
+                        .as_array()
+                        .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
+                    Some((id, ctx, vision))
                 })
                 .collect()
         })
@@ -123,9 +131,10 @@ pub(crate) async fn fetch_models_ep(State(state): State<AppState>, AxumPath(id):
         let status = if code == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_GATEWAY };
         api_code(status, &code, msg)
     })?;
-    let contexts: serde_json::Map<String, Value> = models.iter().filter_map(|(id, c)| c.map(|c| (id.clone(), json!(c)))).collect();
-    let ids: Vec<&String> = models.iter().map(|(id, _)| id).collect();
-    Ok(Json(json!({ "models": ids, "contexts": contexts })))
+    let contexts: serde_json::Map<String, Value> = models.iter().filter_map(|(id, c, _)| c.map(|c| (id.clone(), json!(c)))).collect();
+    let vision: serde_json::Map<String, Value> = models.iter().filter_map(|(id, _, v)| v.map(|v| (id.clone(), json!(v)))).collect();
+    let ids: Vec<&String> = models.iter().map(|(id, _, _)| id).collect();
+    Ok(Json(json!({ "models": ids, "contexts": contexts, "vision": vision })))
 }
 
 #[derive(Deserialize)]
@@ -134,6 +143,9 @@ pub(crate) struct AddModelsReq {
     /// Context sizes from Fetch models, when the provider reported them.
     #[serde(default)]
     contexts: std::collections::HashMap<String, u64>,
+    /// Whether each takes images, when Fetch models said (04 §2.4).
+    #[serde(default)]
+    vision: std::collections::HashMap<String, bool>,
 }
 
 /// Model entry ids: `<provider>-<remote>`, lowercase, safe characters.
@@ -162,6 +174,7 @@ pub(crate) async fn add_models_ep(State(state): State<AppState>, AxumPath(id): A
             remote_model: Some(remote.to_string()),
             ..ModelProfile::default()
         };
+        m.vision = body.vision.get(remote).copied();
         if let Some(c) = body.contexts.get(remote).filter(|c| **c >= 1024) {
             m.default_ctx = (*c).min(u32::MAX as u64) as u32;
         }

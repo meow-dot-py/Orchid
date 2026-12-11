@@ -55,8 +55,24 @@ pub fn resolve_mentions(
     paths: &RuntimePaths,
     session_id: &str,
     mentions: &[String],
-    vision_on: bool,
+    vision: crate::inference::vision::Vision,
 ) -> (String, Vec<Value>, Vec<String>) {
+    let vision_on = vision.on;
+    // Why an image goes as a pointer (04-inference §2.4).
+    let off_notice = |what: &str| {
+        if vision.can_see {
+            format!("Image {what} requires Vision (/vision) to attach pixels.")
+        } else {
+            format!("This model can't see images; {what} goes as a file reference only.")
+        }
+    };
+    let off_block = |what: &str| {
+        if vision.can_see {
+            format!("[User attached image: {what} — Vision is OFF for this chat; suggest running /vision to inspect]")
+        } else {
+            format!("[User attached image: {what} — this model can't see images]")
+        }
+    };
     let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
     let mut inline_blocks = Vec::new();
     let mut image_parts = Vec::new();
@@ -80,8 +96,8 @@ pub fn resolve_mentions(
                             image_parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }));
                         }
                         _ => {
-                            notices.push(format!("Image {} requires Vision mode (/vision) to attach pixels.", w.display()));
-                            inline_blocks.push(format!("[User attached image: {} — Vision mode is OFF; suggest running /vision to inspect]", w.display()));
+                            notices.push(off_notice(&w.display()));
+                            inline_blocks.push(off_block(&w.display()));
                         }
                     }
                 }
@@ -142,12 +158,8 @@ pub fn resolve_mentions(
                     &[label.to_string()],
                 ));
             } else {
-                notices.push(format!(
-                    "Image @{label} requires Vision mode (/vision) to attach pixels."
-                ));
-                inline_blocks.push(format!(
-                    "[User attached image: files/{label} — Vision mode is OFF; suggest running /vision to inspect]"
-                ));
+                notices.push(off_notice(&format!("@{label}")));
+                inline_blocks.push(off_block(&format!("files/{label}")));
             }
             continue;
         }

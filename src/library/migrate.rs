@@ -291,7 +291,7 @@ fn import_session(paths: &RuntimePaths, old_folder: &Path, slug: &str) -> Result
             model_id: model_id.clone(),
             ctx: chat["ctx"].as_u64().unwrap_or(0) as u32,
             effort: Effort::parse_lenient(chat["effort"].as_str().unwrap_or("med")),
-            vision: chat["vision"].as_bool().unwrap_or(false),
+            vision: chat["vision"].as_bool().filter(|v| *v).map(|_| true),
         },
         generation,
         preset: Some(s(&chat, "preset")).filter(|v| !v.is_empty()).unwrap_or_else(|| "code".into()),

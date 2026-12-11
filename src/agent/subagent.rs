@@ -134,7 +134,7 @@ pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep
                 "provider": m.provider,
                 "local": !is_cloud(m),
                 "thinking": m.supports_thinking,
-                "vision": m.mmproj_path.is_some() || is_cloud(m),
+                "vision": crate::inference::vision::can_see(ctx.paths, m),
                 "tools": true,
                 "context": m.default_ctx,
                 "available": avail.is_ok(),
@@ -470,9 +470,14 @@ async fn agent_rounds(
                     Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
                 }
             };
-            // A local sub-agent shares the chat's loaded model, so its Vision.
-            let can_see = !ep.local || get_meta(ctx.paths, ctx.session_id).map(|m| m.model.vision).unwrap_or(false);
-            round_images.extend(view_images(ctx.paths, ctx.session_id, std::iter::once(&mut rec), can_see));
+            // A local sub-agent shares the loaded model, so its projector;
+            // a cloud one follows its own model (04 §2.4).
+            let vision = if ep.local {
+                crate::inference::vision::Vision { can_see: crate::inference::vision::can_see(paths, target), on: ctx.engine.status().vision }
+            } else {
+                crate::inference::vision::effective(paths, cfg, target, None)
+            };
+            round_images.extend(view_images(ctx.paths, ctx.session_id, std::iter::once(&mut rec), vision));
             wire.push(json!({ "role": "tool", "tool_call_id": rec.call_id, "content": rec.output }));
             rounds[r].tool_calls.push(rec);
         }

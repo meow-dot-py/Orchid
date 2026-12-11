@@ -649,3 +649,40 @@ test('model fit badge, unknown with own experts on CPU, and benchmark', async ({
   await page.getByTitle('Change model').click();
   await expect(page.locator('.popover-panel').getByTestId('fit-badge').first()).toBeVisible();
 });
+
+// Phase 7.10 gate (04-inference §2.4, decision 0036): vision follows the
+// model. A local model with a projector loads it always (no chip); turning
+// it off for a chat shows VISION OFF, whose × goes back to the model; a
+// cloud chat never shows a vision chip; Settings has the model and default.
+test('vision follows the model: chips and settings', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Vision chat' } })).json();
+  const id: string = created.session.id;
+  await page.goto('/');
+  await page.getByText('Vision chat', { exact: true }).click();
+  await expect(page.getByText('VISION OFF')).toHaveCount(0);
+  await expect(page.getByText('VISION (--mmproj)')).toHaveCount(0);
+
+  await request.patch(`/api/sessions/${id}`, { data: { model: { vision: false } } });
+  await page.reload();
+  await page.getByText('Vision chat', { exact: true }).click();
+  const off = page.getByText('VISION OFF');
+  await expect(off).toBeVisible();
+  await page.getByTitle("Back to the model's setting (always on)").click();
+  await expect(off).toHaveCount(0);
+  await expect.poll(async () => (await (await request.get(`/api/sessions/${id}`)).json()).session.model.vision).toBeNull();
+
+  // A cloud chat: no vision chip at all.
+  await request.post('/api/sessions', { data: { title: 'Cloud vision chat', model_id: 'mockcloud-m' } });
+  await page.getByText('Cloud vision chat', { exact: true }).click();
+  await expect(page.getByText(/^VISION/)).toHaveCount(0);
+
+  // Settings: the model's projector mode and the default.
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.locator('nav').getByRole('button', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'E2E Mock', exact: true }).click();
+  await expect(page.getByLabel('Projector loads')).toHaveValue('');
+  await page.getByRole('button', { name: 'Mock Cloud Model', exact: true }).click();
+  await expect(page.getByLabel('Sees images')).toBeVisible();
+  await page.locator('nav').getByRole('button', { name: 'Engine', exact: true }).click();
+  await expect(page.getByLabel('Vision projector default')).toHaveValue('always');
+});

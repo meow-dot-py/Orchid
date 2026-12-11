@@ -13,6 +13,8 @@ export interface AppConfig {
   engine_device: string;
   /** Let llama.cpp fit models to memory (decision 0033). */
   engine_fit: boolean;
+  /** When a local projector loads unless the model says (04-inference §2.4). */
+  vision_load_default: 'always' | 'when_needed';
   engine_preference: string[];
   models_dir: string;
   default_model_id: string;
@@ -73,6 +75,10 @@ export interface ModelProfile {
   gpu_layers?: number | null;
   /** The last quick benchmark (04-inference §3.5). */
   benchmark?: ModelBenchmark | null;
+  /** Cloud: sees images (null = the provider preset's default). */
+  vision?: boolean | null;
+  /** Local: when the projector loads (null = the config default). */
+  vision_load?: 'always' | 'when_needed' | null;
   mmproj_cpu_moe_delta: number;
   kv_quant: string | null;
   supports_thinking: boolean;
@@ -321,7 +327,8 @@ export interface SessionDetail {
   model_id: string;
   ctx: number;
   effort: string;
-  vision: boolean;
+  /** null: follow the model (04-inference §2.4); true/false: this chat's /vision. */
+  vision: boolean | null;
   plan_mode: boolean;
   /** The user confirmed sending this chat to its cloud provider. */
   cloud_confirmed?: boolean;
@@ -458,6 +465,8 @@ export interface ProviderPreset {
   label: string;
   id: string;
   base_url: string;
+  /** Models added under this preset see images until told otherwise (04 §2.4). */
+  model_vision?: boolean;
 }
 
 export interface MentionItem {

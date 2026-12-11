@@ -23,6 +23,7 @@ import type {
 import { ChatStream } from './features/chat/ChatStream';
 import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
 import { refreshModelFit } from './state/modelFit';
+import { visionOf } from './state/vision';
 import { Composer } from './features/composer/Composer';
 import { ArtifactsDrawer } from './features/panels/ArtifactsDrawer';
 import { SettingsModal, type SettingsTab } from './features/settings/SettingsModal';
@@ -381,6 +382,9 @@ export default function App() {
     };
   }, []);
 
+  /** Vision for the draft model and this chat (04-inference §2.4). */
+  const vision = visionOf(models.find((m) => m.id === drafts.modelId), providers, providerPresets, config, drafts.visionMode);
+
   /** Load the draft model; on failure re-read the real engine state. */
   const loadEngine = async (vision: boolean, pending: string, ready?: string) => {
     // A cloud model never goes to the local engine.
@@ -415,7 +419,7 @@ export default function App() {
       showToast('Configure a GGUF model first');
       return;
     }
-    await loadEngine(drafts.visionMode, 'Spawning llama-server (Vulkan)...', 'Model ready on Vulkan');
+    await loadEngine(vision.on, 'Spawning llama-server (Vulkan)...', 'Model ready on Vulkan');
   };
 
   const handleSlashCommand = async (cmd: string) => {
@@ -425,19 +429,28 @@ export default function App() {
       if (activeSession) await patchActive({ plan_mode: next });
       showToast(next ? 'Plan Mode ON (read-only overlay)' : 'Plan Mode OFF (overrides restored)');
     } else if (cmd === '/vision') {
-      const next = !drafts.visionMode;
-      drafts.setVisionMode(next);
-      if (activeSession) await patchActive({ vision: next });
+      // Vision belongs to the model; /vision only turns a local projector on
+      // or off for this chat (04-inference §2.4).
+      if (!vision.canSee) {
+        showToast("This model can't see images (Settings → Models)");
+        return;
+      }
+      if (vision.kind === 'cloud') {
+        showToast('This model always gets images: nothing to turn on');
+        return;
+      }
+      const next = !vision.on;
+      // Back to the model's own setting when that is what the user picked.
+      const choice = next === (vision.kind === 'always') ? null : next;
+      drafts.setVisionMode(choice);
+      if (activeSession) await patchActive({ vision: choice });
       if (drafts.modelId && (engine.state === 'ready' || engine.state === 'loading')) {
         const st = await loadEngine(
           next,
           next ? 'Reloading with --mmproj...' : 'Reloading without --mmproj...'
         );
         if (st) {
-          if (next && !st.vision) {
-            drafts.setVisionMode(false);
-            if (activeSession) await patchActive({ vision: false });
-          }
+
           showToast(
             st.vision
               ? 'Vision ready'
@@ -652,7 +665,7 @@ export default function App() {
             draftCtx={drafts.ctx}
             effort={drafts.effort}
             planMode={drafts.planMode}
-            visionMode={drafts.visionMode}
+            vision={vision}
             activePreset={drafts.preset}
             samplers={drafts.samplers}
             customSamplers={drafts.customSamplers}
@@ -660,8 +673,8 @@ export default function App() {
             mentions={mentions}
             onRemoveMention={(idx) => setMentions((m) => m.filter((_, i) => i !== idx))}
             onAddMention={(m) => {
-              if (m.kind === 'image' && !drafts.visionMode) {
-                showToast('Vision is OFF — run /vision to enable --mmproj');
+              if (m.kind === 'image' && !vision.on) {
+                showToast(vision.canSee ? 'Vision is off for this chat — run /vision to load the projector' : "This model can't see images: it gets the file name only");
               }
               setMentions((prev) => (prev.some((x) => x.label === m.label) ? prev : [...prev, m]));
             }}
@@ -729,15 +742,15 @@ export default function App() {
             onApplyReload={async () => {
               if (!drafts.modelId) return;
               await loadEngine(
-                drafts.visionMode,
+                vision.on,
                 `Reloading ${drafts.modelId} (-c ${drafts.ctx})...`,
                 'Engine reloaded & ready'
               );
             }}
             onTogglePlanOff={() => handleSlashCommand('/plan')}
-            onToggleVisionOff={() => handleSlashCommand('/vision')}
+            onToggleVision={() => handleSlashCommand('/vision')}
             onEnableVision={() => {
-              if (!drafts.visionMode) handleSlashCommand('/vision');
+              if (!vision.on) handleSlashCommand('/vision');
             }}
             onCompact={() => handleSlashCommand('/compact')}
             onOpenModelsSettings={() => {

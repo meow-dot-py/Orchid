@@ -218,7 +218,9 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
     let result: Result<(), ProviderError> = async {
         // 1. Engine (local models only): wake or reload as needed.
-        let mut vision_on = meta.model.vision;
+        // Vision follows the model unless this chat chose (04 §2.4).
+        let mut vision = crate::inference::vision::effective(paths, &cfg, &model, meta.model.vision);
+        let vision_on = vision.on;
         let mut load_ms: Option<u64> = None;
         let st = ctx.engine.status();
         if ep.local && (st.state != EngineState::Ready
@@ -240,16 +242,15 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             load_ms = Some(t0.elapsed().as_millis() as u64);
             ctx.send("engine.status", json!(ctx.engine.status())).await;
         }
-        if ep.local && vision_on && !ctx.engine.status().vision {
-            vision_on = false;
-            ctx.with_meta(|m| m.model.vision = false).await;
-            ctx.notice("vision_unavailable", "Vision unavailable: configure a projector for this model.", None).await;
+        if ep.local && vision.on && !ctx.engine.status().vision {
+            vision.on = false;
+            ctx.notice("vision_unavailable", "Vision unavailable: the projector did not load.", None).await;
         }
 
         // 2. Persist the user message (new turns only), then rebuild the
         // wire history from disk.
         if ctx.mode == TurnMode::Normal {
-            let (_, _, notices) = resolve_mentions(paths, ctx.session_id, mentions, vision_on);
+            let (_, _, notices) = resolve_mentions(paths, ctx.session_id, mentions, vision);
             for n in notices {
                 ctx.notice("mention", &n, None).await;
             }
@@ -265,7 +266,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
         let meta = get_meta(paths, ctx.session_id).map_err(|e| e.to_string())?;
         let records = read_messages(paths, ctx.session_id).map_err(|e| e.to_string())?;
-        let mut wire = history_to_wire(paths, &meta, &records, vision_on);
+        let mut wire = history_to_wire(paths, &meta, &records, vision);
 
         let families = load_families(paths);
         let custom = match (&meta.generation.mode, &meta.generation.custom) {
@@ -564,7 +565,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             for (i, rec) in subagent::run_all(&ctx, &model, round_idx, delegations).await {
                 slots[i] = Some(rec);
             }
-            let images = view_images(paths, ctx.session_id, slots.iter_mut().flatten(), !ep.local || vision_on);
+            let images = view_images(paths, ctx.session_id, slots.iter_mut().flatten(), vision);
             for rec in slots.into_iter().flatten() {
                 let tool_msg = json!({ "role": "tool", "tool_call_id": rec.call_id, "content": rec.output });
                 added_since.push(tool_msg.clone());
@@ -677,15 +678,19 @@ fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
 /// view_image (05 §7): the pixels go to the next round as a user message
 /// (tool messages can't carry images on most APIs) and are never stored.
 /// `can_see`: a cloud model, or a local one with Vision on.
-pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl Iterator<Item = &'a mut ToolCallRecord>, can_see: bool) -> Vec<Value> {
+pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl Iterator<Item = &'a mut ToolCallRecord>, vision: crate::inference::vision::Vision) -> Vec<Value> {
     let mut parts: Vec<Value> = Vec::new();
     for rec in recs {
         if rec.name != "view_image" || rec.status != ToolStatus::Done {
             continue;
         }
-        if !can_see {
+        if !vision.on {
             rec.status = ToolStatus::Error;
-            rec.output = "Vision is off for this chat, so the model can't see images. The user can turn it on with /vision.".into();
+            rec.output = if vision.can_see {
+                "Vision is off for this chat, so the model can't see images. The user can turn it on with /vision.".into()
+            } else {
+                "This model can't see images. Describe what you need from the file in words, or ask the user to switch to a model that sees images.".into()
+            };
             continue;
         }
         let rel = rec.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();

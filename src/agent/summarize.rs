@@ -40,7 +40,9 @@ pub(crate) async fn non_streaming_llm_helper(
     // engine (spec 04 §1.1).
     let ep = endpoint_for(paths, &cfg, llm.creds, &model).map_err(|e| e.message)?;
     if ep.local {
-        llm.engine.ensure_loaded(paths, &model_id, ctx, session.model.vision, None).await?;
+        // The chat's own vision, so a helper call never reloads the model.
+        let vision = crate::inference::vision::effective(paths, &cfg, &model, session.model.vision).on;
+        llm.engine.ensure_loaded(paths, &model_id, ctx, vision, None).await?;
     }
     let model = Some(model);
 

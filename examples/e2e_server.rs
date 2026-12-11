@@ -347,6 +347,7 @@ async fn main() {
     // experts of 1.5 MiB each; config leaves the mock GPU ~6 MiB, so it fits
     // only with some experts on the CPU (the fit badge and its suggestion).
     std::fs::write(paths.home.join("e2e.gguf"), tiny_moe_gguf()).unwrap();
+    std::fs::write(paths.home.join("e2e-mmproj.gguf"), b"p").unwrap();
     save_models(
         &paths,
         ModelsRegistry {
@@ -354,6 +355,8 @@ async fn main() {
                 id: local_id.into(),
                 label: if demo() { "Qwen3.5 9B".into() } else { "E2E Mock".into() },
                 gguf_path: "e2e.gguf".into(),
+                // A projector, so vision follows `vision_load` (04 §2.4).
+                mmproj_path: Some("e2e-mmproj.gguf".into()),
                 model_type: orchid::profile::config::ModelKind::Moe,
                 extra_args: vec!["--fake-forward-to".into(), llama_port.to_string()],
                 ..ModelProfile::default()

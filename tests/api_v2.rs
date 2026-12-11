@@ -1795,3 +1795,95 @@ async fn test_models_fit_and_benchmark() {
     let saved = orchid::profile::config::load_models(&h.paths).unwrap().models.into_iter().find(|m| m.id == "m").unwrap();
     assert_eq!(saved.benchmark.unwrap().gen_tps, 24.5);
 }
+
+/// Phase 7.10 gate (04-inference §2.4, decision 0036): vision belongs to the
+/// model. Cloud models that see images get them with no chat switch; others
+/// get a pointer saying so; a local projector follows `vision_load`, and
+/// `/vision` (the chat's choice) overrides it; old chats' `false` migrates.
+#[tokio::test]
+async fn test_vision_per_model() {
+    let h = H::new().await;
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "cl-v".into(), label: "Sees".into(), provider: "cl".into(), remote_model: Some("v".into()), vision: Some(true), ..ModelProfile::default() });
+    // No `vision`: the generic preset says text only.
+    reg.models.push(ModelProfile { id: "cl-t".into(), label: "Text".into(), provider: "cl".into(), remote_model: Some("t".into()), ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [{ "id": "cl", "kind": "openai", "label": "Cl", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    h.c.put(h.url("/providers/cl/key")).json(&json!({ "key": "k" })).send().await.unwrap();
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+    let upload = |sid: String| {
+        let (c, url, png) = (h.c.clone(), h.url(&format!("/sessions/{sid}/files")), png.clone());
+        async move {
+            let form = multipart::Form::new().part("files", multipart::Part::bytes(png).file_name("pic.png").mime_str("image/png").unwrap());
+            assert_eq!(c.post(url).multipart(form).send().await.unwrap().status(), 200);
+        }
+    };
+    let last_user = |h: &H| -> Value {
+        let seen = h.mock.seen.lock().unwrap().clone();
+        let last = seen.iter().rev().find(|p| p["stream"] == true).unwrap().clone();
+        last["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap().clone()
+    };
+    let has_image = |u: &Value| u["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"));
+
+    // Cloud with vision: the image goes; the chat never turned anything on.
+    let sid = h.new_session(json!({ "model": { "model_id": "cl-v" } })).await;
+    upload(sid.clone()).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("seen"));
+    let t = h.send(&sid, "what is it?", json!(["pic.png"])).await;
+    h.finished(&t).await;
+    assert!(has_image(&last_user(&h)));
+
+    // Cloud without: a pointer saying it can't see images.
+    let sid = h.new_session(json!({ "model": { "model_id": "cl-t" } })).await;
+    upload(sid.clone()).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("text"));
+    let t = h.send(&sid, "what is it?", json!(["pic.png"])).await;
+    h.finished(&t).await;
+    let u = last_user(&h);
+    assert!(!has_image(&u));
+    assert!(u.to_string().contains("can't see images"), "{u}");
+
+    // Local, default `always`: the projector loads with no chat choice.
+    async fn spawn_has_mmproj(h: &H) -> bool {
+        let v = h.get("/engine/logs").await;
+        v["logs"].as_array().unwrap().iter().filter_map(|l| l.as_str()).rev().find(|l| l.contains("Spawning")).is_some_and(|l| l.contains("--mmproj"))
+    }
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid, "hi", json!([])).await;
+    h.finished(&t).await;
+    assert!(spawn_has_mmproj(&h).await, "always: --mmproj");
+    // /vision off for this chat: reloaded without it.
+    let r = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "model": { "vision": false } })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid, "again", json!([])).await;
+    h.finished(&t).await;
+    assert!(!spawn_has_mmproj(&h).await, "chat turned it off");
+
+    // Default `when_needed`: off until the chat turns it on.
+    h.c.put(h.url("/config")).json(&json!({ "vision_load_default": "when_needed" })).send().await.unwrap();
+    let sid2 = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid2, "hi", json!([])).await;
+    h.finished(&t).await;
+    assert!(!spawn_has_mmproj(&h).await, "when needed: no --mmproj");
+    h.c.patch(h.url(&format!("/sessions/{sid2}"))).json(&json!({ "model": { "vision": true } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid2, "look", json!([])).await;
+    h.finished(&t).await;
+    assert!(spawn_has_mmproj(&h).await, "turned on for this chat");
+
+    // Old chats: schema 2's `vision: false` becomes "follow the model".
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    let p = folder.join("session.json");
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    doc["schema"] = json!(2);
+    doc["model"]["vision"] = json!(false);
+    std::fs::write(&p, doc.to_string()).unwrap();
+    assert_eq!(orchid::library::get_meta(&h.paths, &sid).unwrap().model.vision, None);
+}

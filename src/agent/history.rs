@@ -16,7 +16,7 @@ pub(crate) fn history_to_wire(
     paths: &RuntimePaths,
     session: &SessionMeta,
     records: &[MessageRecord],
-    vision_on: bool,
+    vision: crate::inference::vision::Vision,
 ) -> Vec<Value> {
     let mut wire = vec![json!({
         "role": "system",
@@ -46,7 +46,7 @@ pub(crate) fn history_to_wire(
         match record {
             MessageRecord::User(u) => {
                 let (inline, images, _notices) =
-                    resolve_mentions(paths, &session.id, &u.mentions, vision_on);
+                    resolve_mentions(paths, &session.id, &u.mentions, vision);
                 let mut text = Vec::new();
                 if !inline.is_empty() {
                     text.push(inline);

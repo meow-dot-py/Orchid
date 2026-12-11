@@ -46,7 +46,8 @@ export function useDraftSettings({
   const [samplers, setSamplers] = useState<SamplersConfig>(UNSET_SAMPLERS);
   const [customSamplers, setCustomSamplers] = useState(false);
   const [planMode, setPlanMode] = useState(false);
-  const [visionMode, setVisionMode] = useState(false);
+  /** This chat's /vision choice; null follows the model (04 §2.4). */
+  const [visionMode, setVisionMode] = useState<boolean | null>(null);
   const [permissions, setPermissions] = useState<Record<string, PermissionLevel>>({});
 
   const initFromBootstrap = useCallback((data: BootstrapPayload) => {

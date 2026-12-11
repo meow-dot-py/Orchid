@@ -158,6 +158,14 @@ pub struct ModelProfile {
     /// can (04-inference §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_layers: Option<i32>,
+    /// Cloud: the model sees images (04-inference §2.4); `None` = the
+    /// provider preset's `model_vision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    /// Local: when the projector loads (`always`, `when_needed`); `None` =
+    /// `vision_load_default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_load: Option<String>,
     /// The last quick benchmark (04-inference §3.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark: Option<Benchmark>,
@@ -201,6 +209,8 @@ impl Default for ModelProfile {
             default_ctx: default_ctx(),
             default_cpu_moe: None,
             gpu_layers: None,
+            vision: None,
+            vision_load: None,
             benchmark: None,
             mmproj_cpu_moe_delta: default_mmproj_delta(),
             kv_quant: default_kv_quant(),

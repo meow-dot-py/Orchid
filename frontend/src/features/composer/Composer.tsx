@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, ChevronUp, Paperclip, Shield, Square } from 'lucide-react';
 import { api } from '../../api/client';
 import { isOnThisPc, LocalExternalChip } from './ModelList';
+import type { VisionState } from '../../state/vision';
 import type {
   CommandData,
   EffortLevel,
@@ -42,7 +43,8 @@ interface ComposerProps {
   draftCtx: number;
   effort: EffortLevel;
   planMode: boolean;
-  visionMode: boolean;
+  /** Vision for this model and chat (04-inference §2.4). */
+  vision: VisionState;
   activePreset: string;
   samplers: SamplersConfig;
   customSamplers: boolean;
@@ -80,7 +82,8 @@ interface ComposerProps {
   onEditPreset: (name: string) => void;
   onApplyReload: () => void;
   onTogglePlanOff: () => void;
-  onToggleVisionOff: () => void;
+  /** /vision: turn a local projector on or off for this chat. */
+  onToggleVision: () => void;
   onEnableVision: () => void;
   onCompact: () => void;
   onOpenModelsSettings: () => void;
@@ -284,7 +287,7 @@ export function Composer(props: ComposerProps) {
   const limitK = Math.round((props.draftCtx || 16384) / 1024) + 'K';
   const hasImageMention = props.mentions.some((m) => m.kind === 'image');
   const hasChips =
-    props.planMode || props.visionMode || props.mentions.length > 0;
+    props.planMode || (props.vision.choice !== null && props.vision.kind !== 'cloud') || props.mentions.length > 0;
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items || []);
@@ -413,15 +416,30 @@ export function Composer(props: ComposerProps) {
                   </button>
                 </span>
               )}
-              {props.visionMode && (
+              {/* Only a chat's own choice shows: a "when needed" projector
+                  turned on, or an "always" one turned off (04 §2.4). */}
+              {props.vision.kind === 'when_needed' && props.vision.on && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orchid-blue/15 border border-orchid-blue/40 font-mono text-[10.5px] text-orchid-blue">
                   VISION (--mmproj)
-                  <button type="button" onClick={props.onToggleVisionOff} className="hover:text-white">
+                  <button type="button" title="Back to the model's setting (off)" onClick={props.onToggleVision} className="hover:text-white">
                     &times;
                   </button>
                 </span>
               )}
-              {hasImageMention && !props.visionMode && (
+              {props.vision.kind === 'always' && !props.vision.on && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-obsidian-elevated border border-obsidian-border font-mono text-[10.5px] text-obsidian-muted">
+                  VISION OFF
+                  <button type="button" title="Back to the model's setting (always on)" onClick={props.onToggleVision} className="hover:text-white">
+                    &times;
+                  </button>
+                </span>
+              )}
+              {hasImageMention && !props.vision.canSee && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orchid-amber/10 border border-orchid-amber/30 font-mono text-[10.5px] text-orchid-amber">
+                  This model can't see images
+                </span>
+              )}
+              {hasImageMention && props.vision.canSee && !props.vision.on && (
                 <button
                   type="button"
                   onClick={props.onEnableVision}

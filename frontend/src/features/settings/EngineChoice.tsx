@@ -74,6 +74,19 @@ export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppCo
             </select>
           </label>
         </div>
+        <label className="flex items-center gap-1.5 text-obsidian-muted">
+          Vision projector
+          <select
+            aria-label="Vision projector default"
+            className={selectCls}
+            value={config.vision_load_default}
+            onChange={(e) => void save({ vision_load_default: e.target.value as AppConfig['vision_load_default'] })}
+          >
+            <option value="always">Always loads</option>
+            <option value="when_needed">When needed (/vision)</option>
+          </select>
+          <span className="text-[11px]">for local models with a projector, unless the model says</span>
+        </label>
         {engines.some((e) => e.fit) && (
           <label className="flex items-start gap-2 text-obsidian-muted">
             <input type="checkbox" aria-label="Fit models to memory" checked={config.engine_fit} onChange={(e) => void save({ engine_fit: e.target.checked })} className="mt-0.5" />

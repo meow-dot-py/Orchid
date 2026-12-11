@@ -52,7 +52,7 @@ pub fn scan(paths: &RuntimePaths) -> Vec<(PathBuf, SessionMeta)> {
         if !folder.is_dir() {
             continue;
         }
-        if let Ok(meta) = read_json_file::<SessionMeta>(&folder.join(SESSION_FILE)) {
+        if let Ok(meta) = read_meta(&folder.join(SESSION_FILE)) {
             out.push((folder, meta));
         }
     }
@@ -68,7 +68,7 @@ pub fn damaged_folders(paths: &RuntimePaths) -> Vec<PathBuf> {
     };
     rd.flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && read_json_file::<SessionMeta>(&p.join(SESSION_FILE)).is_err())
+        .filter(|p| p.is_dir() && read_meta(&p.join(SESSION_FILE)).is_err())
         .collect()
 }
 
@@ -171,7 +171,7 @@ pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<Sessi
                 .unwrap_or_else(|| cfg.default_model_id.clone()),
             ctx: req.ctx.unwrap_or(cfg.session_defaults.ctx),
             effort: Effort::default(),
-            vision: false,
+            vision: None,
         },
         generation: Generation::default(),
         preset: preset.name,
@@ -197,7 +197,21 @@ pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<Sessi
 }
 
 pub fn get_meta(paths: &RuntimePaths, id: &str) -> io::Result<SessionMeta> {
-    read_json_file(&locate(paths, id)?.join(SESSION_FILE))
+    read_meta(&locate(paths, id)?.join(SESSION_FILE))
+}
+
+/// Read a `session.json`, bringing older schemas up to date in memory (the
+/// next save writes them): schema 2's `vision: false` was the default, not a
+/// choice, so it becomes "follow the model" (04-inference §2.4).
+pub(crate) fn read_meta(path: &Path) -> io::Result<SessionMeta> {
+    let mut meta: SessionMeta = read_json_file(path)?;
+    if meta.schema < 3 {
+        if meta.model.vision == Some(false) {
+            meta.model.vision = None;
+        }
+        meta.schema = SESSION_SCHEMA;
+    }
+    Ok(meta)
 }
 
 pub fn save_meta(paths: &RuntimePaths, meta: &mut SessionMeta) -> io::Result<()> {

@@ -42,7 +42,10 @@ async fn models(headers: HeaderMap) -> Response {
     if let Some(r) = refuse(&auth_of(&headers)) {
         return r;
     }
-    Json(json!({ "data": [{ "id": "models/gemini-x", "context_length": 1048576 }, { "id": "gemini-y" }] })).into_response()
+    Json(json!({ "data": [
+        { "id": "models/gemini-x", "context_length": 1048576, "architecture": { "input_modalities": ["text", "image"] } },
+        { "id": "gemini-y", "architecture": { "input_modalities": ["text"] } }
+    ] })).into_response()
 }
 
 async fn chat(AxumState(st): AxumState<Cloud>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -190,11 +193,14 @@ async fn test_cloud_provider_flow() {
     let (_, v) = h.post("/providers/gem/models/fetch", json!({})).await;
     assert_eq!(v["models"], json!(["gemini-x", "gemini-y"]));
     assert_eq!(v["contexts"], json!({ "gemini-x": 1048576 }), "reported context sizes come along");
-    let contexts = v["contexts"].clone();
-    let (_, v) = h.post("/providers/gem/models", json!({ "remote_models": ["gemini-x", "gemini-x", " "], "contexts": contexts })).await;
+    // Image input, when the provider reports it (04-inference §2.4).
+    assert_eq!(v["vision"], json!({ "gemini-x": true, "gemini-y": false }));
+    let (contexts, vision) = (v["contexts"].clone(), v["vision"].clone());
+    let (_, v) = h.post("/providers/gem/models", json!({ "remote_models": ["gemini-x", "gemini-x", " "], "contexts": contexts, "vision": vision })).await;
     assert_eq!(v["added"], json!(["gem-gemini-x"]));
     let added = v["models"].as_array().unwrap().iter().find(|m| m["id"] == "gem-gemini-x").unwrap().clone();
     assert_eq!(added["default_ctx"], 1048576);
+    assert_eq!(added["vision"], true);
 
     // A cloud session asks for confirmation first, then never touches the
     // local engine.

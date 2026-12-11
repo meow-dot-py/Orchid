@@ -18,8 +18,6 @@ const MB: u64 = 1024 * 1024;
 #[derive(Deserialize)]
 pub(crate) struct FitQuery {
     ctx: Option<u32>,
-    #[serde(default)]
-    vision: bool,
 }
 
 /// A `-ngl` value in `extra_args`, if any.
@@ -72,7 +70,8 @@ pub(crate) async fn models_fit_ep(State(state): State<AppState>, Query(q): Query
                 }
             }
             let ctx = q.ctx.unwrap_or(m.default_ctx).max(1024);
-            let mmproj_bytes = if q.vision {
+            // The projector counts only when it would load (04 §2.4).
+            let mmproj_bytes = if crate::inference::vision::effective(&paths, &cfg, m, None).on {
                 m.mmproj_path.as_deref().filter(|p| !p.trim().is_empty()).and_then(|p| std::fs::metadata(paths.resolve_project_path(p)).ok()).map(|md| md.len()).unwrap_or(0)
             } else {
                 0

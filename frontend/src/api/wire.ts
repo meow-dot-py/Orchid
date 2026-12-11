@@ -34,7 +34,7 @@ export interface SessionMetaWire {
   created_at: string;
   updated_at: string;
   pending_folder_rename: string | null;
-  model: { provider: string; model_id: string; ctx: number; effort: string; vision: boolean };
+  model: { provider: string; model_id: string; ctx: number; effort: string; vision: boolean | null };
   generation: { mode: 'model_default' | 'custom'; custom: SamplersConfig | null };
   preset: string;
   permissions: Record<string, PermissionLevel>;

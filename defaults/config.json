@@ -6,6 +6,7 @@
   "engine": "auto",
   "engine_device": "auto",
   "engine_fit": true,
+  "vision_load_default": "always",
   "engine_preference": [
     "CUDA",
     "ROCm",

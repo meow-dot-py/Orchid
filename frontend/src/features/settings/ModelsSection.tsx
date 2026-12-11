@@ -214,9 +214,23 @@ export function ModelsSection({
                   <input type="number" step={1024} className={inputCls} value={current.default_ctx} onChange={(e) => update({ default_ctx: Number(e.target.value) })} />
                 </Field>
                 {isCloudModel(current) ? (
-                  <Field label="Model name at the provider" error={errors.remote}>
-                    <input className={inputCls} value={current.remote_model || ''} onChange={(e) => update({ remote_model: e.target.value })} />
-                  </Field>
+                  <>
+                    <Field label="Model name at the provider" error={errors.remote}>
+                      <input className={inputCls} value={current.remote_model || ''} onChange={(e) => update({ remote_model: e.target.value })} />
+                    </Field>
+                    <Field label="Sees images" hint="Images go to it with every message (04 §2.4)">
+                      <select
+                        aria-label="Sees images"
+                        className={inputCls}
+                        value={current.vision === true ? 'yes' : current.vision === false ? 'no' : ''}
+                        onChange={(e) => update({ vision: e.target.value === '' ? null : e.target.value === 'yes' })}
+                      >
+                        <option value="">Provider default</option>
+                        <option value="yes">Yes</option>
+                        <option value="no">No (text only)</option>
+                      </select>
+                    </Field>
+                  </>
                 ) : (
                   <Field label="Type">
                     <select className={inputCls} value={current.type} onChange={(e) => update({ type: e.target.value as ModelProfile['type'] })}>
@@ -295,6 +309,20 @@ export function ModelsSection({
                   <Field label="Vision projector (mmproj)" hint="Optional">
                     <input className={inputCls} value={current.mmproj_path || ''} onChange={(e) => update({ mmproj_path: e.target.value || null })} />
                   </Field>
+                  {current.mmproj_path && (
+                    <Field label="Projector loads" hint="Always: every chat sees images, at the projector's memory cost. When needed: /vision turns it on per chat">
+                      <select
+                        aria-label="Projector loads"
+                        className={inputCls}
+                        value={current.vision_load || ''}
+                        onChange={(e) => update({ vision_load: (e.target.value || null) as ModelProfile['vision_load'] })}
+                      >
+                        <option value="">Default ({config.vision_load_default === 'when_needed' ? 'when needed' : 'always'})</option>
+                        <option value="always">Always</option>
+                        <option value="when_needed">When needed</option>
+                      </select>
+                    </Field>
+                  )}
                   <div className="grid grid-cols-3 gap-3">
                     {current.type === 'moe' && (
                       <Field label="Experts on CPU" hint="--n-cpu-moe; raise it if Engine shows spill">

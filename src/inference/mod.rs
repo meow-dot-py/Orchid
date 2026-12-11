@@ -10,5 +10,6 @@ pub mod generation;
 pub mod gguf;
 pub mod anthropic;
 pub mod providers;
+pub mod vision;
 
 pub use effort::Effort;

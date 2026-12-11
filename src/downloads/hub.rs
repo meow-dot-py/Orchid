@@ -19,18 +19,24 @@ pub const TOKEN_REQUIRED: &str = "hf_token_required";
 #[derive(Debug, Clone, Deserialize)]
 struct Lfs {
     #[serde(default)]
-    oid: Option<String>,
+    sha256: Option<String>,
 }
 
+/// One file of `GET /api/models/{repo}?blobs=true` (every path, subfolders
+/// included). The `tree` endpoint is rate-limited for anonymous use.
 #[derive(Debug, Clone, Deserialize)]
-struct Entry {
-    #[serde(rename = "type")]
-    kind: String,
-    path: String,
+struct Sibling {
+    rfilename: String,
     #[serde(default)]
     size: u64,
     #[serde(default)]
     lfs: Option<Lfs>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RepoInfo {
+    #[serde(default)]
+    siblings: Vec<Sibling>,
 }
 
 /// One remote file: path in the repo, size, SHA-256 (LFS).
@@ -64,11 +70,11 @@ fn status_error(status: u16) -> String {
     }
 }
 
-async fn tree(state: &AppState, repo: &str, dir: &str) -> Result<Vec<Entry>, String> {
+/// Every `.gguf` in the repo, from one model-info request.
+pub async fn files(state: &AppState, repo: &str) -> Result<Vec<RemoteFile>, String> {
     let s = Sources::load(&state.paths);
     let (http, token) = http(state, &s);
-    let path = if dir.is_empty() { String::new() } else { format!("/{dir}") };
-    let url = format!("{}/api/models/{repo}/tree/main{path}", s.huggingface.trim_end_matches('/'));
+    let url = format!("{}/api/models/{repo}?blobs=true", s.huggingface.trim_end_matches('/'));
     let mut req = http.get(&url);
     if let Some(t) = &token {
         req = req.bearer_auth(t);
@@ -77,26 +83,13 @@ async fn tree(state: &AppState, repo: &str, dir: &str) -> Result<Vec<Entry>, Str
     if !resp.status().is_success() {
         return Err(status_error(resp.status().as_u16()));
     }
-    resp.json().await.map_err(|e| format!("Hugging Face: {e}"))
-}
-
-/// Every `.gguf` in the repo: the root and one level of folders (where
-/// repos keep split quantizations).
-pub async fn files(state: &AppState, repo: &str) -> Result<Vec<RemoteFile>, String> {
-    let mut out = Vec::new();
-    let root = tree(state, repo, "").await?;
-    for e in &root {
-        if e.kind == "directory" {
-            for f in tree(state, repo, &e.path).await? {
-                if f.kind == "file" && f.path.to_ascii_lowercase().ends_with(".gguf") {
-                    out.push(RemoteFile { sha256: f.lfs.and_then(|l| l.oid), path: f.path, size: f.size });
-                }
-            }
-        } else if e.kind == "file" && e.path.to_ascii_lowercase().ends_with(".gguf") {
-            out.push(RemoteFile { path: e.path.clone(), size: e.size, sha256: e.lfs.clone().and_then(|l| l.oid) });
-        }
-    }
-    Ok(out)
+    let info: RepoInfo = resp.json().await.map_err(|e| format!("Hugging Face: {e}"))?;
+    Ok(info
+        .siblings
+        .into_iter()
+        .filter(|f| f.rfilename.to_ascii_lowercase().ends_with(".gguf"))
+        .map(|f| RemoteFile { sha256: f.lfs.and_then(|l| l.sha256), path: f.rfilename, size: f.size })
+        .collect())
 }
 
 fn shard_re() -> regex::Regex {

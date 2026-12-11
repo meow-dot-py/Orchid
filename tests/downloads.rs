@@ -107,7 +107,7 @@ async fn dl(AxumState(m): AxumState<Mock>, AxumPath(name): AxumPath<String>, h: 
 }
 
 async fn tree(AxumState(m): AxumState<Mock>, AxumPath((org, repo)): AxumPath<(String, String)>, h: HeaderMap) -> Response {
-    m.record(&format!("tree/{org}/{repo}"), &h);
+    m.record(&format!("info/{org}/{repo}"), &h);
     if org == "gated" && h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer hf_secret_123") {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -119,9 +119,9 @@ async fn tree(AxumState(m): AxumState<Mock>, AxumPath((org, repo)): AxumPath<(St
         .unwrap()
         .iter()
         .filter_map(|(k, b)| k.strip_prefix(&prefix).map(|p| (k.clone(), p.to_string(), b.clone())))
-        .map(|(k, p, b)| json!({ "type": "file", "path": p, "size": b.len(), "lfs": { "oid": bad.get(&k).cloned().unwrap_or_else(|| sha(&b)), "size": b.len() } }))
+        .map(|(k, p, b)| json!({ "rfilename": p, "size": b.len(), "lfs": { "sha256": bad.get(&k).cloned().unwrap_or_else(|| sha(&b)), "size": b.len() } }))
         .collect();
-    Json(list).into_response()
+    Json(json!({ "siblings": list })).into_response()
 }
 
 async fn resolve(AxumState(m): AxumState<Mock>, AxumPath((org, repo, path)): AxumPath<(String, String, String)>, h: HeaderMap) -> Response {
@@ -170,7 +170,7 @@ impl H {
         let r = Router::new()
             .route("/repos/ggml-org/llama.cpp/releases", get(releases))
             .route("/dl/:name", get(dl))
-            .route("/api/models/:org/:repo/tree/main", get(tree))
+            .route("/api/models/:org/:repo", get(tree))
             .route("/:org/:repo/resolve/main/*path", get(resolve))
             .with_state(mock.clone());
         tokio::spawn(async move { axum::serve(l, r).await.ok() });

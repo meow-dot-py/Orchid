@@ -533,13 +533,13 @@ fn hub_router(base: String) -> Router {
         )
         .route("/dl/engine.zip", get(move || { let z = zip.clone(); async move { z } }))
         .route(
-            "/api/models/e2e/tiny/tree/main",
+            "/api/models/e2e/tiny",
             get(move || async move {
-                Json(json!([
-                    { "type": "file", "path": "tiny-Q4_K_M.gguf", "size": mlen },
-                    { "type": "file", "path": "tiny-Q8_0.gguf", "size": mlen },
-                    { "type": "file", "path": "README.md", "size": 10 }
-                ]))
+                Json(json!({ "siblings": [
+                    { "rfilename": "tiny-Q4_K_M.gguf", "size": mlen },
+                    { "rfilename": "tiny-Q8_0.gguf", "size": mlen },
+                    { "rfilename": "README.md", "size": 10 }
+                ] }))
             }),
         )
         .route(

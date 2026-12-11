@@ -1887,3 +1887,49 @@ async fn test_vision_per_model() {
     std::fs::write(&p, doc.to_string()).unwrap();
     assert_eq!(orchid::library::get_meta(&h.paths, &sid).unwrap().model.vision, None);
 }
+
+/// Phase 7.11 gate (05-agent §5, decision 0038): a command flagged as an
+/// install or download asks even with commands on auto while the guard is
+/// on, and runs without asking when it is off; the card carries the flag.
+#[tokio::test]
+async fn test_installs_ask_even_on_auto() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "shell": "auto" } })).await;
+    // Harmless, but it names a downloader.
+    let cmd = "echo curl";
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) }, Script::Text("ok")]);
+    let t = h.send(&sid, "check", json!([])).await;
+    let ask = h.approval(&t).await;
+    assert_eq!(ask["data"]["name"], "run_command");
+    assert_eq!(ask["data"]["preview"]["installs"], json!(["Downloads from the network"]), "{ask}");
+    let id = ask["data"]["approval_id"].as_str().unwrap().to_string();
+    h.post(&format!("/turns/{t}/approvals/{id}"), json!({ "approved": true })).await;
+    h.finished(&t).await;
+
+    // Guard off: auto runs it straight away.
+    let r = h.c.put(h.url("/config")).json(&json!({ "guards": { "ask_on_installs": false } })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) }, Script::Text("ok")]);
+    let t2 = h.send(&sid, "again", json!([])).await;
+    let fin = h.finished(&t2).await;
+    let asked = h.events.lock().unwrap().iter().any(|e| e["type"] == "turn.approval_required" && e["turn_id"] == t2.as_str());
+    assert!(!asked, "no approval with the guard off");
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+}
+
+/// The install rules are in every system prompt; "never on the host" only in
+/// Keiki (05-agent §2.1).
+#[test]
+fn test_install_prompts() {
+    use orchid::library::{create_session, NewSession};
+    for portable in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let paths = RuntimePaths::for_test(tmp.path(), portable);
+        paths.ensure_dirs().unwrap();
+        let cfg = orchid::profile::config::load_config(&paths).unwrap();
+        let meta = create_session(&paths, NewSession { title: Some("p"), preset: &cfg.session_defaults.preset, model_id: None, ctx: None }).unwrap();
+        let prompt = orchid::agent::build_system_prompt(&paths, &meta);
+        assert!(prompt.contains("<installing_tools>"));
+        assert_eq!(prompt.contains("<portable_mode>"), portable);
+    }
+}

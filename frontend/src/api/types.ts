@@ -43,6 +43,56 @@ export interface AgentGuards {
   loop_repeats: number | null;
   repeat_call_block: boolean;
   output_cleanup: boolean;
+  /** Installs and downloads ask even on auto (05-agent §5). */
+  ask_on_installs: boolean;
+}
+
+/** Opt-in downloads (04-inference §2.5). */
+export interface DownloadFile {
+  name: string;
+  size: number;
+  done: number;
+  sha256?: string | null;
+}
+export interface DownloadItem {
+  id: string;
+  kind: 'engine' | 'model';
+  label: string;
+  files: DownloadFile[];
+  state: 'queued' | 'running' | 'paused' | 'failed' | 'done';
+  error?: string | null;
+  verified?: 'sha256' | 'size' | null;
+  /** Live, from download.progress. */
+  bytes_per_s?: number;
+  live_done?: number;
+}
+export interface EngineReleaseRow {
+  row: number;
+  gpu: string;
+  backend: string;
+  suggested: boolean;
+  asset: string;
+  companion?: string | null;
+  size: number;
+  folder: string;
+}
+export interface HubFile {
+  name: string;
+  size: number;
+  shards: number;
+  quant?: string | null;
+  mmproj: boolean;
+}
+export interface CatalogModel {
+  label: string;
+  repo: string;
+  quant: string;
+  note?: string;
+}
+export interface CatalogTier {
+  vram_mb: number;
+  label: string;
+  models: CatalogModel[];
 }
 
 /** One agent setting's allowed values, from `GET /config/agent`. */
@@ -247,6 +297,8 @@ export interface ToolStep {
     command?: string;
     code?: string;
     risky?: string[];
+    /** Install and download flags (05-agent §5). */
+    installs?: string[];
     /** Generic previews (e.g. delegate): one line on what happens. */
     note?: string;
     args?: Record<string, unknown>;

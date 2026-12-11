@@ -1,0 +1,30 @@
+{
+  "_comment": "Flags on the approval card of run_command and run_python (05-agent §5, decision 0038). Patterns are case-insensitive regexes over the command or code. kind `install` marks installs and downloads: an amber Installs / Network badge, and with guards.ask_on_installs the call asks even on auto. Word matching is a cue, not a parser: a match never blocks by itself. A copy in Profile/ wins.",
+  "flags": [
+    { "label": "Installs software", "kind": "install", "patterns": [
+      "\\b(winget|choco|scoop)\\s+(install|upgrade|update)\\b",
+      "\\b(pip3?|py\\s+-m\\s+pip|python3?\\s+-m\\s+pip)\\s+install\\b",
+      "\\buv\\s+(pip\\s+install|add|tool\\s+install)\\b",
+      "\\b(npm|pnpm)\\s+(install|i|add|update)\\b",
+      "\\byarn\\s+(add|install|global\\s+add)\\b",
+      "\\bbun\\s+(install|add|i)\\b",
+      "\\b(npx|bunx|pnpx)\\b",
+      "\\bcargo\\s+install\\b",
+      "\\brustup\\b",
+      "\\bmsiexec\\b",
+      "\\b(install-module|install-package|install-script|add-appxpackage)\\b",
+      "\\b(apt|apt-get|dnf|yum|pacman|brew)\\s+install\\b"
+    ] },
+    { "label": "Downloads from the network", "kind": "install", "patterns": [
+      "\\b(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer)\\b",
+      "\\bnet\\.webclient\\b",
+      "\\burllib\\.request\\b",
+      "\\brequests\\.(get|post)\\b",
+      "\\bgit\\s+clone\\b"
+    ] },
+    { "label": "Recursive delete", "kind": "danger", "patterns": ["\\b(remove-item|rm\\s+-rf|del\\s+/s|rmdir\\s+/s|shutil\\.rmtree)\\b"] },
+    { "label": "Disk formatting", "kind": "danger", "patterns": ["\\b(format-volume|diskpart|clear-disk)\\b"] },
+    { "label": "System / process control", "kind": "danger", "patterns": ["\\b(start-process|reg\\s+(add|delete)|shutdown|stop-computer|restart-computer)\\b"] },
+    { "label": "Path outside the workspace", "kind": "danger", "patterns": ["(\\.\\.[\\\\/]|c:\\\\windows|hklm:|hkcu:)"] }
+  ]
+}

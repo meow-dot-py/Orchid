@@ -536,7 +536,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     continue;
                 }
                 let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-                let force_ask = name == "delegate" && subagent::needs_cloud_confirmation(&ctx, tc);
+                let force_ask = (name == "delegate" && subagent::needs_cloud_confirmation(&ctx, tc)) || asks_for_install(&ctx, &cfg, tc);
                 match authorize_tool(&ctx, tc, round_idx, &stop, force_ask).await {
                     Authorized::Finished(rec) => slots[i] = Some(rec),
                     Authorized::Ready(mut rec, def) => match def.name {
@@ -833,6 +833,18 @@ fn has_markup(v: &Value, markers: &[String]) -> bool {
         Value::Object(o) => o.values().any(|x| has_markup(x, markers)),
         _ => false,
     }
+}
+
+/// With `guards.ask_on_installs`, a `run_command` / `run_python` call flagged
+/// as installing or downloading asks even when its group is `auto`
+/// (05-agent §5, decision 0038).
+pub(super) fn asks_for_install(ctx: &TurnCtx<'_>, cfg: &crate::profile::config::AppConfig, tc: &Value) -> bool {
+    if !cfg.guards.ask_on_installs {
+        return false;
+    }
+    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+    let raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+    crate::tools::exec_web::installs_flagged(ctx.paths, name, raw)
 }
 
 /// Permission step: fresh level check, and an approval card when the level

@@ -28,6 +28,9 @@ pub struct Guards {
     pub repeat_call_block: bool,
     /// Cut template leaks and fake turns; refuse or clean garbled calls.
     pub output_cleanup: bool,
+    /// A call flagged as installing or downloading asks even on `auto`
+    /// (05-agent §5, decision 0038).
+    pub ask_on_installs: bool,
 }
 
 impl Default for Guards {
@@ -149,6 +152,13 @@ pub struct Limits {
     pub gguf_max_entries: u64,
 }
 
+/// Opt-in downloads (04-inference §2.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadsCfg {
+    /// Free disk space kept beyond the download's size.
+    pub disk_margin_mb: u64,
+}
+
 /// The fit estimate's allowances (04-inference §3.3) and the benchmark length
 /// (§3.5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +195,8 @@ pub struct AppConfig {
     pub engine_fit: bool,
     /// Fit estimate allowances (04-inference §3.3).
     pub fit_estimate: FitEstimate,
+    /// Opt-in downloads (04-inference §2.5).
+    pub downloads: DownloadsCfg,
     /// When a local model's projector loads unless the model says
     /// (`always` or `when_needed`, 04-inference §2.4).
     pub vision_load_default: String,

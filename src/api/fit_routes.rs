@@ -27,7 +27,7 @@ fn ngl_in_extra(m: &ModelProfile) -> Option<u32> {
 }
 
 /// The device the next load uses and its free memory; `None` device = CPU.
-fn device(paths: &crate::platform::paths::RuntimePaths, cfg: &AppConfig) -> Option<(engines::Selection, Option<(String, u64)>)> {
+fn device(paths: &crate::platform::paths::RuntimePaths, cfg: &AppConfig) -> Option<Dev> {
     let list = engines::catalog(paths, cfg);
     let sel = engines::select(&list, cfg).ok()?;
     if sel.cpu {
@@ -40,6 +40,50 @@ fn device(paths: &crate::platform::paths::RuntimePaths, cfg: &AppConfig) -> Opti
     }
     .map(|d| (d.id.clone(), d.free_mb));
     Some((sel, dev))
+}
+
+type Dev = (engines::Selection, Option<(String, u64)>);
+
+/// One model's estimate on the device the next load uses.
+fn estimate_one(cfg: &AppConfig, dev: Option<&Dev>, ram_mb: u64, m: &ModelProfile, h: &gguf::GgufInfo, ctx: u32, mmproj_bytes: u64) -> Value {
+    let Some((sel, d)) = dev else {
+        return json!({ "badge": "unknown", "reason": "no working engine to place it on" });
+    };
+    let mode = match placement(m, cfg, sel, None) {
+        Placement::Cpu => Mode::Cpu,
+        Placement::Fit => Mode::Fit,
+        Placement::Layers => match m.gpu_layers.map(|g| g.max(0) as u32).or_else(|| ngl_in_extra(m)) {
+            Some(n) => Mode::Layers(n),
+            None if m.extra_args.iter().any(|a| a == "--fit" || a == "-fit") => Mode::Fit,
+            None => Mode::Layers(99),
+        },
+    };
+    let inp = Inputs { info: h, model: m, ctx, mmproj_bytes, mode, free_vram_mb: d.as_ref().map(|x| x.1), ram_available_mb: ram_mb, allow: &cfg.fit_estimate };
+    json!(estimate(&inp))
+}
+
+fn header_json(h: &gguf::GgufInfo) -> Value {
+    json!({
+        "architecture": h.architecture, "name": h.name, "layers": h.layers, "experts": h.experts,
+        "experts_used": h.experts_used, "native_ctx": h.native_ctx, "weights_mb": h.weights_bytes / MB,
+        "expert_mb": h.expert_bytes / MB, "thinking_template": h.thinking_template, "shards": h.shards,
+    })
+}
+
+/// A remote file's facts and estimate (04 §2.5 Models item 2): as a freshly
+/// scanned model would load, at the shipped context capped at its own.
+pub(crate) fn estimate_remote(paths: &crate::platform::paths::RuntimePaths, h: &gguf::GgufInfo) -> Value {
+    let cfg = load_config(paths).unwrap_or_default();
+    let dev = device(paths, &cfg);
+    let ram_mb = crate::platform::hardware::memory_bytes().1 / MB;
+    let default_ctx = ModelProfile::default().default_ctx;
+    let ctx = h.native_ctx.filter(|n| *n > 0).map(|n| (n.min(u32::MAX as u64) as u32).min(default_ctx)).unwrap_or(default_ctx);
+    let m = ModelProfile {
+        model_type: if h.experts > 0 { crate::profile::config::ModelKind::Moe } else { crate::profile::config::ModelKind::Dense },
+        default_ctx: ctx,
+        ..ModelProfile::default()
+    };
+    json!({ "header": header_json(h), "ctx": ctx, "estimate": estimate_one(&cfg, dev.as_ref(), ram_mb, &m, h, ctx, 0) })
 }
 
 /// Facts and estimate for every local model (04-inference §3.3).
@@ -57,13 +101,7 @@ pub(crate) async fn models_fit_ep(State(state): State<AppState>, Query(q): Query
             let header = if m.gguf_path.trim().is_empty() { Err("no model file set".to_string()) } else { gguf::read_cached(&file, bounds) };
             let mut entry = json!({ "id": m.id });
             match &header {
-                Ok(h) => {
-                    entry["header"] = json!({
-                        "architecture": h.architecture, "name": h.name, "layers": h.layers, "experts": h.experts,
-                        "experts_used": h.experts_used, "native_ctx": h.native_ctx, "weights_mb": h.weights_bytes / MB,
-                        "expert_mb": h.expert_bytes / MB, "thinking_template": h.thinking_template, "shards": h.shards,
-                    });
-                }
+                Ok(h) => entry["header"] = header_json(h),
                 Err(e) => {
                     entry["header"] = Value::Null;
                     entry["damaged"] = json!(e);
@@ -76,22 +114,9 @@ pub(crate) async fn models_fit_ep(State(state): State<AppState>, Query(q): Query
             } else {
                 0
             };
-            let est = match (&header, &dev) {
-                (Ok(h), Some((sel, d))) => {
-                    let mode = match placement(m, &cfg, sel, None) {
-                        Placement::Cpu => Mode::Cpu,
-                        Placement::Fit => Mode::Fit,
-                        Placement::Layers => match m.gpu_layers.map(|g| g.max(0) as u32).or_else(|| ngl_in_extra(m)) {
-                            Some(n) => Mode::Layers(n),
-                            None if m.extra_args.iter().any(|a| a == "--fit" || a == "-fit") => Mode::Fit,
-                            None => Mode::Layers(99),
-                        },
-                    };
-                    let inp = Inputs { info: h, model: m, ctx, mmproj_bytes, mode, free_vram_mb: d.as_ref().map(|x| x.1), ram_available_mb: ram_mb, allow: &cfg.fit_estimate };
-                    json!(estimate(&inp))
-                }
-                (Err(_), _) => json!({ "badge": "unknown", "reason": "the model file can't be read" }),
-                (_, None) => json!({ "badge": "unknown", "reason": "no working engine to place it on" }),
+            let est = match &header {
+                Ok(h) => estimate_one(&cfg, dev.as_ref(), ram_mb, m, h, ctx, mmproj_bytes),
+                Err(_) => json!({ "badge": "unknown", "reason": "the model file can't be read" }),
             };
             entry["estimate"] = est;
             entry["ctx"] = json!(ctx);

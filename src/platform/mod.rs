@@ -1,5 +1,6 @@
 //! OS-facing primitives: runtime roots, Job Objects, hardware probe.
 pub mod credentials;
+pub mod disk;
 pub mod dialogs;
 pub mod gpu_memory;
 pub mod hardware;

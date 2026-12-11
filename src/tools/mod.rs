@@ -352,20 +352,16 @@ pub fn build_approval_preview(
             let verb = if name == "move_file" { "Moves" } else { "Copies" };
             json!({ "kind": "generic", "args": args, "note": format!("{verb} {from} to {to}.") })
         }
-        "run_command" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            json!({
-                "kind": "shell",
-                "command": cmd,
-                "risky": exec_web::detect_risky_command(cmd),
-            })
-        }
-        "run_python" => {
-            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            json!({
-                "kind": "python",
-                "code": code,
-            })
+        "run_command" | "run_python" => {
+            let (kind, key) = if name == "run_command" { ("shell", "command") } else { ("python", "code") };
+            let text = args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            // Every matching flag; installs and downloads also as a badge
+            // (05-agent §5, decision 0038).
+            let flags = exec_web::flags_for(Some(paths), text);
+            let of = |install: bool| flags.iter().filter(|f| (f.kind == "install") == install).map(|f| f.label.clone()).collect::<Vec<_>>();
+            let mut v = json!({ "kind": kind, "risky": of(false), "installs": of(true) });
+            v[key] = json!(text);
+            v
         }
         "delegate" => {
             let model_id = args.get("model_id").and_then(|v| v.as_str()).unwrap_or("");

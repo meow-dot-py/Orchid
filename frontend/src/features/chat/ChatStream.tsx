@@ -260,11 +260,20 @@ function ToolStepCard({
               {step.name} {step.preview.path ? `· ${step.preview.path}` : ''}
             </span>
             {step.is_subprocess && <p>Runs with your Windows account permissions, including access to files and the network.</p>}
-            {step.preview.risky && step.preview.risky.length > 0 && (
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-crimson/20 text-orchid-crimson border border-orchid-crimson/30">
-                {step.preview.risky[0]}
+            {/* Every flag the command matched (05-agent §5, decision 0038). */}
+            {step.preview.installs && step.preview.installs.length > 0 && (
+              <span
+                title={`${step.preview.installs.join(', ')}. Asks even on auto while Settings → Agent → Ask before installs and downloads is on.`}
+                className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-amber/20 text-orchid-amber border border-orchid-amber/30 shrink-0"
+              >
+                Installs / Network
               </span>
             )}
+            {(step.preview.risky || []).map((r) => (
+              <span key={r} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-crimson/20 text-orchid-crimson border border-orchid-crimson/30 shrink-0">
+                {r}
+              </span>
+            ))}
           </div>
           <span
             className={`font-mono text-[10px] px-1.5 py-0.5 rounded uppercase shrink-0 ${badgeCls} ${

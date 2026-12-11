@@ -166,6 +166,10 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
     } else if last_user.contains("DELEGATE") {
         Some(json!({ "index": 0, "id": "c_delegate", "function": { "name": "delegate",
             "arguments": json!({ "model_id": "e2e", "task": "List three orchid colors." }).to_string() } }))
+    } else if last_user.contains("INSTALLER") {
+        // A command the card flags as an install (05-agent §5); declined in the test.
+        Some(json!({ "index": 0, "id": "c_install", "function": { "name": "run_command",
+            "arguments": json!({ "command": "winget install Example.Tool" }).to_string() } }))
     } else if last_user.contains("TASKS") {
         Some(json!({ "index": 0, "id": "c_tasks", "function": { "name": "update_tasks",
             "arguments": json!({ "items": [ { "text": "Plan the work", "status": "done" },
@@ -326,6 +330,11 @@ async fn main() {
         .route("/pcbox/v1/chat/completions", post(pcbox_chat))
         .route("/pcbox/v1/models", get(|| async { Json(json!({ "data": [{ "id": "m" }] })) }));
     tokio::spawn(async move { axum::serve(pcbox, pcbox_routes).await.ok() });
+    // GitHub and Hugging Face stand-ins for opt-in downloads (04 §2.5).
+    let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_base = format!("http://{}", hub.local_addr().unwrap());
+    let hub_routes = hub_router(hub_base.clone());
+    tokio::spawn(async move { axum::serve(hub, hub_routes).await.ok() });
 
     // Demo mode shows a realistic model id in the answer footer.
     let local_id = if demo() { "qwen3.5-9b" } else { "e2e" };
@@ -428,6 +437,16 @@ async fn main() {
         json!({ "servers": [{ "label": "PC Box server", "port": pcbox_port, "path": "/pcbox/v1" }] }).to_string(),
     )
     .unwrap();
+    std::fs::write(
+        paths.profile_dir().join("download-sources.json"),
+        json!({ "github_api": hub_base, "llama_repo": "ggml-org/llama.cpp", "huggingface": hub_base, "hosts": [hub_base] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.profile_dir().join("catalog.json"),
+        json!({ "tiers": [{ "vram_mb": 0, "label": "Any PC", "models": [{ "label": "Tiny Test", "repo": "e2e/tiny", "quant": "Q4_K_M", "note": "A few kilobytes." }] }] }).to_string(),
+    )
+    .unwrap();
     let creds = CredentialStore::new(true);
     creds.set("mockcloud", "good").unwrap();
 
@@ -478,4 +497,68 @@ fn tiny_moe_gguf() -> Vec<u8> {
     }
     out.resize(out.len() + off as usize, 0);
     out
+}
+
+/// The e2e engine zip: a build holding only a stand-in server binary.
+fn engine_zip() -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file(orchid::inference::engines::exe_name(), opt).unwrap();
+        std::io::Write::write_all(&mut w, b"stand-in").unwrap();
+        w.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+/// GitHub releases and a Hugging Face repo (`e2e/tiny`), served locally.
+fn hub_router(base: String) -> Router {
+    let zip = engine_zip();
+    let model = tiny_moe_gguf();
+    let (zlen, mlen) = (zip.len(), model.len());
+    let b1 = base.clone();
+    Router::new()
+        .route(
+            "/repos/ggml-org/llama.cpp/releases",
+            get(move || {
+                let base = b1.clone();
+                async move {
+                    Json(json!([{ "tag_name": "b9000", "draft": false, "assets": [
+                        { "name": "llama-b9000-bin-win-vulkan-x64.zip", "size": zlen, "browser_download_url": format!("{base}/dl/engine.zip") },
+                        { "name": "llama-b9000-bin-win-cpu-x64.zip", "size": zlen, "browser_download_url": format!("{base}/dl/engine.zip") }
+                    ] }]))
+                }
+            }),
+        )
+        .route("/dl/engine.zip", get(move || { let z = zip.clone(); async move { z } }))
+        .route(
+            "/api/models/e2e/tiny/tree/main",
+            get(move || async move {
+                Json(json!([
+                    { "type": "file", "path": "tiny-Q4_K_M.gguf", "size": mlen },
+                    { "type": "file", "path": "tiny-Q8_0.gguf", "size": mlen },
+                    { "type": "file", "path": "README.md", "size": 10 }
+                ]))
+            }),
+        )
+        .route(
+            "/e2e/tiny/resolve/main/:file",
+            get(move |headers: axum::http::HeaderMap| {
+                let m = model.clone();
+                async move {
+                    // Ranges for the header read: `bytes=0-N`.
+                    let end = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.strip_prefix("bytes=0-"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .map(|n| (n + 1).min(m.len()));
+                    match end {
+                        Some(e) => Response::builder().status(206).body(Body::from(m[..e].to_vec())).unwrap(),
+                        None => Response::builder().status(200).body(Body::from(m)).unwrap(),
+                    }
+                }
+            }),
+        )
 }

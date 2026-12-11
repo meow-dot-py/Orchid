@@ -8,8 +8,10 @@ import { GeneralSection } from './GeneralSection';
 import { ModelsSection } from './ModelsSection';
 import { AboutSection, EngineSection, PermissionsSection, ProfileSection, SHORTCUTS, ShortcutsSection } from './OtherSections';
 import { ProvidersPanel } from './ProvidersPanel';
+import { DownloadsSection } from './DownloadsSection';
+import { useDownloads } from '../../state/downloads';
 
-export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engine' | 'agent' | 'permissions' | 'shortcuts' | 'about';
+export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engine' | 'agent' | 'permissions' | 'downloads' | 'shortcuts' | 'about';
 
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
@@ -20,6 +22,7 @@ const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
   { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
+  { id: 'downloads', label: 'Downloads', keywords: 'download hugging face engine llama.cpp build progress resume' },
   { id: 'shortcuts', label: 'Shortcuts', keywords: `keyboard keys ${SHORTCUTS.map(([k, w]) => `${k} ${w}`).join(' ')}` },
   { id: 'about', label: 'About', keywords: 'version edition home runtime keiki' },
 ];
@@ -60,10 +63,12 @@ export function SettingsModal(props: SettingsModalProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const downloads = useDownloads();
   const visible = useMemo(() => {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return SECTIONS.filter((s) => words.every((w) => `${s.label} ${s.keywords}`.toLowerCase().includes(w)));
-  }, [query]);
+    // Downloads shows once there is something in it (07-ui §6).
+    return SECTIONS.filter((s) => (s.id !== 'downloads' || downloads.length > 0 || tab === 'downloads') && words.every((w) => `${s.label} ${s.keywords}`.toLowerCase().includes(w)));
+  }, [query, downloads.length, tab]);
   useEffect(() => {
     if (visible.length && !visible.some((s) => s.id === tab)) setTab(visible[0].id);
   }, [visible, tab]);
@@ -128,8 +133,10 @@ export function SettingsModal(props: SettingsModalProps) {
                 onModelsSaved={props.onModelsSaved}
                 onConfigSaved={props.onConfigSaved}
                 onToast={onToast}
+                onOpenDownloads={() => setTab('downloads')}
               />
             )}
+            {tab === 'downloads' && <DownloadsSection onToast={onToast} />}
             {tab === 'providers' && (
               <ProvidersPanel
                 config={config}

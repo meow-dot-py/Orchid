@@ -465,7 +465,7 @@ async fn agent_rounds(
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await
             } else {
-                match authorize_tool(&child, tc, r, stop, false).await {
+                match authorize_tool(&child, tc, r, stop, super::turn::asks_for_install(&child, cfg, tc)).await {
                     Authorized::Finished(rec) => rec,
                     Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
                 }

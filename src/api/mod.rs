@@ -4,8 +4,9 @@
 mod auth;
 mod checkpoint_routes;
 mod engine_routes;
+mod download_routes;
 mod file_routes;
-mod fit_routes;
+pub(crate) mod fit_routes;
 mod profile_routes;
 mod provider_routes;
 mod session_routes;
@@ -74,6 +75,8 @@ pub struct AppState {
     pub use_recycle_bin: bool,
     /// Who this Orchid is (02-architecture §1, decision 0030).
     pub instance: Arc<Instance>,
+    /// Opt-in downloads (04-inference §2.5).
+    pub downloads: crate::downloads::Manager,
 }
 
 /// This process's identity for the own-server check, and the way to bring
@@ -102,6 +105,7 @@ impl AppState {
     }
 
     pub fn with_credentials(paths: RuntimePaths, creds: CredentialStore) -> Self {
+        let paths_for_downloads = paths.clone();
         Self {
             paths: Arc::new(paths),
             engine: LlamaEngine::new(),
@@ -112,6 +116,7 @@ impl AppState {
             creds,
             use_recycle_bin: true,
             instance: Arc::new(Instance::new()),
+            downloads: crate::downloads::Manager::load(&paths_for_downloads),
         }
     }
 
@@ -206,6 +211,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/engine/load", post(engine_load_ep))
         .route("/engine/unload", post(engine_unload_ep))
         .route("/engine/fix", post(engine_fix_ep))
+        .route("/engine/releases", get(download_routes::releases_ep))
+        .route("/engine/download", post(download_routes::engine_download_ep))
+        .route("/downloads", get(download_routes::list_ep))
+        .route("/downloads/:id", axum::routing::delete(download_routes::cancel_ep))
+        .route("/downloads/:id/pause", post(download_routes::pause_ep))
+        .route("/downloads/:id/resume", post(download_routes::resume_ep))
+        .route("/models/hub", get(download_routes::hub_files_ep))
+        .route("/models/hub/header", get(download_routes::hub_header_ep))
+        .route("/models/download", post(download_routes::model_download_ep))
+        .route("/models/catalog", get(download_routes::catalog_ep))
+        .route("/credentials/huggingface", axum::routing::put(download_routes::put_hf_token_ep).delete(download_routes::delete_hf_token_ep))
         .route("/events", get(events_ep))
         .route("/sessions", get(list_sessions_ep).post(create_session_ep))
         .route(

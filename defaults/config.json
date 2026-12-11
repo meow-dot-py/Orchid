@@ -81,6 +81,9 @@
     "gguf_header_max_mb": 64,
     "gguf_max_entries": 100000
   },
+  "downloads": {
+    "disk_margin_mb": 2048
+  },
   "fit_estimate": {
     "overhead_mb": 600,
     "margin_mb": 1024,
@@ -91,7 +94,8 @@
     "loop_span_chars": null,
     "loop_repeats": null,
     "repeat_call_block": true,
-    "output_cleanup": true
+    "output_cleanup": true,
+    "ask_on_installs": true
   },
   "call_arg_trailers": ["</parameter>"],
   "call_markup_markers": [

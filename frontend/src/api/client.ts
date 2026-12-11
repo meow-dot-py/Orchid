@@ -13,8 +13,13 @@ import type {
   SessionDetail,
   SessionFileInfo,
   SessionSummary,
+  CatalogTier,
+  DownloadItem,
+  EngineReleaseRow,
   FitReport,
+  HubFile,
   LocalServer,
+  ModelFit,
   ModelBenchmark,
   ProviderInfo,
   ProviderPreset,
@@ -95,6 +100,7 @@ export const api = {
   /** A partial update merged on the server (agent fields are range-checked). */
   patchConfig: (patch: Record<string, unknown>) => req<AppConfig>('/api/config', put(patch)),
 
+  getModels: () => req<{ models: ModelProfile[] }>('/api/models'),
   saveModels: (models: ModelProfile[]) => req<{ models: ModelProfile[] }>('/api/models', put({ models })),
   getCheckpoints: (id: string) => req<{ turns: CheckpointTurn[] }>(`${sid(id)}/checkpoints`),
   getCheckpointDiff: (id: string, turnId: string) =>
@@ -146,6 +152,20 @@ export const api = {
       post({ remote_models: remoteModels, contexts, vision })
     ),
   modelsFit: () => req<FitReport>('/api/models/fit'),
+  // Opt-in downloads (04-inference §2.5).
+  listDownloads: () => req<{ downloads: DownloadItem[] }>('/api/downloads'),
+  pauseDownload: (id: string) => req<{ downloads: DownloadItem[] }>(`/api/downloads/${id}/pause`, post()),
+  resumeDownload: (id: string) => req<{ downloads: DownloadItem[] }>(`/api/downloads/${id}/resume`, post()),
+  cancelDownload: (id: string) => req<{ downloads: DownloadItem[] }>(`/api/downloads/${id}`, { method: 'DELETE' }),
+  engineReleases: () => req<{ build: string; rows: EngineReleaseRow[] }>('/api/engine/releases'),
+  engineDownload: (row: number) => req<{ id: string }>('/api/engine/download', post({ row })),
+  hubFiles: (repo: string) => req<{ repo: string; files: HubFile[] }>(`/api/models/hub?repo=${encodeURIComponent(repo)}`),
+  hubHeader: (repo: string, file: string) =>
+    req<Pick<ModelFit, 'header' | 'estimate' | 'ctx'>>(`/api/models/hub/header?repo=${encodeURIComponent(repo)}&file=${encodeURIComponent(file)}`),
+  modelDownload: (repo: string, file: string, mmproj?: string | null) =>
+    req<{ id: string }>('/api/models/download', post({ repo, file, mmproj: mmproj || undefined })),
+  modelCatalog: () => req<{ vram_mb: number; tiers: CatalogTier[]; matched: boolean }>('/api/models/catalog'),
+  setHfToken: (token: string) => req<{ has_token: boolean }>('/api/credentials/huggingface', put({ token })),
   benchmarkModel: (id: string) => req<ModelBenchmark>(`/api/models/${encodeURIComponent(id)}/benchmark`, post()),
   scanModels: (directory: string) => req<{ models: ModelProfile[] }>('/api/models/scan', post({ directory })),
 

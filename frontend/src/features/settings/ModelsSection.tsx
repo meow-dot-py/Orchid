@@ -2,11 +2,12 @@
 // details pane. Cloud models hide local-only fields; sampler numbers sit
 // under Advanced. Budgets and loop-guard overrides stay in models.json.
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, FolderSearch, Plus, Search, Trash2 } from 'lucide-react';
+import { ChevronRight, Download, FolderSearch, Plus, Search, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { AppConfig, ModelProfile, ProviderInfo, SamplersConfig } from '../../api/types';
 import { fmtCtx, isCloudModel, ModelBadges } from '../composer/ModelList';
 import { FitBadge } from '../composer/FitBadge';
+import { HubDownload } from './HubDownload';
 import { refreshModelFit, useModelFit } from '../../state/modelFit';
 import { btnCls, Field, inputCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
 import { confirmDialog } from '../../ui/dialog';
@@ -53,6 +54,9 @@ function validate(m: ModelProfile, all: ModelProfile[]): Record<string, string> 
   return e;
 }
 
+/** The details pane shows the Hugging Face download panel. */
+const HUB = '__download__';
+
 export function ModelsSection({
   config,
   models,
@@ -61,6 +65,7 @@ export function ModelsSection({
   onModelsSaved,
   onConfigSaved,
   onToast,
+  onOpenDownloads,
 }: {
   config: AppConfig;
   models: ModelProfile[];
@@ -69,6 +74,7 @@ export function ModelsSection({
   onModelsSaved: (m: ModelProfile[]) => void;
   onConfigSaved: (c: AppConfig) => void;
   onToast: (m: string) => void;
+  onOpenDownloads: () => void;
 }) {
   const [draft, setDraft] = useState<ModelProfile[]>(models);
   const [selected, setSelected] = useState<string | null>(models[0]?.id ?? null);
@@ -178,12 +184,17 @@ export function ModelsSection({
             <button type="button" onClick={addLocal} className={btnCls}>
               <Plus className="w-3 h-3" /> Add
             </button>
+            <button type="button" onClick={() => setSelected(HUB)} className={btnCls} title="Download a model from Hugging Face">
+              <Download className="w-3 h-3" /> Download
+            </button>
           </div>
         </div>
 
         {/* Details */}
         <div className="min-h-0 overflow-y-auto pr-1">
-          {!current ? (
+          {selected === HUB ? (
+            <HubDownload offline={config.offline} onToast={onToast} onOpenDownloads={onOpenDownloads} />
+          ) : !current ? (
             <div className="h-full flex items-center justify-center text-xs text-obsidian-muted">
               No models yet. Scan your models folder, or add a cloud provider.
             </div>

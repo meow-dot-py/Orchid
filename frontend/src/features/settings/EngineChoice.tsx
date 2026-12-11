@@ -4,7 +4,9 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
-import type { AppConfig, EnginesInfo } from '../../api/types';
+import type { AppConfig, EngineReleaseRow, EnginesInfo } from '../../api/types';
+import { refreshDownloads, useDownloads } from '../../state/downloads';
+import { gbOf } from './DownloadsSection';
 import { btnCls, SectionTitle } from './parts';
 
 const selectCls =
@@ -15,6 +17,15 @@ const gbFree = (mb: number) => `${(mb / 1024).toFixed(1)} GB free`;
 export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
   const [info, setInfo] = useState<EnginesInfo | null>(null);
   const [busy, setBusy] = useState(false);
+  // Check for a build (04-inference §2.5): the newest llama.cpp release.
+  const [release, setRelease] = useState<{ build: string; rows: EngineReleaseRow[] } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const downloads = useDownloads();
+  // A finished engine download shows up in the list.
+  const engineDone = downloads.filter((d) => d.kind === 'engine' && d.state === 'done').length;
+  useEffect(() => {
+    if (engineDone) load(true);
+  }, [engineDone]); // eslint-disable-line react-hooks/exhaustive-deps
   const load = (refresh: boolean) => {
     setBusy(true);
     (refresh ? api.refreshEngines() : api.getEngines())
@@ -117,6 +128,60 @@ export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppCo
               </span>
             </div>
           ))}
+        </div>
+        <div className="pt-1 border-t border-obsidian-border space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-obsidian-muted">
+              {release ? `Newest llama.cpp build: ${release.build}` : 'Get a llama.cpp build from its official releases.'}
+            </span>
+            <button
+              type="button"
+              className={btnCls}
+              disabled={checking || config.offline}
+              title={config.offline ? 'Offline is on' : 'Reads the newest release from GitHub'}
+              onClick={async () => {
+                setChecking(true);
+                try {
+                  setRelease(await api.engineReleases());
+                } catch (e) {
+                  onToast(String(e instanceof Error ? e.message : e));
+                } finally {
+                  setChecking(false);
+                }
+              }}
+            >
+              {checking ? 'Checking…' : 'Check for a build'}
+            </button>
+          </div>
+          {release?.rows.length === 0 && <div className="text-[11px] text-obsidian-muted">No build for this system can be downloaded; use the guide below.</div>}
+          {release?.rows.map((r) => {
+            const have = engines.some((e) => e.name === r.folder);
+            return (
+              <div key={r.row} data-testid="engine-release-row" className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                <span className="min-w-0 truncate text-obsidian-text">
+                  {r.gpu}
+                  {r.suggested && <span className="ml-1.5 px-1 rounded border border-orchid-emerald/40 text-orchid-emerald">Suggested</span>}
+                  <span className="ml-1.5 text-obsidian-muted">{gbOf(r.size)}</span>
+                </span>
+                <button
+                  type="button"
+                  className={btnCls}
+                  disabled={have || config.offline}
+                  onClick={async () => {
+                    try {
+                      await api.engineDownload(r.row);
+                      await refreshDownloads();
+                      onToast(`Downloading ${r.folder} (Settings → Downloads)`);
+                    } catch (e) {
+                      onToast(String(e instanceof Error ? e.message : e));
+                    }
+                  }}
+                >
+                  {have ? 'Installed' : 'Download'}
+                </button>
+              </div>
+            );
+          })}
         </div>
         {info?.guide && (
           <details id="engine-download-guide" className="group pt-1 border-t border-obsidian-border">

@@ -24,6 +24,7 @@ import { ChatStream } from './features/chat/ChatStream';
 import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
 import { refreshModelFit } from './state/modelFit';
 import { visionOf } from './state/vision';
+import { onDownloadProgress, refreshDownloads } from './state/downloads';
 import { Composer } from './features/composer/Composer';
 import { ArtifactsDrawer } from './features/panels/ArtifactsDrawer';
 import { SettingsModal, type SettingsTab } from './features/settings/SettingsModal';
@@ -59,6 +60,10 @@ export default function App() {
 
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [models, setModels] = useState<ModelProfile[]>([]);
+  // Downloads saved by an earlier run (paused ones resume from Settings).
+  useEffect(() => {
+    void refreshDownloads();
+  }, []);
   // Fit badges follow the models and the engine choice (04-inference §3.3).
   const fitKey = JSON.stringify([models, config?.engine, config?.engine_device, config?.engine_fit]);
   useEffect(() => {
@@ -272,6 +277,21 @@ export default function App() {
           }
           break;
         }
+        case 'download.progress':
+          onDownloadProgress(ev.data);
+          break;
+        case 'download.finished':
+          void refreshDownloads();
+          // A finished model download added entries to models.json.
+          if (ev.data.ok && ev.data.kind === 'model') {
+            api.getModels().then((r) => setModels(r.models)).catch(() => {});
+            showToast('Model downloaded and added to Settings → Models');
+          } else if (ev.data.ok && ev.data.kind === 'engine') {
+            showToast('Engine downloaded: pick it in Settings → Engine');
+          } else if (!ev.data.ok && ev.data.error && ev.data.error !== 'paused' && ev.data.error !== 'cancelled') {
+            showToast(`Download failed: ${String(ev.data.error)}`);
+          }
+          break;
         case 'files.changed':
           if (ev.session_id && ev.session_id === visible) {
             api.listFiles(ev.session_id).then((r) => setSessionFiles(r.files)).catch(() => {});

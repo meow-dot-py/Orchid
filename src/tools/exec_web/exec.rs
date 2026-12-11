@@ -15,37 +15,54 @@ use std::time::{Duration, SystemTime};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-pub fn detect_risky_command(command: &str) -> Vec<String> {
-    let patterns: &[(&str, &str)] = &[
-        (
-            r"(?i)\b(remove-item|rm\s+-rf|del\s+/s|rmdir\s+/s)\b",
-            "Recursive delete",
-        ),
-        (r"(?i)\b(format-|diskpart|clear-disk)\b", "Disk formatting"),
-        (
-            r"(?i)\b(invoke-webrequest|iwr|irm|curl|wget)\b",
-            "Network fetch from shell",
-        ),
-        (
-            r"(?i)\b(start-process|reg\s+(add|delete)|shutdown)\b",
-            "System / process control",
-        ),
-        (
-            r"(?i)(\.\.[\\/]|c:\\windows|hklm:|hkcu:)",
-            "Path outside sandbox",
-        ),
-    ];
-    patterns
-        .iter()
-        .filter_map(|(pat, label)| {
-            let re = Regex::new(pat).ok()?;
-            if re.is_match(command) {
-                Some((*label).to_string())
-            } else {
-                None
-            }
-        })
+/// One flag a command or code matched (05-agent §5, decision 0038).
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct CommandFlag {
+    pub label: String,
+    /// `install` (installs and downloads) or `danger`.
+    pub kind: String,
+    #[serde(default, skip_serializing)]
+    pub patterns: Vec<String>,
+}
+
+/// The flag list: a `Profile/command-flags.json` copy, else the shipped one.
+pub fn command_flags(paths: Option<&RuntimePaths>) -> Vec<CommandFlag> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        flags: Vec<CommandFlag>,
+    }
+    let parse = |t: &str| serde_json::from_str::<Doc>(t).ok().map(|d| d.flags);
+    paths
+        .and_then(|p| fs::read_to_string(p.profile_dir().join("command-flags.json")).ok())
+        .and_then(|t| parse(&t))
+        .or_else(|| parse(&crate::profile::defaults::text("command-flags.json")))
+        .unwrap_or_default()
+}
+
+/// Every flag `text` (a command, or Python code) matches.
+pub fn flags_for(paths: Option<&RuntimePaths>, text: &str) -> Vec<CommandFlag> {
+    command_flags(paths)
+        .into_iter()
+        .filter(|f| f.patterns.iter().any(|p| Regex::new(&format!("(?i){p}")).is_ok_and(|re| re.is_match(text))))
         .collect()
+}
+
+/// Labels of the shipped flags `command` matches.
+pub fn detect_risky_command(command: &str) -> Vec<String> {
+    flags_for(None, command).into_iter().map(|f| f.label).collect()
+}
+
+/// A `run_command` / `run_python` call (raw JSON arguments) that installs or
+/// downloads: it asks even on `auto` when `guards.ask_on_installs` is on.
+pub fn installs_flagged(paths: &RuntimePaths, name: &str, raw_args: &str) -> bool {
+    let key = match name {
+        "run_command" => "command",
+        "run_python" => "code",
+        _ => return false,
+    };
+    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    let text = args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    flags_for(Some(paths), text).iter().any(|f| f.kind == "install")
 }
 
 /// Modification times under `folder`, `.gitignore` applied (a linked repo's

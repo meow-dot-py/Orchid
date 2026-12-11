@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod api;
+pub mod downloads;
 pub mod events;
 pub mod inference;
 pub mod library;

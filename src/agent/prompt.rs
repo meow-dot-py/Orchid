@@ -14,6 +14,16 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
     if !instructions.trim().is_empty() {
         parts.push(instructions.trim().to_string());
     }
+    // 1b. How to install tools, and in Keiki never on the host (05-agent
+    // §2.1). Separate files, so a user's own instructions.md keeps them.
+    for (file, on) in [("prompts/installs.md", true), ("prompts/portable.md", paths.portable)] {
+        if on {
+            let text = std::fs::read_to_string(paths.profile_dir().join(file)).unwrap_or_else(|_| crate::profile::defaults::text(file));
+            if !text.trim().is_empty() {
+                parts.push(text.trim().to_string());
+            }
+        }
+    }
     // 2. Preset body
     if let Ok(preset) = load_preset(paths, &session.preset) {
         if !preset.body.trim().is_empty() {

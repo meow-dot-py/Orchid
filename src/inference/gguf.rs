@@ -99,13 +99,24 @@ fn damaged(why: impl Into<String>) -> io::Error {
 struct Reader {
     r: BufReader<File>,
     pos: u64,
+    /// The file's real size (for a remote prefix, the whole file's).
     len: u64,
+    /// Bytes actually present (a remote prefix may hold fewer than `len`).
+    avail: u64,
     bounds: Bounds,
+}
+
+/// A read past the bytes fetched so far: fetch more and read again.
+fn short() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "need more of the file")
 }
 
 impl Reader {
     fn bytes<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut b = [0u8; N];
+        if self.pos + N as u64 > self.avail && self.avail < self.len {
+            return Err(short());
+        }
         self.r.read_exact(&mut b).map_err(|_| damaged("the file ends inside its header"))?;
         self.pos += N as u64;
         if self.pos > self.bounds.header_max_bytes {
@@ -142,6 +153,9 @@ impl Reader {
         let n = self.u64()?;
         let n = self.checked_len(n, 1)? as usize;
         let mut b = vec![0u8; n];
+        if self.pos + n as u64 > self.avail && self.avail < self.len {
+            return Err(short());
+        }
         self.r.read_exact(&mut b).map_err(|_| damaged("the file ends inside a string"))?;
         self.pos += n as u64;
         Ok(String::from_utf8_lossy(&b).into_owned())
@@ -230,10 +244,12 @@ struct Shard {
     file_len: u64,
 }
 
-fn read_shard(path: &Path, bounds: Bounds) -> io::Result<Shard> {
+/// `declared`: the whole file's size when `path` holds only its start.
+fn read_shard(path: &Path, bounds: Bounds, declared: Option<u64>) -> io::Result<Shard> {
     let f = File::open(path)?;
-    let len = f.metadata()?.len();
-    let mut r = Reader { r: BufReader::with_capacity(1 << 16, f), pos: 0, len, bounds };
+    let avail = f.metadata()?.len();
+    let len = declared.unwrap_or(avail).max(avail);
+    let mut r = Reader { r: BufReader::with_capacity(1 << 16, f), pos: 0, len, avail, bounds };
     if &r.bytes::<4>()? != MAGIC {
         return Err(damaged("not a GGUF file (wrong magic)"));
     }
@@ -295,12 +311,31 @@ fn layer_of(name: &str) -> Option<usize> {
 
 /// Read a model's header (every shard of a split model). Not cached.
 pub fn read(path: &Path, bounds: Bounds) -> io::Result<GgufInfo> {
-    let first = read_shard(path, bounds)?;
+    let first = read_shard(path, bounds, None)?;
     let count = first.meta.get("split.count").and_then(Val::int).unwrap_or(1).clamp(1, 512) as u32;
     let mut shards = vec![first];
     for p in shard_paths(path, count).into_iter().skip(1) {
-        shards.push(read_shard(&p, bounds).map_err(|e| damaged(format!("{}: {e}", p.display())))?);
+        shards.push(read_shard(&p, bounds, None).map_err(|e| damaged(format!("{}: {e}", p.display())))?);
     }
+    assemble(shards)
+}
+
+/// The header of a remote model from the start of each shard, fetched into
+/// local files: `(prefix file, the shard's real size)`. An `UnexpectedEof`
+/// error means a prefix is too short: fetch more and call again.
+pub fn read_prefixes(parts: &[(PathBuf, u64)], bounds: Bounds) -> io::Result<GgufInfo> {
+    let mut shards = Vec::new();
+    for (p, size) in parts {
+        shards.push(read_shard(p, bounds, Some(*size))?);
+    }
+    if shards.is_empty() {
+        return Err(damaged("no file"));
+    }
+    assemble(shards)
+}
+
+fn assemble(shards: Vec<Shard>) -> io::Result<GgufInfo> {
+    let count = shards.len() as u32;
 
     let meta = &shards[0].meta;
     let architecture = match meta.get("general.architecture") {

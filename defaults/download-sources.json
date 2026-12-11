@@ -1,0 +1,14 @@
+{
+  "_comment": "Where opt-in downloads may go (spec 04-inference §2.5, decision 0037). Requests and redirects outside `hosts` stop the download. An entry is an origin; `*.` matches any subdomain. A copy in Profile/ wins (tests point it at a local mock).",
+  "github_api": "https://api.github.com",
+  "llama_repo": "ggml-org/llama.cpp",
+  "huggingface": "https://huggingface.co",
+  "hosts": [
+    "https://api.github.com",
+    "https://github.com",
+    "https://*.githubusercontent.com",
+    "https://huggingface.co",
+    "https://*.huggingface.co",
+    "https://*.hf.co"
+  ]
+}

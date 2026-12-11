@@ -686,3 +686,63 @@ test('vision follows the model: chips and settings', async ({ page, request }) =
   await page.locator('nav').getByRole('button', { name: 'Engine', exact: true }).click();
   await expect(page.getByLabel('Vision projector default')).toHaveValue('always');
 });
+
+// Phase 7.11 gate (05-agent §5, decision 0038): a command that installs
+// software shows the Installs / Network badge on its approval card.
+test('an install command is flagged on its approval card', async ({ page, request }) => {
+  await request.post('/api/sessions', { data: { title: 'Install chat' } });
+  await page.goto('/');
+  await page.getByText('Install chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('INSTALLER please');
+  await composer.press('Enter');
+  await expect(page.getByText('Installs / Network')).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('button', { name: 'Reject' }).first().click();
+});
+
+// Phase 7.11 gate (04-inference §2.5, decisions 0037–0039): the catalog
+// looks a model up, its header and fit show before downloading, Download
+// adds it; Offline turns the buttons off; on Windows, a build downloads.
+test('downloads: a model from the hub, an engine build, offline', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.locator('nav').getByRole('button', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  const hub = page.getByTestId('hub-download');
+  await expect(hub.getByTestId('catalog-first-tier')).toContainText('Tiny Test');
+  await hub.getByRole('button', { name: /Tiny Test/ }).click();
+  const fit = hub.getByTestId('hub-fit');
+  await expect(fit.getByText(/e2e · 4 layers/)).toBeVisible({ timeout: 20_000 });
+  await expect(fit.getByTestId('fit-badge')).toBeVisible();
+  await fit.getByRole('button', { name: 'Download' }).click();
+  // Settings → Downloads opens with the item, which finishes.
+  const item = page.getByTestId('download-item').first();
+  await expect(item).toContainText('e2e/tiny', { timeout: 10_000 });
+  await expect(item).toContainText('Done', { timeout: 20_000 });
+  await expect.poll(async () => (await (await request.get('/api/models')).json()).models.some((m: { gguf_path: string }) => m.gguf_path.includes('tiny-Q4_K_M'))).toBe(true);
+
+  if (process.platform === 'win32') {
+    await page.locator('nav').getByRole('button', { name: 'Engine', exact: true }).click();
+    await page.getByRole('button', { name: 'Check for a build' }).click();
+    const rows = page.getByTestId('engine-release-row');
+    await expect(rows.first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Suggested')).toHaveCount(1);
+    await rows.filter({ hasText: 'No GPU' }).getByRole('button', { name: 'Download' }).click();
+    await expect.poll(async () => (await (await request.get('/api/engine/engines')).json()).engines.some((e: { name: string }) => e.name === 'cpu-b9000'), { timeout: 20_000 }).toBe(true);
+  }
+
+  // Offline: the buttons are off.
+  await request.put('/api/config', { data: { offline: true } });
+  try {
+    await page.keyboard.press('Escape');
+    await page.reload();
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Models', exact: true }).click();
+    await page.getByRole('button', { name: 'Download', exact: true }).click();
+    await expect(page.getByText('Offline is on: downloads are off.')).toBeVisible();
+    await page.getByLabel('Hugging Face repository').fill('e2e/tiny');
+    await expect(page.getByRole('button', { name: 'Look up' })).toBeDisabled();
+  } finally {
+    await request.put('/api/config', { data: { offline: false } });
+  }
+});

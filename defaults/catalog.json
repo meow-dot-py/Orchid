@@ -1,0 +1,29 @@
+{
+  "_comment": "Starter models for Settings -> Models -> Download (04-inference §2.5). Tiers by GPU memory: the largest tier this GPU reaches shows first. `quant` picks the file in the repo. Repos are checked against the Hugging Face API by tests/live_catalog.rs (run when editing). A copy in Profile/ wins.",
+  "tiers": [
+    { "vram_mb": 0, "label": "CPU or up to 6 GB", "models": [
+      { "label": "Qwen3.5 2B", "repo": "unsloth/Qwen3.5-2B-GGUF", "quant": "Q4_K_M", "note": "Small and quick; fine on the CPU." },
+      { "label": "Qwen3.5 4B", "repo": "unsloth/Qwen3.5-4B-GGUF", "quant": "Q4_K_M", "note": "A good first model for most PCs." }
+    ] },
+    { "vram_mb": 6144, "label": "6 GB", "models": [
+      { "label": "Qwen3.5 4B", "repo": "unsloth/Qwen3.5-4B-GGUF", "quant": "Q8_0", "note": "Higher-quality quant that still fits." },
+      { "label": "Gemma 4 E4B", "repo": "unsloth/gemma-4-E4B-it-GGUF", "quant": "Q4_K_M", "note": "Sees images with its projector." }
+    ] },
+    { "vram_mb": 8192, "label": "8 GB", "models": [
+      { "label": "Qwen3.5 9B", "repo": "unsloth/Qwen3.5-9B-GGUF", "quant": "Q4_K_M", "note": "Fits in VRAM at a 16K context." },
+      { "label": "Qwen3.6 35B-A3B (MoE)", "repo": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "Q4_K_M", "note": "Mixture of experts: most experts run on the CPU." }
+    ] },
+    { "vram_mb": 12288, "label": "12 GB", "models": [
+      { "label": "Gemma 4 12B", "repo": "unsloth/gemma-4-12b-it-GGUF", "quant": "Q4_K_M", "note": "Sees images with its projector." },
+      { "label": "Qwen3 Coder 30B-A3B (MoE)", "repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", "quant": "Q4_K_M", "note": "For code; partly on the CPU." }
+    ] },
+    { "vram_mb": 16384, "label": "16 GB", "models": [
+      { "label": "Gemma 4 26B-A4B (MoE)", "repo": "unsloth/gemma-4-26B-A4B-it-GGUF", "quant": "Q4_K_M", "note": "Mixture of experts; sees images." },
+      { "label": "Qwen3.6 35B-A3B (MoE)", "repo": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "Q4_K_M", "note": "Mostly on the GPU at this size." }
+    ] },
+    { "vram_mb": 24576, "label": "24 GB and more", "models": [
+      { "label": "Qwen3.8 27B", "repo": "unsloth/Qwen3.8-27B-GGUF", "quant": "Q4_K_M", "note": "Dense; fits in 24 GB." },
+      { "label": "Qwen4 35B-A3B (MoE)", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "quant": "UD-IQ4_XS", "note": "Mixture of experts." }
+    ] }
+  ]
+}

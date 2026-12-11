@@ -13,6 +13,9 @@
 
 - **Vision belongs to the model:** cloud models that see images get them with every message, with no switch (*Sees images* in Settings → Models, filled in from the provider's model list when it says); a model that can't see images is told so instead of getting an error. Local models with a projector load it *Always* or *When needed*, per model or from Settings → Engine (default *Always*); `/vision` still turns it off or on for one chat.
 
+- **Downloads, only when you ask:** Settings → Engine → *Check for a build* downloads the official llama.cpp build for your GPU (Windows); Settings → Models → *Download* finds a model on Hugging Face, shows whether it fits before downloading, and adds it with its vision projector. A starter list suggests models for your GPU. Downloads resume, are checked against the published SHA-256, run one at a time (Settings → Downloads) and stop when Offline is on.
+- **Installs are visible:** a command or Python code that installs software or downloads from the network shows an *Installs / Network* badge on its approval card, and asks even when commands run automatically (Settings → Agent → *Ask before installs and downloads*). The model is told to check first, prefer project-local installs, use official sources and ask; on a Keiki drive, never to install on the host.
+
 **Fixed**
 - @-mentioned images didn't reach cloud models unless the chat's Vision switch was on.
 - A first message whose model failed to load no longer wakes the model again for an auto-title.

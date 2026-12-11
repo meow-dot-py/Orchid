@@ -1,3 +1,4 @@
+import { useDownloads } from '../../state/downloads';
 import { useEffect, useRef, useState } from 'react';
 import { Check, Cloud, FileDown, Link2, Loader2, Pencil, Pin, Plus, Search, Settings, Trash2, X } from 'lucide-react';
 import { api } from '../../api/client';
@@ -61,6 +62,7 @@ export function Sidebar({
   runningSessionId,
   onOpenSettings,
 }: SidebarProps) {
+  const downloading = useDownloads().some((d) => d.state === 'running' || d.state === 'queued');
   // Right-click menu (checklist H2).
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   useEffect(() => {
@@ -364,6 +366,7 @@ export function Sidebar({
           <span className="flex items-center gap-2">
             <Settings className="w-3.5 h-3.5" />
             <span>Settings &amp; Models</span>
+            {downloading && <span title="A download is running (Settings → Downloads)" data-testid="download-dot" className="w-1.5 h-1.5 rounded-full bg-orchid-blue animate-subtle-pulse" />}
           </span>
           <span className="font-mono text-[10px] text-obsidian-muted/70">v{__APP_VERSION__}</span>
         </button>

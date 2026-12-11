@@ -7,7 +7,7 @@ import { api } from '../../api/client';
 import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
-type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup';
+type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs';
 
 interface NumberRow {
   field: string; // "limits.x" or "guards.x"
@@ -35,6 +35,18 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
       { field: 'guards.loop_span_chars', label: 'Repeated span, characters', hint: 'How long a repeated piece must be to count.' },
       { field: 'guards.loop_repeats', label: 'Repeats in a row', hint: 'How many back-to-back repeats count as a loop.' },
     ],
+  },
+  {
+    title: 'Installs',
+    flags: [
+      {
+        key: 'ask_on_installs',
+        label: 'Ask before installs and downloads',
+        on: 'A command or Python code that installs software or downloads from the network waits for your approval, even when commands run automatically.',
+        off: 'Off: with commands on auto, installs and downloads run without asking (the card still flags them).',
+      },
+    ],
+    rows: [],
   },
   {
     title: 'Output cleanup',

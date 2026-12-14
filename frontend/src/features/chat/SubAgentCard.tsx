@@ -8,8 +8,6 @@ import type { ToolStep } from '../../api/types';
 import { MarkdownView } from './MarkdownView';
 
 export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: string | null }) {
-  const [open, setOpen] = useState(false);
-  const [transcript, setTranscript] = useState<string | null>(null);
   const live = step.agent;
   const modelId = live?.model_id || String(step.args.model_id || '');
   const effort = live?.effort || String(step.args.effort || '');
@@ -17,6 +15,10 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
   const running = step.status === 'running' || (live && !live.finished && step.status !== 'done' && step.status !== 'error');
   const answer = step.status === 'done' ? step.output.replace(/^\[Sub-agent[^\]]*\]\n?/, '') : live?.text || '';
   const agentId = live?.id || step.agent_id;
+
+  const [expanded, setExpanded] = useState(Boolean(running));
+  const [open, setOpen] = useState(false);
+  const [transcript, setTranscript] = useState<string | null>(null);
 
   const loadTranscript = async () => {
     if (!sessionId || !agentId || transcript !== null) return;
@@ -35,33 +37,42 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
 
   return (
     <div className="rounded-lg border border-violet-400/25 bg-violet-400/[0.04] px-3 py-2 space-y-1.5">
-      <div className="flex items-center gap-1.5 text-[11.5px]">
-        <CornerDownRight className="w-3.5 h-3.5 text-violet-300" />
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="w-full flex items-center gap-1.5 text-[11.5px] text-left hover:opacity-90"
+      >
+        <ChevronRight className={`w-3.5 h-3.5 shrink-0 text-obsidian-muted transition-transform ${expanded ? 'rotate-90' : ''}`} />
+        <CornerDownRight className="w-3.5 h-3.5 shrink-0 text-violet-300" />
         <span className="font-medium text-obsidian-text">Sub-agent</span>
-        <span className="font-mono text-obsidian-muted">· {modelId}{effort ? ` · ${effort}` : ''}</span>
+        <span className="font-mono text-obsidian-muted truncate">· {modelId}{effort ? ` · ${effort}` : ''}</span>
         {live?.provider && live.provider !== 'local' && (
-          <span className="px-1 rounded border border-violet-400/40 font-mono text-[9.5px] text-violet-300">CLOUD</span>
+          <span className="px-1 rounded border border-violet-400/40 font-mono text-[9.5px] text-violet-300 shrink-0">CLOUD</span>
         )}
         <span
-          className={`ml-auto font-mono text-[10.5px] ${
+          className={`ml-auto font-mono text-[10.5px] shrink-0 ${
             running ? 'text-orchid-amber' : step.status === 'done' ? 'text-orchid-emerald' : 'text-orchid-crimson'
           }`}
         >
           {running ? live?.status || 'working…' : step.status}
         </span>
-      </div>
-      <div className="text-[11px] text-obsidian-muted line-clamp-3" title={task}>
+      </button>
+      <div
+        className={`text-[11px] text-obsidian-muted ${expanded ? 'line-clamp-3' : 'truncate'}`}
+        title={task}
+      >
         {task}
       </div>
-      {answer && (
+      {expanded && answer && (
         <div className="text-[12.5px] border-t border-violet-400/15 pt-1.5">
           <MarkdownView text={answer} />
         </div>
       )}
-      {step.status !== 'done' && !running && step.output && (
+      {expanded && step.status !== 'done' && !running && step.output && (
         <div className="font-mono text-[11px] text-orchid-crimson whitespace-pre-wrap">{step.output}</div>
       )}
-      {agentId && !running && (
+      {expanded && agentId && !running && (
         <button
           type="button"
           onClick={() => {
@@ -73,7 +84,7 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
           <ChevronRight className={`w-3 h-3 transition-transform ${open ? 'rotate-90' : ''}`} /> Transcript
         </button>
       )}
-      {open && transcript !== null && (
+      {expanded && open && transcript !== null && (
         <pre className="max-h-64 overflow-auto rounded bg-obsidian-bg border border-obsidian-border p-2 font-mono text-[10.5px] text-obsidian-muted whitespace-pre-wrap">
           {transcript}
         </pre>

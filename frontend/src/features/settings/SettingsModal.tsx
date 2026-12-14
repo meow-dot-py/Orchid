@@ -129,6 +129,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 config={config}
                 models={models}
                 providers={props.providers}
+                providerPresets={props.providerPresets}
                 loadedModelId={props.engine.model_id}
                 onModelsSaved={props.onModelsSaved}
                 onConfigSaved={props.onConfigSaved}

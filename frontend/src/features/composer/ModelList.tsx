@@ -3,7 +3,7 @@
 // unavailable models greyed with the reason.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Cloud, Search } from 'lucide-react';
-import type { ModelProfile, ProviderInfo } from '../../api/types';
+import type { ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
 import { useModelFit } from '../../state/modelFit';
 import { FitBadge } from './FitBadge';
 
@@ -56,8 +56,21 @@ export function LocalExternalChip({ className = '' }: { className?: string }) {
   );
 }
 
-export function ModelBadges({ m, loaded, providers = [] }: { m: ModelProfile; loaded: boolean; providers?: ProviderInfo[] }) {
+export function ModelBadges({
+  m,
+  loaded,
+  providers = [],
+  providerPresets = [],
+}: {
+  m: ModelProfile;
+  loaded: boolean;
+  providers?: ProviderInfo[];
+  providerPresets?: ProviderPreset[];
+}) {
   const cloud = isCloudModel(m);
+  const canSee = cloud
+    ? m.vision ?? Boolean(providerPresets.find((p) => p.kind === providers.find((pr) => pr.id === m.provider)?.kind)?.model_vision)
+    : Boolean(m.mmproj_path);
   return (
     <span className="flex items-center gap-1 font-mono text-[9.5px] text-obsidian-muted">
       {isOnThisPc(m, providers) ? (
@@ -68,7 +81,7 @@ export function ModelBadges({ m, loaded, providers = [] }: { m: ModelProfile; lo
         <span className="px-1 rounded border border-obsidian-border">{m.type === 'moe' ? 'MoE' : 'local'}</span>
       )}
       {m.supports_thinking && <span className="px-1 rounded border border-obsidian-border">think</span>}
-      {(m.mmproj_path || cloud) && <span className="px-1 rounded border border-obsidian-border">vision</span>}
+      {canSee && <span className="px-1 rounded border border-obsidian-border">vision</span>}
       <span>{Math.round((m.default_ctx || 0) / 1024)}K</span>
       {loaded && <span className="px-1 rounded bg-orchid-emerald/15 text-orchid-emerald">loaded</span>}
     </span>
@@ -78,6 +91,7 @@ export function ModelBadges({ m, loaded, providers = [] }: { m: ModelProfile; lo
 export function ModelList({
   models,
   providers,
+  providerPresets = [],
   offline,
   activeModelId,
   loadedModelId,
@@ -87,6 +101,7 @@ export function ModelList({
 }: {
   models: ModelProfile[];
   providers: ProviderInfo[];
+  providerPresets?: ProviderPreset[];
   offline: boolean;
   activeModelId: string;
   loadedModelId: string | null;
@@ -188,7 +203,7 @@ export function ModelList({
                       {reason && <span className="font-mono text-[10px] text-orchid-amber shrink-0">{reason}</span>}
                     </div>
                     <span className="flex items-center gap-1">
-                      <ModelBadges m={m} loaded={m.id === loadedModelId} providers={providers} />
+                      <ModelBadges m={m} loaded={m.id === loadedModelId} providers={providers} providerPresets={providerPresets} />
                       {(() => {
                         const f = fit?.models.find((x) => x.id === m.id);
                         return f && !isCloudModel(m) ? <FitBadge badge={f.estimate.badge} reason={f.estimate.reason} /> : null;

@@ -744,6 +744,7 @@ export default function App() {
             lastUserText={[...(activeSession?.messages || [])].reverse().find((m) => m.role === 'user')?.content || ''}
             onTogglePlan={() => handleSlashCommand('/plan')}
             providers={providers}
+            providerPresets={providerPresets}
             offline={Boolean(config?.offline)}
             onSlashCommand={handleSlashCommand}
             onSetPermission={drafts.setPermission}

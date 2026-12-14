@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { contextPresets, fmtCtx, isCloudModel, ModelBadges, ModelList } from './ModelList';
+import { NumberInput } from '../../ui/NumberInput';
 import { ChevronDown, ChevronRight, FilePenLine, Minimize2 } from 'lucide-react';
 import type {
   CommandData,
@@ -9,6 +10,7 @@ import type {
   PermissionLevel,
   PresetData,
   ProviderInfo,
+  ProviderPreset,
   SamplersConfig,
   SessionDetail,
   SessionFileInfo,
@@ -396,9 +398,11 @@ export function ModelPopover({
   onApplyReload,
   onOpenModelsSettings,
   providers,
+  providerPresets = [],
   offline,
 }: {
   providers: ProviderInfo[];
+  providerPresets?: ProviderPreset[];
   offline: boolean;
   models: ModelProfile[];
   presets: PresetData[];
@@ -440,6 +444,7 @@ export function ModelPopover({
         <ModelList
           models={models}
           providers={providers}
+          providerPresets={providerPresets}
           offline={offline}
           activeModelId={activeModelId}
           loadedModelId={runningModelId}
@@ -480,7 +485,7 @@ export function ModelPopover({
                 Change <ChevronRight className="w-3 h-3" />
               </span>
             </div>
-            {selectedModel && <ModelBadges m={selectedModel} loaded={selectedModel.id === runningModelId} providers={providers} />}
+            {selectedModel && <ModelBadges m={selectedModel} loaded={selectedModel.id === runningModelId} providers={providers} providerPresets={providerPresets} />}
           </button>
         )}
       </div>
@@ -504,15 +509,13 @@ export function ModelPopover({
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          <input
-            type="number"
+          <NumberInput
+            integer
             min={1024}
             step={1024}
+            clampOnBlur
             value={activeCtx}
-            onChange={(e) => {
-              const v = parseInt(e.target.value, 10);
-              if (!Number.isNaN(v) && v >= 1024) onChangeDraftCtx(v);
-            }}
+            onChange={onChangeDraftCtx}
             className="w-28 h-7 px-2 rounded-md bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
           />
           <div className="flex-1 flex items-center gap-1">
@@ -623,91 +626,80 @@ export function ModelPopover({
           <div className="grid grid-cols-2 gap-2">
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Temperature</span>
-              <input
-                type="number"
-                step="0.05"
+              <NumberInput
+                step={0.05}
+                min={0}
+                clampOnBlur
                 value={samplers.temperature}
-                onChange={(e) =>
-                  onChangeSamplers({ ...samplers, temperature: parseFloat(e.target.value) || 0 })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, temperature: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Min-P</span>
-              <input
-                type="number"
-                step="0.01"
+              <NumberInput
+                step={0.01}
+                min={0}
+                max={1}
+                clampOnBlur
                 value={samplers.min_p}
-                onChange={(e) =>
-                  onChangeSamplers({ ...samplers, min_p: parseFloat(e.target.value) || 0 })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, min_p: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Top-P</span>
-              <input
-                type="number"
-                step="0.05"
+              <NumberInput
+                step={0.05}
+                min={0}
+                max={1}
+                clampOnBlur
                 value={samplers.top_p}
-                onChange={(e) =>
-                  onChangeSamplers({ ...samplers, top_p: parseFloat(e.target.value) || 0 })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, top_p: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Top-K</span>
-              <input
-                type="number"
-                step="5"
+              <NumberInput
+                integer
+                step={5}
+                min={0}
+                clampOnBlur
                 value={samplers.top_k ?? 20}
-                onChange={(e) =>
-                  onChangeSamplers({ ...samplers, top_k: parseInt(e.target.value, 10) || 0 })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, top_k: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Presence Pen.</span>
-              <input
-                type="number"
-                step="0.1"
+              <NumberInput
+                step={0.1}
                 value={samplers.presence_penalty ?? 0}
-                onChange={(e) =>
-                  onChangeSamplers({
-                    ...samplers,
-                    presence_penalty: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, presence_penalty: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Repeat Pen.</span>
-              <input
-                type="number"
-                step="0.05"
+              <NumberInput
+                step={0.05}
+                min={0}
+                clampOnBlur
                 value={samplers.repeat_penalty ?? 1.0}
-                onChange={(e) =>
-                  onChangeSamplers({
-                    ...samplers,
-                    repeat_penalty: parseFloat(e.target.value) || 1.0,
-                  })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, repeat_penalty: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Max Tokens</span>
-              <input
-                type="number"
-                step="256"
+              <NumberInput
+                integer
+                step={256}
+                min={1}
+                clampOnBlur
                 value={samplers.max_tokens}
-                onChange={(e) =>
-                  onChangeSamplers({ ...samplers, max_tokens: parseInt(e.target.value, 10) || 1024 })
-                }
+                onChange={(n) => onChangeSamplers({ ...samplers, max_tokens: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />
             </label>
@@ -735,13 +727,16 @@ export function ModelPopover({
 
 export function ContextPopover({
   session,
+  draftCtx,
   onCompact,
 }: {
   session: SessionDetail | null;
+  /** Context limit of the model currently selected in the composer (updates before the session is saved). */
+  draftCtx?: number;
   onCompact: () => void;
 }) {
   const used = session?.used_tokens ?? 0;
-  const limit = session?.ctx ?? 16384;
+  const limit = draftCtx || session?.ctx || 16384;
   const pct = Math.min(100, (used / Math.max(1, limit)) * 100);
   const lastTelemetry = [...(session?.messages || [])]
     .reverse()

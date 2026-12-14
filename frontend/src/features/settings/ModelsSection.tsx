@@ -4,13 +4,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Download, FolderSearch, Plus, Search, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
-import type { AppConfig, ModelProfile, ProviderInfo, SamplersConfig } from '../../api/types';
+import type { AppConfig, ModelProfile, ProviderInfo, ProviderPreset, SamplersConfig } from '../../api/types';
 import { fmtCtx, isCloudModel, ModelBadges } from '../composer/ModelList';
 import { FitBadge } from '../composer/FitBadge';
 import { HubDownload } from './HubDownload';
 import { refreshModelFit, useModelFit } from '../../state/modelFit';
 import { btnCls, Field, inputCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
 import { confirmDialog } from '../../ui/dialog';
+import { NumberInput } from '../../ui/NumberInput';
 
 const SAMPLER_FIELDS: Array<[keyof SamplersConfig, string, number]> = [
   ['temperature', 'Temperature', 0.05],
@@ -29,12 +30,13 @@ function SamplerEditor({ label, value, onChange }: { label: string; value?: Samp
       <div className="grid grid-cols-3 gap-2">
         {SAMPLER_FIELDS.map(([k, name, step]) => (
           <Field key={k} label={name}>
-            <input
-              type="number"
+            <NumberInput
+              nullable
               step={step}
+              integer={k === 'top_k'}
               className={inputCls}
-              value={(v[k] as number | undefined) ?? ''}
-              onChange={(e) => onChange({ ...v, [k]: e.target.value === '' ? undefined : Number(e.target.value) } as SamplersConfig)}
+              value={v[k] as number | undefined}
+              onChange={(n) => onChange({ ...v, [k]: n === null ? undefined : n } as SamplersConfig)}
             />
           </Field>
         ))}
@@ -61,6 +63,7 @@ export function ModelsSection({
   config,
   models,
   providers,
+  providerPresets = [],
   loadedModelId,
   onModelsSaved,
   onConfigSaved,
@@ -70,6 +73,7 @@ export function ModelsSection({
   config: AppConfig;
   models: ModelProfile[];
   providers: ProviderInfo[];
+  providerPresets?: ProviderPreset[];
   loadedModelId: string | null;
   onModelsSaved: (m: ModelProfile[]) => void;
   onConfigSaved: (c: AppConfig) => void;
@@ -201,7 +205,7 @@ export function ModelsSection({
           ) : (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <ModelBadges m={current} loaded={current.id === loadedModelId} providers={providers} />
+                <ModelBadges m={current} loaded={current.id === loadedModelId} providers={providers} providerPresets={providerPresets} />
                 <button
                   type="button"
                   title="Remove from the list (files stay on disk)"
@@ -222,7 +226,14 @@ export function ModelsSection({
                   <input className={inputCls} value={current.id} onChange={(e) => update({ id: e.target.value.trim() })} />
                 </Field>
                 <Field label="Default context" error={errors.ctx}>
-                  <input type="number" step={1024} className={inputCls} value={current.default_ctx} onChange={(e) => update({ default_ctx: Number(e.target.value) })} />
+                  <NumberInput
+                    integer
+                    step={1024}
+                    enforceBoundsLive={false}
+                    className={inputCls}
+                    value={current.default_ctx}
+                    onChange={(n) => update({ default_ctx: n })}
+                  />
                 </Field>
                 {isCloudModel(current) ? (
                   <>
@@ -337,11 +348,11 @@ export function ModelsSection({
                   <div className="grid grid-cols-3 gap-3">
                     {current.type === 'moe' && (
                       <Field label="Experts on CPU" hint="--n-cpu-moe; raise it if Engine shows spill">
-                        <input type="number" className={inputCls} value={current.default_cpu_moe ?? ''} onChange={(e) => update({ default_cpu_moe: e.target.value === '' ? null : Number(e.target.value) })} />
+                        <NumberInput nullable integer min={0} className={inputCls} value={current.default_cpu_moe} onChange={(n) => update({ default_cpu_moe: n })} />
                       </Field>
                     )}
                     <Field label="GPU layers" hint="Empty: llama.cpp fits the model to memory">
-                      <input type="number" min={0} placeholder="auto" className={inputCls} value={current.gpu_layers ?? ''} onChange={(e) => update({ gpu_layers: e.target.value === '' ? null : Number(e.target.value) })} />
+                      <NumberInput nullable integer min={0} placeholder="auto" className={inputCls} value={current.gpu_layers} onChange={(n) => update({ gpu_layers: n })} />
                     </Field>
                     <Field label="KV cache">
                       <select className={inputCls} value={current.kv_quant || ''} onChange={(e) => update({ kv_quant: e.target.value || null })}>
@@ -351,7 +362,7 @@ export function ModelsSection({
                       </select>
                     </Field>
                     <Field label="Cache reuse">
-                      <input type="number" className={inputCls} value={current.cache_reuse} onChange={(e) => update({ cache_reuse: Number(e.target.value) })} />
+                      <NumberInput integer min={0} clampOnBlur className={inputCls} value={current.cache_reuse} onChange={(n) => update({ cache_reuse: n })} />
                     </Field>
                   </div>
                   <Field label="Extra llama-server arguments" hint="Space separated, e.g. -t 6 --no-mmproj-offload">

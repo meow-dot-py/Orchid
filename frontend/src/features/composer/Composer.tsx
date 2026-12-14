@@ -16,6 +16,7 @@ import type {
   SessionFileInfo,
   SessionSummary,
   ProviderInfo,
+  ProviderPreset,
 } from '../../api/types';
 import {
   type ActivePopover,
@@ -70,6 +71,7 @@ interface ComposerProps {
   onTogglePlan: () => void;
   /** Cloud providers and the Offline switch, for model availability. */
   providers: ProviderInfo[];
+  providerPresets?: ProviderPreset[];
   offline: boolean;
   onSlashCommand: (cmd: string) => void;
   onSetPermission: (key: string, level: PermissionLevel) => void;
@@ -346,6 +348,7 @@ export function Composer(props: ComposerProps) {
           <ModelPopover
             models={props.models}
             presets={props.presets}
+            providerPresets={props.providerPresets}
             activeModelId={props.draftModelId}
             activeCtx={props.draftCtx}
             runningModelId={props.engine.model_id}
@@ -379,6 +382,7 @@ export function Composer(props: ComposerProps) {
         {popover === 'ctx' && (
           <ContextPopover
             session={props.session}
+            draftCtx={props.draftCtx}
             onCompact={() => {
               setPopover(null);
               props.onCompact();

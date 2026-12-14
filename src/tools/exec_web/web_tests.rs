@@ -82,7 +82,7 @@ async fn fetch_url_pagination_cache_and_out_of_range() {
     let mut offset = 0usize;
     let mut chunks = 0usize;
     loop {
-        let res = run_fetch_url_inner(&url, offset, Some(900), 11_000, &limits, true)
+        let res = run_fetch_url_inner(&url, offset, Some(900), 11_000, &limits, true, true)
             .await
             .unwrap();
         let out = res["output"].as_str().unwrap();
@@ -114,10 +114,19 @@ async fn fetch_url_pagination_cache_and_out_of_range() {
     assert_eq!(hits.load(Ordering::SeqCst), 1, "mock server should only be hit once");
 
     // Out-of-range offset returns clean typed error.
-    let err = run_fetch_url_inner(&url, 99_999, Some(500), 11_000, &limits, true)
+    let err = run_fetch_url_inner(&url, 99_999, Some(500), 11_000, &limits, true, true)
         .await
         .unwrap_err();
     assert!(err.starts_with("Error [invalid_range]:"), "{err}");
+
+    // Setting fetch_cache_ttl_s = 0 disables the cache so every call re-fetches.
+    let mut no_cache = limits.clone();
+    no_cache.fetch_cache_ttl_s = 0;
+    let fresh = run_fetch_url_inner(&url, 0, Some(900), 11_000, &no_cache, true, true)
+        .await
+        .unwrap();
+    assert_eq!(fresh["cached"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "ttl=0 must bypass cache");
 }
 
 #[tokio::test]
@@ -135,7 +144,7 @@ async fn fetch_url_long_url_never_severs_closing_tag_under_min_cap() {
     let long_url = format!("{base}/{}?a=1&b=2&c={}", "segment/".repeat(120), "x&y=".repeat(150));
     assert!(long_url.len() > 1500);
     let limits = Limits::default();
-    let res = run_fetch_url_inner(&long_url, 0, None, 1_000, &limits, true)
+    let res = run_fetch_url_inner(&long_url, 0, None, 1_000, &limits, true, true)
         .await
         .unwrap();
     let out = res["output"].as_str().unwrap();
@@ -210,7 +219,7 @@ async fn fetch_url_redirects_statuses_content_types_and_header_sanitization() {
     let limits = Limits::default();
 
     // Redirect + JSON passthrough + BOM stripped
-    let r = run_fetch_url_inner(&format!("{base}/redir"), 0, None, 11_000, &limits, true)
+    let r = run_fetch_url_inner(&format!("{base}/redir"), 0, None, 11_000, &limits, true, true)
         .await
         .unwrap();
     assert_eq!(r["status"], 200);
@@ -220,21 +229,21 @@ async fn fetch_url_redirects_statuses_content_types_and_header_sanitization() {
     assert!(!r["output"].as_str().unwrap().contains('\u{feff}'));
 
     // Non-2xx typed errors
-    assert!(run_fetch_url_inner(&format!("{base}/e403"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [forbidden]:"));
-    assert!(run_fetch_url_inner(&format!("{base}/e404"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [not_found]:"));
-    assert!(run_fetch_url_inner(&format!("{base}/e429"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [rate_limited]:"));
-    assert!(run_fetch_url_inner(&format!("{base}/e500"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [upstream_error]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/e403"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [forbidden]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/e404"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [not_found]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/e429"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [rate_limited]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/e500"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [upstream_error]:"));
 
     // Binary MIME and empty-CT NUL bytes rejected
-    assert!(run_fetch_url_inner(&format!("{base}/pdf"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [unsupported_content]:"));
-    assert!(run_fetch_url_inner(&format!("{base}/bin"), 0, None, 11_000, &limits, true).await.unwrap_err().starts_with("Error [unsupported_content]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/pdf"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [unsupported_content]:"));
+    assert!(run_fetch_url_inner(&format!("{base}/bin"), 0, None, 11_000, &limits, true, true).await.unwrap_err().starts_with("Error [unsupported_content]:"));
 
     // Empty body at offset 0 succeeds
-    let empty = run_fetch_url_inner(&format!("{base}/empty"), 0, None, 11_000, &limits, true).await.unwrap();
+    let empty = run_fetch_url_inner(&format!("{base}/empty"), 0, None, 11_000, &limits, true, true).await.unwrap();
     assert!(empty["output"].as_str().unwrap().contains("(Empty response body)"));
 
     // Hostile Content-Type sanitized so closing tag cannot be injected in attribute
-    let hostile = run_fetch_url_inner(&format!("{base}/hostile-ct"), 0, None, 11_000, &limits, true).await.unwrap();
+    let hostile = run_fetch_url_inner(&format!("{base}/hostile-ct"), 0, None, 11_000, &limits, true, true).await.unwrap();
     let hout = hostile["output"].as_str().unwrap();
     assert_eq!(hout.matches("</untrusted_web_content>").count(), 1, "{hout}");
 }

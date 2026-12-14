@@ -16,10 +16,6 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const DDG_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
-const FETCH_CACHE_TTL: Duration = Duration::from_secs(300);
-const FETCH_CACHE_MAX_ENTRIES: usize = 32;
-const FETCH_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
-const FETCH_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const ATTR_URL_MAX_CHARS: usize = 200;
 const ATTR_CT_MAX_CHARS: usize = 64;
 
@@ -39,31 +35,45 @@ fn fetch_cache() -> &'static Mutex<HashMap<String, CachedPage>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_get(key: &str, max_bytes: usize) -> Option<CachedPage> {
+fn cache_get(key: &str, limits: &Limits) -> Option<CachedPage> {
+    if limits.fetch_cache_ttl_s == 0 {
+        return None;
+    }
+    let ttl = Duration::from_secs(limits.fetch_cache_ttl_s);
     let mut guard = fetch_cache().lock().ok()?;
     let now = Instant::now();
-    guard.retain(|_, v| now.duration_since(v.fetched_at) < FETCH_CACHE_TTL);
+    guard.retain(|_, v| now.duration_since(v.fetched_at) < ttl);
     guard
         .get(key)
-        .filter(|e| e.bytes <= max_bytes)
+        .filter(|e| e.bytes <= limits.fetch_max_bytes)
         .cloned()
 }
 
-fn cache_put(key: String, entry: CachedPage) {
-    if entry.content.len() > FETCH_CACHE_MAX_ENTRY_BYTES {
+fn cache_put(key: String, entry: CachedPage, limits: &Limits) {
+    if limits.fetch_cache_ttl_s == 0
+        || limits.fetch_cache_max_entries == 0
+        || limits.fetch_cache_max_total_bytes == 0
+    {
+        return;
+    }
+    let max_entry = limits.fetch_max_bytes.min(limits.fetch_cache_max_total_bytes);
+    if entry.content.len() > max_entry {
         return;
     }
     let Ok(mut guard) = fetch_cache().lock() else {
         return;
     };
+    let ttl = Duration::from_secs(limits.fetch_cache_ttl_s);
     let now = Instant::now();
-    guard.retain(|_, v| now.duration_since(v.fetched_at) < FETCH_CACHE_TTL);
+    guard.retain(|_, v| now.duration_since(v.fetched_at) < ttl);
     guard.remove(&key);
 
     let incoming = entry.content.len();
     loop {
         let total: usize = guard.values().map(|v| v.content.len()).sum();
-        if guard.len() < FETCH_CACHE_MAX_ENTRIES && total + incoming <= FETCH_CACHE_MAX_TOTAL_BYTES {
+        if guard.len() < limits.fetch_cache_max_entries
+            && total + incoming <= limits.fetch_cache_max_total_bytes
+        {
             break;
         }
         let Some(oldest_key) = guard
@@ -478,7 +488,7 @@ pub async fn run_fetch_url(raw_url: &str, limits: &Limits) -> Result<Value, Stri
     let cap = limits
         .tool_output_max_chars
         .clamp(TOOL_OUTPUT_CAP_BOUNDS.0, TOOL_OUTPUT_CAP_BOUNDS.1);
-    run_fetch_url_opts(raw_url, 0, None, cap, limits).await
+    run_fetch_url_opts(raw_url, 0, None, cap, limits, true).await
 }
 
 pub async fn run_fetch_url_opts(
@@ -487,8 +497,9 @@ pub async fn run_fetch_url_opts(
     max_chars: Option<usize>,
     output_cap: usize,
     limits: &Limits,
+    github_raw: bool,
 ) -> Result<Value, String> {
-    run_fetch_url_inner(raw_url, offset, max_chars, output_cap, limits, false).await
+    run_fetch_url_inner(raw_url, offset, max_chars, output_cap, limits, github_raw, false).await
 }
 
 async fn run_fetch_url_inner(
@@ -497,6 +508,7 @@ async fn run_fetch_url_inner(
     max_chars: Option<usize>,
     output_cap: usize,
     limits: &Limits,
+    github_raw: bool,
     allow_loopback: bool,
 ) -> Result<Value, String> {
     let trimmed_url = raw_url.trim();
@@ -504,14 +516,18 @@ async fn run_fetch_url_inner(
         "Error [invalid_url]: Only http:// and https:// URLs are allowed. Hint: pass a valid http:// or https:// URL."
             .to_string()
     })?;
-    let mut target = rewrite_github_raw_url(&parsed).unwrap_or(parsed);
+    let mut target = if github_raw {
+        rewrite_github_raw_url(&parsed).unwrap_or(parsed)
+    } else {
+        parsed
+    };
     let cache_key = target.as_str().to_string();
 
-    let (page, cached) = if let Some(hit) = cache_get(&cache_key, limits.fetch_max_bytes) {
+    let (page, cached) = if let Some(hit) = cache_get(&cache_key, limits) {
         (hit, true)
     } else {
         let fetched = fetch_and_extract(&mut target, limits, allow_loopback).await?;
-        cache_put(cache_key, fetched.clone());
+        cache_put(cache_key, fetched.clone(), limits);
         (fetched, false)
     };
 

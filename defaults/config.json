@@ -76,6 +76,9 @@
     "web_search_max_results": 10,
     "fetch_max_bytes": 4194304,
     "fetch_max_hops": 4,
+    "fetch_cache_ttl_s": 300,
+    "fetch_cache_max_entries": 32,
+    "fetch_cache_max_total_bytes": 16777216,
     "helper_timeout_s": 120,
     "checkpoint_max_age_days": 30,
     "checkpoint_max_mb": 1024,
@@ -100,7 +103,8 @@
     "loop_repeats": null,
     "repeat_call_block": true,
     "output_cleanup": true,
-    "ask_on_installs": true
+    "ask_on_installs": true,
+    "fetch_github_raw": true
   },
   "call_arg_trailers": ["</parameter>"],
   "call_markup_markers": [

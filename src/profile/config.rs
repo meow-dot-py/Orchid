@@ -31,6 +31,9 @@ pub struct Guards {
     /// A call flagged as installing or downloading asks even on `auto`
     /// (05-agent §5, decision 0038).
     pub ask_on_installs: bool,
+    /// Rewrite github.com `/blob/` and `/raw/` URLs to raw.githubusercontent.com
+    /// in `fetch_url` (05-agent §9, §14).
+    pub fetch_github_raw: bool,
 }
 
 impl Default for Guards {
@@ -68,6 +71,7 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.run_python_timeout_s", 1, 3600, None, false),
     r("limits.run_command_timeout_s", 1, 3600, None, false),
     r("limits.web_timeout_s", 1, 120, None, false),
+    r("limits.fetch_cache_ttl_s", 5, 3600, Some("off"), false),
     r("limits.provider_retries", 1, 5, Some("off"), false),
     r("limits.provider_retry_max_wait_s", 5, 300, None, false),
     r("limits.stream_idle_timeout_s", 15, 600, Some("off"), false),
@@ -152,6 +156,12 @@ pub struct Limits {
     pub web_search_max_results: usize,
     pub fetch_max_bytes: usize,
     pub fetch_max_hops: usize,
+    /// In-memory TTL (seconds) for paginated `fetch_url` reads; 0 = off (05-agent §9, §14).
+    pub fetch_cache_ttl_s: u64,
+    /// Max pages held in the `fetch_url` in-memory cache.
+    pub fetch_cache_max_entries: usize,
+    /// Max combined extracted bytes held in the `fetch_url` in-memory cache.
+    pub fetch_cache_max_total_bytes: usize,
     pub helper_timeout_s: u64,
     /// Checkpoint retention (spec 05 §7 item 5).
     pub checkpoint_max_age_days: u64,

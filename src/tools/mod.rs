@@ -389,7 +389,9 @@ pub async fn dispatch_tool(
     args: &Value,
     ctrl: &ExecutionController,
 ) -> Value {
-    let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
+    let cfg = load_config(paths).unwrap_or_default();
+    let limits = cfg.limits;
+    let github_raw = cfg.guards.fetch_github_raw;
     let output_cap = limits
         .tool_output_max_chars
         .clamp(TOOL_OUTPUT_CAP_BOUNDS.0, TOOL_OUTPUT_CAP_BOUNDS.1);
@@ -527,7 +529,7 @@ pub async fn dispatch_tool(
             };
             match (offset, max_chars) {
                 (Ok(off), Ok(mc)) => {
-                    exec_web::run_fetch_url_opts(url, off, mc, output_cap, &limits).await
+                    exec_web::run_fetch_url_opts(url, off, mc, output_cap, &limits, github_raw).await
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }

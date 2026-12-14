@@ -45,6 +45,8 @@ export interface AgentGuards {
   output_cleanup: boolean;
   /** Installs and downloads ask even on auto (05-agent §5). */
   ask_on_installs: boolean;
+  /** Rewrite github.com /blob/ and /raw/ links to raw.githubusercontent.com (05-agent §9, §14). */
+  fetch_github_raw: boolean;
 }
 
 /** Opt-in downloads (04-inference §2.5). */

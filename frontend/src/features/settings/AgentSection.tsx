@@ -7,7 +7,7 @@ import { api } from '../../api/client';
 import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
-type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs';
+type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'fetch_github_raw';
 
 interface NumberRow {
   field: string; // "limits.x" or "guards.x"
@@ -79,10 +79,19 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
   },
   {
     title: 'Tools',
+    flags: [
+      {
+        key: 'fetch_github_raw',
+        label: 'Fetch GitHub files as raw text',
+        on: 'Rewrites github.com /blob/ and /raw/ links to raw.githubusercontent.com so fetch_url skips page chrome.',
+        off: 'Off: fetches GitHub URLs as normal HTML pages.',
+      },
+    ],
     rows: [
       { field: 'limits.run_python_timeout_s', label: 'Python timeout, seconds' },
       { field: 'limits.run_command_timeout_s', label: 'Command timeout, seconds' },
       { field: 'limits.web_timeout_s', label: 'Web timeout, seconds' },
+      { field: 'limits.fetch_cache_ttl_s', label: 'Fetch page cache TTL, seconds', hint: 'Keeps fetched pages in memory so paginated reads do not re-fetch.' },
       { field: 'limits.calc_timeout_s', label: 'Calc timeout, seconds' },
       { field: 'limits.tool_output_max_chars', label: 'Tool output the model sees, characters', hint: 'Longer output is cut in the middle, with a note.' },
       { field: 'limits.read_file_max_lines', label: 'File lines per read' },

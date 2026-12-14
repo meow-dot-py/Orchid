@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Default)]
 struct Cloud {
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    flaky_left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn sse(v: Value) -> String {
@@ -53,6 +54,13 @@ async fn chat(AxumState(st): AxumState<Cloud>, headers: HeaderMap, Json(body): J
     st.seen.lock().unwrap().push((auth.clone(), body.clone()));
     if let Some(r) = refuse(&auth) {
         return r;
+    }
+    if st.flaky_left.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("Retry-After", "0")
+            .body(Body::from("rate limit slow down"))
+            .unwrap();
     }
     let has_tool = body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
     let stream = async_stream::stream! {
@@ -334,4 +342,46 @@ async fn test_provider_on_this_pc() {
     assert_eq!(servers[0]["label"], "Mock server");
     assert_eq!(servers[0]["models"], 1);
     assert_eq!(servers[0]["added"], true);
+}
+
+#[tokio::test]
+async fn test_provider_retry_end_to_end_and_config_ranges() {
+    let h = H::new().await;
+
+    // Settings → Agent exposes the new provider retry/timeout ranges and validates them.
+    let (st, info) = h.send(reqwest::Method::GET, "/config/agent", json!(null)).await;
+    assert_eq!(st, 200);
+    let ranges = info["ranges"].as_array().unwrap();
+    for field in [
+        "limits.provider_retries",
+        "limits.provider_retry_max_wait_s",
+        "limits.stream_idle_timeout_s",
+    ] {
+        assert!(ranges.iter().any(|r| r["field"] == field), "missing range for {field}");
+    }
+    let (st, _) = h.put("/config", json!({ "limits": { "provider_retries": 99 } })).await;
+    assert_eq!(st, 400);
+    let (st, _) = h.put("/config", json!({ "limits": { "stream_idle_timeout_s": 5 } })).await;
+    assert_eq!(st, 400);
+    let (st, _) = h.put("/config", json!({ "limits": { "provider_retries": 0, "stream_idle_timeout_s": 0 } })).await;
+    assert_eq!(st, 200);
+
+    // Re-enable retries with fast base delay and verify a transient 429 recovers end-to-end.
+    let (st, _) = h.put("/config", json!({ "confirm_cloud": false, "limits": { "provider_retries": 2, "provider_retry_base_s": 0, "stream_idle_timeout_s": 120 } })).await;
+    assert_eq!(st, 200);
+    h.put("/providers", json!({ "providers": [{ "id": "gem", "kind": "gemini", "label": "Gem", "base_url": h.cloud_base }] })).await;
+    h.put("/providers/gem/key", json!({ "key": "good" })).await;
+    let (_, v) = h.post("/providers/gem/models", json!({ "remote_models": ["gemini-x"] })).await;
+    let model_id = v["added"][0].as_str().unwrap().to_string();
+    let (_, s) = h.post("/sessions", json!({ "model_id": model_id })).await;
+    let sid = s["session"]["id"].as_str().unwrap().to_string();
+
+    h.cloud.flaky_left.store(1, std::sync::atomic::Ordering::SeqCst);
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    let notices: Vec<_> = h.events.lock().unwrap().iter()
+        .filter(|e| e["type"] == "turn.notice" && e["data"]["code"] == "provider_retry")
+        .cloned()
+        .collect();
+    assert_eq!(notices.len(), 1, "expected 1 retry notice: {notices:?}");
 }

@@ -107,7 +107,15 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
     // "WRITE" first tries write_file.
     let is_sub = body["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent"));
     if is_sub && body["stream"].as_bool().unwrap_or(false) {
-        let task = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+        let raw_task = body["messages"][1]["content"].as_str().unwrap_or("");
+        // Strip the prepended `[Day YYYY-MM-DD HH:MM ±HH:MM]\n` wire timestamp
+        // when present so scripted echoes stay deterministic.
+        let task = raw_task
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("]\n"))
+            .map(|(_, body)| body)
+            .unwrap_or(raw_task)
+            .to_string();
         let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
         let stream = async_stream::stream! {
             if task.contains("HANG") {
@@ -1930,6 +1938,143 @@ fn test_install_prompts() {
         let meta = create_session(&paths, NewSession { title: Some("p"), preset: &cfg.session_defaults.preset, model_id: None, ctx: None }).unwrap();
         let prompt = orchid::agent::build_system_prompt(&paths, &meta);
         assert!(prompt.contains("<installing_tools>"));
+        assert!(prompt.contains("<time_and_freshness>"));
         assert_eq!(prompt.contains("<portable_mode>"), portable);
     }
+}
+
+/// `defaults/prompts/freshness.md` is included in `build_system_prompt()`,
+/// overridable via `Profile/prompts/freshness.md`, and cleanly omitted when
+/// blank (05-agent §2.2, decision 0041).
+#[test]
+fn test_freshness_prompt_override_and_blank_disable() {
+    use orchid::library::{create_session, NewSession};
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    paths.ensure_dirs().unwrap();
+    let cfg = orchid::profile::config::load_config(&paths).unwrap();
+    let meta = create_session(&paths, NewSession { title: Some("f"), preset: &cfg.session_defaults.preset, model_id: None, ctx: None }).unwrap();
+
+    let default_prompt = orchid::agent::build_system_prompt(&paths, &meta);
+    assert!(default_prompt.contains("<time_and_freshness>"));
+    assert!(default_prompt.find("<installing_tools>").unwrap() < default_prompt.find("<time_and_freshness>").unwrap());
+
+    let custom_path = paths.profile_dir().join("prompts/freshness.md");
+    std::fs::create_dir_all(custom_path.parent().unwrap()).unwrap();
+    std::fs::write(&custom_path, "Custom freshness rule.").unwrap();
+    let custom_prompt = orchid::agent::build_system_prompt(&paths, &meta);
+    assert!(custom_prompt.contains("Custom freshness rule."));
+    assert!(!custom_prompt.contains("<time_and_freshness>"));
+
+    // Blank/whitespace override disables it with no dangling blank lines.
+    std::fs::write(&custom_path, "   \n\t  ").unwrap();
+    let blank_prompt = orchid::agent::build_system_prompt(&paths, &meta);
+    assert!(!blank_prompt.contains("<time_and_freshness>"));
+    assert!(!blank_prompt.contains("\n\n\n"));
+}
+
+/// `web_search` and `fetch_url` carry freshness guidance when enabled, and are
+/// omitted from active tool schemas when `off` (05-agent §9, decision 0041).
+#[test]
+fn test_web_tool_descriptions_and_off_gating() {
+    use orchid::permissions::{PermissionLevel, PermissionMap};
+    use orchid::tools::get_active_schemas;
+
+    let mut perms = PermissionMap::default();
+    perms.insert("web_search".into(), PermissionLevel::Off);
+    perms.insert("fetch_url".into(), PermissionLevel::Off);
+    let off_schemas = get_active_schemas(&perms, false);
+    assert!(!off_schemas.iter().any(|s| s["function"]["name"] == "web_search"));
+    assert!(!off_schemas.iter().any(|s| s["function"]["name"] == "fetch_url"));
+
+    perms.insert("web_search".into(), PermissionLevel::Ask);
+    perms.insert("fetch_url".into(), PermissionLevel::Auto);
+    let on_schemas = get_active_schemas(&perms, false);
+    let ws = on_schemas.iter().find(|s| s["function"]["name"] == "web_search").expect("web_search schema");
+    let fu = on_schemas.iter().find(|s| s["function"]["name"] == "fetch_url").expect("fetch_url schema");
+    let ws_desc = ws["function"]["description"].as_str().unwrap();
+    let fu_desc = fu["function"]["description"].as_str().unwrap();
+    assert!(ws_desc.contains("current") && ws_desc.contains("year"), "{ws_desc}");
+    assert!(fu_desc.contains("web_search") && fu_desc.contains("full source page"), "{fu_desc}");
+}
+
+/// Wire user messages carry frozen `[Day YYYY-MM-DD HH:MM ±HH:MM]\n` prefixes
+/// that stay byte-identical across turns (KV-cache stability), and sub-agents
+/// receive both `<time_and_freshness>` and a stamped wire task while persisting
+/// clean task text in `agents/<id>.jsonl` (05-agent §3/§13, decision 0041).
+#[tokio::test]
+async fn test_wire_timestamps_kv_stability_and_subagent_freshness() {
+    let ts_re = regex::Regex::new(r"^\[(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]\n").unwrap();
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "model_id": "m" })).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}")))
+        .json(&json!({ "permissions": { "agents": "auto" } }))
+        .send()
+        .await
+        .unwrap();
+
+    // Turn 1: plain answer.
+    h.mock.script.lock().unwrap().push_back(Script::Text("first reply"));
+    let t1 = h.send(&sid, "hello world", json!([])).await;
+    h.finished(&t1).await;
+
+    // Turn 2: delegates to a sub-agent, then answers.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "check release date" }) },
+        Script::Text("second reply"),
+    ]);
+    let t2 = h.send(&sid, "ask subagent", json!([])).await;
+    let fin2 = h.finished(&t2).await;
+
+    let seen = h.mock.seen.lock().unwrap().clone();
+    let main_reqs: Vec<&Value> = seen.iter().filter(|b| {
+        b["stream"] == true && !b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
+    }).collect();
+    assert!(main_reqs.len() >= 2, "expected at least 2 main requests");
+
+    // Turn 1's wire user message carries a valid timestamp prefix.
+    let t1_user = main_reqs[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(ts_re.is_match(t1_user), "missing timestamp prefix: {t1_user:?}");
+    assert!(t1_user.ends_with("\nhello world"), "{t1_user:?}");
+
+    // In Turn 2, Turn 1's user message is byte-identical (KV-cache safe) and Turn 2 has its own prefix.
+    let t2_first_user = main_reqs[1]["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(t2_first_user, t1_user, "earlier user message must stay byte-identical");
+    let t2_second_user = main_reqs[1]["messages"][3]["content"].as_str().unwrap();
+    assert!(ts_re.is_match(t2_second_user), "missing timestamp on turn 2: {t2_second_user:?}");
+    assert!(t2_second_user.ends_with("\nask subagent"), "{t2_second_user:?}");
+
+    // Sub-agent request carries `<time_and_freshness>` in system prompt and timestamp on wire task.
+    let sub_req = seen.iter().find(|b| {
+        b["stream"] == true && b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
+    }).expect("sub-agent request");
+    let sub_sys = sub_req["messages"][0]["content"].as_str().unwrap();
+    assert!(sub_sys.contains("<time_and_freshness>"), "{sub_sys}");
+    let sub_wire_user = sub_req["messages"][1]["content"].as_str().unwrap();
+    assert!(ts_re.is_match(sub_wire_user), "sub-agent missing timestamp: {sub_wire_user:?}");
+    assert!(sub_wire_user.ends_with("\ncheck release date"), "{sub_wire_user:?}");
+
+    // Sub-agent transcript on disk keeps clean `text` (no duplicated timestamp) and matching `at`.
+    let agent_id = fin2["data"]["message"]["rounds"][0]["tool_calls"][0]["agent_id"].as_str().unwrap();
+    let tr = h.get(&format!("/sessions/{sid}/agents/{agent_id}")).await;
+    assert_eq!(tr["messages"][0]["text"], "check release date");
+    assert_eq!(tr["header"]["at"], tr["messages"][0]["at"]);
+
+    // Blank `Profile/prompts/freshness.md` omits freshness in sub-agent without dangling blank lines.
+    let override_path = h.paths.profile_dir().join("prompts/freshness.md");
+    std::fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+    std::fs::write(&override_path, "   \n").unwrap();
+    h.mock.seen.lock().unwrap().clear();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "blank check" }) },
+        Script::Text("third reply"),
+    ]);
+    let t3 = h.send(&sid, "blank test", json!([])).await;
+    h.finished(&t3).await;
+    let sub_req2 = h.mock.seen.lock().unwrap().iter().find(|b| {
+        b["stream"] == true && b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
+    }).cloned().expect("second sub-agent request");
+    let sub_sys2 = sub_req2["messages"][0]["content"].as_str().unwrap();
+    assert!(!sub_sys2.contains("<time_and_freshness>"), "{sub_sys2}");
+    assert!(!sub_sys2.ends_with("\n\n"), "no dangling blank lines: {sub_sys2:?}");
 }

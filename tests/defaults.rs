@@ -37,7 +37,7 @@ fn test_shipped_defaults_parse() {
         parse_preset(&stem, &defaults::text(&rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
     }
     assert!(!defaults::list("commands").is_empty());
-    for rel in ["instructions.md", "about-me.md"] {
+    for rel in ["instructions.md", "about-me.md", "prompts/installs.md", "prompts/freshness.md"] {
         assert!(!defaults::text(rel).trim().is_empty(), "{rel} is empty");
     }
     let flavor: serde_json::Value = serde_json::from_str(&defaults::text("flavor.json")).unwrap();

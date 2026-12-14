@@ -68,6 +68,11 @@
     "engine_stop_grace_s": 3,
     "engine_log_lines": 400,
     "web_timeout_s": 15,
+    "provider_retries": 2,
+    "provider_retry_base_s": 2,
+    "provider_retry_max_wait_s": 60,
+    "provider_connect_timeout_s": 15,
+    "stream_idle_timeout_s": 120,
     "web_search_max_results": 10,
     "fetch_max_bytes": 4194304,
     "fetch_max_hops": 4,
@@ -118,6 +123,17 @@
     "Voy a ",
     "Ahora ",
     "Primero "
+  ],
+  "retry_status_codes": [408, 429, 502, 503, 504, 529],
+  "quota_exhausted_cues": [
+    "insufficient_quota",
+    "quota exceeded",
+    "exceeded your current quota",
+    "billing_not_active",
+    "billing hard limit",
+    "billing limit",
+    "credit balance",
+    "spending limit"
   ],
   "helper": {
     "temperature": 0.3,

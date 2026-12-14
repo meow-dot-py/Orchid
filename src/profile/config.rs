@@ -68,6 +68,9 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.run_python_timeout_s", 1, 3600, None, false),
     r("limits.run_command_timeout_s", 1, 3600, None, false),
     r("limits.web_timeout_s", 1, 120, None, false),
+    r("limits.provider_retries", 1, 5, Some("off"), false),
+    r("limits.provider_retry_max_wait_s", 5, 300, None, false),
+    r("limits.stream_idle_timeout_s", 15, 600, Some("off"), false),
     r("limits.calc_timeout_s", 1, 60, None, false),
     r("limits.tool_output_max_chars", 1000, 50000, None, false),
     r("limits.read_file_max_lines", 20, 5000, None, false),
@@ -133,6 +136,19 @@ pub struct Limits {
     pub engine_stop_grace_s: u64,
     pub engine_log_lines: usize,
     pub web_timeout_s: u64,
+    /// Retries on transient provider errors (429/5xx/connect) before failing a
+    /// round; 0 = off (05-agent §14).
+    pub provider_retries: usize,
+    /// Base delay (seconds) for exponential backoff between provider retries.
+    pub provider_retry_base_s: u64,
+    /// Maximum delay (seconds) accepted for backoff or `Retry-After` before
+    /// failing fast (05-agent §14).
+    pub provider_retry_max_wait_s: u64,
+    /// TCP/TLS connect timeout (seconds) for provider requests.
+    pub provider_connect_timeout_s: u64,
+    /// Max seconds waiting for response headers or between SSE chunks from a
+    /// non-local provider; 0 = off (05-agent §14).
+    pub stream_idle_timeout_s: u64,
     pub web_search_max_results: usize,
     pub fetch_max_bytes: usize,
     pub fetch_max_hops: usize,
@@ -241,6 +257,11 @@ pub struct AppConfig {
     /// A format's closing tag some parsers leave at the end of a value; it is
     /// removed from every string argument (05-agent §1 item 10).
     pub call_arg_trailers: Vec<String>,
+    /// HTTP status codes treated as transient and eligible for provider retry.
+    pub retry_status_codes: Vec<u16>,
+    /// Case-insensitive substrings in a 429 response body that indicate hard
+    /// quota/billing exhaustion rather than a transient rate limit (fail fast).
+    pub quota_exhausted_cues: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }

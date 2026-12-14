@@ -7,7 +7,7 @@
 //! while the main model waits; a cloud main may lend the engine to one local
 //! sub-agent. Cloud sub-agents run in parallel.
 
-use super::stream::{stream_llm_once, StreamEnd, StreamGuard};
+use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, ResolveInput};
@@ -348,14 +348,23 @@ async fn agent_rounds(
         emit: child_emit(&ctx.emit, agent_id),
     };
 
+    let started_at = utc_now_iso();
     let mut system = defaults::text("prompts/subagent.md").trim().to_string();
+    if let Some(freshness) = super::prompt::load_prompt_file(paths, "prompts/freshness.md") {
+        system.push_str("\n\n");
+        system.push_str(&freshness);
+    }
     if !plan.instructions.is_empty() {
         system.push_str("\n\n");
         system.push_str(&plan.instructions);
     }
     let files = attachments(ctx, &plan.files);
     let user_text = if files.is_empty() { plan.task.clone() } else { format!("{files}\n\n{}", plan.task) };
-    let mut wire = vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": user_text })];
+    let wire_user_text = match super::history::format_wire_timestamp(&started_at) {
+        Some(stamp) => format!("{stamp}\n{user_text}"),
+        None => user_text.clone(),
+    };
+    let mut wire = vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": wire_user_text })];
 
     let meta = get_meta(paths, ctx.session_id).ok();
     let schemas: Vec<Value> = meta
@@ -370,11 +379,12 @@ async fn agent_rounds(
         .collect();
 
     let families = load_families(paths);
-    let mut resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: (user_text.len() / 3) as u32 });
-    let http = match reqwest::Client::builder().no_proxy().build() {
+    let mut resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: ((system.len() + wire_user_text.len()) / 3) as u32 });
+    let http = match build_provider_client(cfg, ep.local, None) {
         Ok(c) => c,
-        Err(e) => return (StopReason::Error, String::new(), Some(e.to_string())),
+        Err(e) => return (StopReason::Error, String::new(), Some(e)),
     };
+    let stream_policy = StreamPolicy::from_config(cfg, ep.local);
     crate::inference::generation::apply_guards(&mut resolved, &cfg.guards);
     // 0 = no limit (05-agent §14); the sub-agent timeout still applies.
     let max_rounds = if cfg.limits.subagent_max_rounds == 0 { usize::MAX } else { cfg.limits.subagent_max_rounds };
@@ -408,7 +418,7 @@ async fn agent_rounds(
         child.send("turn.round_started", json!({ "round": r, "max_tokens": resolved.max_tokens, "thinking_budget": resolved.thinking_budget })).await;
         let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| b + 96.max(b / 4));
         let mut guard = StreamGuard::for_round(&resolved, think_limit);
-        let res = match stream_llm_once(&http, ep, &Value::Object(payload), stop, &child.emit, r, round, &mut guard).await {
+        let res = match stream_llm_once(&http, ep, &Value::Object(payload), &stream_policy, stop, &child.emit, r, round, &mut guard).await {
             Ok(res) => res,
             Err(e) => {
                 stop_reason = if stop.is_cancelled() { StopReason::User } else { StopReason::Error };
@@ -488,25 +498,24 @@ async fn agent_rounds(
     }
 
     let answer = rounds.last().map(|r| r.content.clone()).unwrap_or_default();
-    save_transcript(ctx, agent_id, plan, &user_text, rounds, stop_reason, error.clone());
+    save_transcript(ctx, agent_id, plan, &started_at, &user_text, rounds, stop_reason, error.clone());
     (stop_reason, answer, error)
 }
 
 /// `agents/<agent_id>.jsonl`: a header, the task as a user record, the
 /// sub-agent's answer as an assistant record (spec 03 §5.1).
-fn save_transcript(ctx: &TurnCtx<'_>, agent_id: &str, plan: &Plan, user_text: &str, rounds: Vec<Round>, stop_reason: StopReason, error: Option<String>) {
+fn save_transcript(ctx: &TurnCtx<'_>, agent_id: &str, plan: &Plan, started_at: &str, user_text: &str, rounds: Vec<Round>, stop_reason: StopReason, error: Option<String>) {
     let Ok(root) = session_root(ctx.paths, ctx.session_id) else { return };
     let dir = root.join("agents");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let now = utc_now_iso();
     let header = json!({
-        "type": "agent", "id": agent_id, "at": now, "parent_turn_id": ctx.turn_id,
+        "type": "agent", "id": agent_id, "at": started_at, "parent_turn_id": ctx.turn_id,
         "model": { "provider": plan.target.provider, "model_id": plan.target.id }, "effort": plan.effort,
         "task": plan.task, "instructions": plan.instructions, "tools": plan.groups.iter().collect::<Vec<_>>(), "files": plan.files,
     });
-    let user = MessageRecord::User(UserMessage { id: new_ulid(), at: now.clone(), text: user_text.to_string(), mentions: Vec::new() });
+    let user = MessageRecord::User(UserMessage { id: new_ulid(), at: started_at.to_string(), text: user_text.to_string(), mentions: Vec::new() });
     let assistant = MessageRecord::Assistant(AssistantMessage {
         id: new_ulid(),
         at: utc_now_iso(),

@@ -39,7 +39,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "fetch_url",
             group: "fetch_url",
-            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown.",
+            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown. Use this to read the full source page (docs, release notes, articles) when web_search snippets are not enough or when the user gives a URL.",
             is_subprocess: false,
         },
         ToolDef {
@@ -105,7 +105,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "web_search",
             group: "web_search",
-            description: "Search the web via DuckDuckGo.",
+            description: "Search the web via DuckDuckGo. Use this for current, time-sensitive, or uncertain information (software releases, docs, APIs, prices, recent events) instead of answering from stale memory. Include the current year when freshness matters. Keep queries concise and avoid firing many rapid searches (DuckDuckGo rate-limits bursts).",
             is_subprocess: false,
         },
         ToolDef {

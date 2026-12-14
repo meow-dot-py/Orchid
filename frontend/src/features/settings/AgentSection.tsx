@@ -61,6 +61,15 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
     rows: [],
   },
   {
+    title: 'Providers',
+    hint: 'Applies to remote and external providers, not the local llama.cpp engine.',
+    rows: [
+      { field: 'limits.provider_retries', label: 'Retries on transient errors', hint: 'Retries HTTP 408, 429, 502–504, 529 and connection errors before failing.' },
+      { field: 'limits.provider_retry_max_wait_s', label: 'Max retry wait, seconds', hint: 'Longest backoff or Retry-After wait accepted before giving up.' },
+      { field: 'limits.stream_idle_timeout_s', label: 'Stream idle timeout, seconds', hint: 'Stops waiting if a provider sends no data for this long.' },
+    ],
+  },
+  {
     title: 'Sub-agents',
     rows: [
       { field: 'limits.subagent_max_rounds', label: 'Rounds per sub-agent', hint: 'The sub-agent timeout still applies with no limit.' },

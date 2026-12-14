@@ -7,10 +7,25 @@ use super::prompt::build_system_prompt;
 use crate::library::{MessageRecord, SessionMeta};
 use crate::inference::anthropic::SIGNED_THINKING;
 use crate::platform::paths::RuntimePaths;
+use chrono::{DateTime, Local};
 use serde_json::{json, Value};
 
 /// Appended to the last user message while Plan mode is on.
 pub(crate) const PLAN_NOTE: &str = "<mode>PLAN: read-only. Write, Python and shell tools are off. Analyze, read files and propose a clear step-by-step plan without modifying anything.</mode>";
+
+/// Format a frozen RFC 3339 timestamp (`UserMessage.at`) in the host's local
+/// time for the model wire (`[Day YYYY-MM-DD HH:MM ±HH:MM]`). Returns `None`
+/// on empty or malformed timestamps instead of failing or emitting junk.
+pub(crate) fn format_wire_timestamp(rfc3339: &str) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(rfc3339.trim()).ok()?;
+    Some(dt.with_timezone(&Local).format("[%a %Y-%m-%d %H:%M %:z]").to_string())
+}
+
+#[cfg(test)]
+fn format_wire_timestamp_with_offset(rfc3339: &str, offset: chrono::FixedOffset) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(rfc3339.trim()).ok()?;
+    Some(dt.with_timezone(&offset).format("[%a %Y-%m-%d %H:%M %:z]").to_string())
+}
 
 pub(crate) fn history_to_wire(
     paths: &RuntimePaths,
@@ -58,6 +73,10 @@ pub(crate) fn history_to_wire(
                     "(referenced files)".to_string()
                 } else {
                     text.join("\n\n")
+                };
+                let body = match format_wire_timestamp(&u.at) {
+                    Some(stamp) => format!("{stamp}\n{body}"),
+                    None => body,
                 };
                 if images.is_empty() {
                     wire.push(json!({ "role": "user", "content": body }));
@@ -206,5 +225,133 @@ fn append_to_last_user(wire: &mut [Value], note: &str) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::vision::Vision;
+    use crate::library::{create_session, write_file_bytes, write_file_text, NewSession, UserMessage};
+    use chrono::FixedOffset;
+    use tempfile::TempDir;
+
+    #[test]
+    fn format_wire_timestamp_handles_offsets_rollover_and_invalid() {
+        let clt = FixedOffset::west_opt(3 * 3600).unwrap();
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+
+        // Standard conversion + surrounding whitespace trimmed.
+        assert_eq!(
+            format_wire_timestamp_with_offset("  2026-12-14T17:56:41Z\n", clt).as_deref(),
+            Some("[Mon 2026-12-14 14:56 -03:00]")
+        );
+        // UTC midnight rollover: already Tue in UTC, still Mon in -03:00.
+        assert_eq!(
+            format_wire_timestamp_with_offset("2026-12-15T01:15:00Z", clt).as_deref(),
+            Some("[Mon 2026-12-14 22:15 -03:00]")
+        );
+        assert_eq!(
+            format_wire_timestamp_with_offset("2026-12-15T01:15:00Z", utc).as_deref(),
+            Some("[Tue 2026-12-15 01:15 +00:00]")
+        );
+        // Fractional positive offset (+05:30).
+        assert_eq!(
+            format_wire_timestamp_with_offset("2026-12-14T20:00:00Z", ist).as_deref(),
+            Some("[Tue 2026-12-15 01:30 +05:30]")
+        );
+        // Empty, whitespace, naive, or malformed timestamps return None cleanly.
+        for bad in ["", "   ", "2026-12-14 14:56:00", "2026-12-14", "not-a-date"] {
+            assert_eq!(format_wire_timestamp_with_offset(bad, clt), None, "{bad:?}");
+            assert_eq!(format_wire_timestamp(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn history_to_wire_prepends_timestamps_across_text_mentions_images_and_merges() {
+        let tmp = TempDir::new().unwrap();
+        let paths = RuntimePaths::for_test(tmp.path(), false);
+        paths.ensure_dirs().unwrap();
+        let cfg = crate::profile::config::load_config(&paths).unwrap();
+        let mut meta = create_session(
+            &paths,
+            NewSession {
+                title: Some("ts"),
+                preset: &cfg.session_defaults.preset,
+                model_id: None,
+                ctx: None,
+            },
+        )
+        .unwrap();
+        write_file_text(&paths, &meta.id, "note.txt", "hello from note").unwrap();
+        // Minimal 1x1 PNG bytes for multimodal mention path.
+        write_file_bytes(&paths, &meta.id, "pic.png", &[0x89, 0x50, 0x4E, 0x47]).unwrap();
+
+        let at1 = "2026-12-14T17:56:00Z";
+        let at2 = "2026-12-14T18:05:00Z";
+        let stamp1 = format_wire_timestamp(at1).unwrap();
+        let stamp2 = format_wire_timestamp(at2).unwrap();
+
+        // 1. Plain text + inline mention + Plan mode appended at end.
+        meta.plan_mode = true;
+        let records = vec![MessageRecord::User(UserMessage {
+            id: "u1".into(),
+            at: at1.into(),
+            text: "check the note".into(),
+            mentions: vec!["note.txt".into()],
+        })];
+        let wire = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false });
+        let body = wire[1]["content"].as_str().unwrap();
+        assert!(body.starts_with(&format!("{stamp1}\n<attached_file")), "{body}");
+        assert!(body.contains("check the note"), "{body}");
+        assert!(body.ends_with(PLAN_NOTE), "{body}");
+
+        // 2. Multimodal image mention puts stamped text in parts[0]["text"] and keeps PLAN_NOTE at the end.
+        let img_records = vec![MessageRecord::User(UserMessage {
+            id: "u2".into(),
+            at: at1.into(),
+            text: "describe this".into(),
+            mentions: vec!["pic.png".into()],
+        })];
+        let wire_img = history_to_wire(&paths, &meta, &img_records, Vision { can_see: true, on: true });
+        let parts = wire_img[1]["content"].as_array().unwrap();
+        let first_text = parts[0]["text"].as_str().unwrap();
+        assert!(first_text.starts_with(&format!("{stamp1}\ndescribe this")), "{first_text}");
+        assert!(first_text.ends_with(PLAN_NOTE), "{first_text}");
+        assert_eq!(parts[1]["type"], "image_url");
+
+        // 3. Adjacent user messages merged by alternate() each keep their own timestamp header.
+        meta.plan_mode = false;
+        let merged_records = vec![
+            MessageRecord::User(UserMessage {
+                id: "u3".into(),
+                at: at1.into(),
+                text: "first msg".into(),
+                mentions: vec![],
+            }),
+            MessageRecord::User(UserMessage {
+                id: "u4".into(),
+                at: at2.into(),
+                text: "second msg".into(),
+                mentions: vec![],
+            }),
+        ];
+        let wire_merged = history_to_wire(&paths, &meta, &merged_records, Vision { can_see: false, on: false });
+        assert_eq!(wire_merged.len(), 2);
+        assert_eq!(
+            wire_merged[1]["content"].as_str().unwrap(),
+            format!("{stamp1}\nfirst msg\n\n{stamp2}\nsecond msg")
+        );
+
+        // 4. Malformed `at` omits timestamp cleanly without error.
+        let bad_records = vec![MessageRecord::User(UserMessage {
+            id: "u5".into(),
+            at: "bad-ts".into(),
+            text: "plain text".into(),
+            mentions: vec![],
+        })];
+        let wire_bad = history_to_wire(&paths, &meta, &bad_records, Vision { can_see: false, on: false });
+        assert_eq!(wire_bad[1]["content"].as_str().unwrap(), "plain text");
     }
 }

@@ -1,8 +1,9 @@
 //! Non-streaming helper calls (spec 05 §10, 03 §3.1): compaction, recap
 //! generation and auto-title. Prompts live in `defaults/prompts/`.
 
+use super::stream::{build_provider_client, send_with_retry, StreamPolicy};
 use super::Llm;
-use crate::inference::providers::{endpoint_for, http_error};
+use crate::inference::providers::endpoint_for;
 use crate::inference::Effort;
 use crate::library::ids::new_ulid;
 use crate::library::schema::Marker;
@@ -16,6 +17,7 @@ use crate::profile::defaults;
 use crate::profile::families::load_families;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn non_streaming_llm_helper(
     paths: &RuntimePaths,
@@ -66,29 +68,25 @@ pub(crate) async fn non_streaming_llm_helper(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(cfg.limits.helper_timeout_s))
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let total = Duration::from_secs(cfg.limits.helper_timeout_s.max(1));
+    let client = build_provider_client(&cfg, ep.local, Some(total))?;
+    let mut policy = StreamPolicy::from_config(&cfg, ep.local);
+    // Helper calls enforce `helper_timeout_s` across retries, backoff and JSON read.
+    policy.idle_timeout = None;
     let payload = Value::Object(payload);
     let body = if ep.anthropic { crate::inference::anthropic::to_request(&payload) } else { payload };
-    let resp = client
-        .post(ep.url())
-        .headers(ep.headers.clone())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("{} request failed: {e}", ep.label))?;
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(http_error(&ep, status, &body).message);
-    }
-    let data: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid JSON from {}: {e}", ep.label))?;
+    let cancel = CancellationToken::new();
+    let label = ep.label.clone();
+    let data: Value = tokio::time::timeout(total, async {
+        let (resp, _) = send_with_retry(&client, &ep, &body, &policy, &cancel, |_, _, _, _| async {})
+            .await
+            .map_err(|e| e.message)?;
+        resp.json()
+            .await
+            .map_err(|e| format!("Invalid JSON from {label}: {e}"))
+    })
+    .await
+    .map_err(|_| format!("{label} timed out after {}s", total.as_secs()))??;
     if ep.anthropic {
         return Ok(crate::inference::anthropic::response_text(&data).trim().to_string());
     }

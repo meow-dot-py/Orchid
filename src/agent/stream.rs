@@ -3,13 +3,255 @@
 use super::loop_guard::{LoopDetector, LoopHit};
 use super::think_split::ThinkStreamSplitter;
 use crate::inference::providers::{http_error, Endpoint, ProviderError};
+use crate::profile::config::AppConfig;
 use super::{now_millis, EmitFn};
 use crate::library::Round;
+use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::future::Future;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Retry and timeout policy for provider HTTP calls, built from `AppConfig`
+/// (05-agent §14). Disabled for Orchid's own local `llama-server`.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamPolicy {
+    pub(crate) retries: usize,
+    pub(crate) base_delay: Duration,
+    pub(crate) max_wait: Duration,
+    pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) retry_statuses: Vec<u16>,
+    pub(crate) quota_cues: Vec<String>,
+}
+
+impl StreamPolicy {
+    pub(crate) fn from_config(cfg: &AppConfig, local: bool) -> Self {
+        if local {
+            return Self {
+                retries: 0,
+                base_delay: Duration::ZERO,
+                max_wait: Duration::ZERO,
+                idle_timeout: None,
+                retry_statuses: Vec::new(),
+                quota_cues: Vec::new(),
+            };
+        }
+        Self {
+            retries: cfg.limits.provider_retries,
+            base_delay: Duration::from_secs(cfg.limits.provider_retry_base_s),
+            max_wait: Duration::from_secs(cfg.limits.provider_retry_max_wait_s.max(1)),
+            idle_timeout: (cfg.limits.stream_idle_timeout_s > 0)
+                .then(|| Duration::from_secs(cfg.limits.stream_idle_timeout_s)),
+            retry_statuses: cfg.retry_status_codes.clone(),
+            quota_cues: cfg.quota_exhausted_cues.clone(),
+        }
+    }
+}
+
+/// Build an HTTP client for provider requests with `no_proxy` and the
+/// configured connect timeout (non-local providers only).
+pub(crate) fn build_provider_client(
+    cfg: &AppConfig,
+    local: bool,
+    total_timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if !local && cfg.limits.provider_connect_timeout_s > 0 {
+        builder = builder.connect_timeout(Duration::from_secs(cfg.limits.provider_connect_timeout_s));
+    }
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
+    builder.build().map_err(|e| format!("HTTP client error: {e}"))
+}
+
+/// Parse an HTTP `Retry-After` header (seconds or IMF-fixdate / RFC 2822).
+pub(crate) fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs) = s.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX));
+        }
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+        return Some(delta.to_std().unwrap_or(Duration::ZERO));
+    }
+    None
+}
+
+/// True when a 429 body indicates hard quota/billing exhaustion (fail fast
+/// rather than sleeping through retries).
+pub(crate) fn is_quota_exhausted(body: &str, cues: &[String]) -> bool {
+    let low = body.to_ascii_lowercase();
+    cues.iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .any(|c| low.contains(&c.to_ascii_lowercase()))
+}
+
+/// Exponential backoff (`base * 2^attempt`) with up to +25% jitter, clamped to
+/// `max_wait`. When `base` is zero (used in fast tests), sleeps 20ms.
+pub(crate) fn backoff_delay(attempt: usize, base: Duration, max_wait: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::from_millis(20).min(max_wait.max(Duration::from_millis(1)));
+    }
+    let shift = attempt.min(10) as u32;
+    let base_ms = (base.as_millis() as u64).saturating_mul(1u64 << shift);
+    let jitter_span = (base_ms / 4).max(1);
+    let jitter = (now_millis() as u64) % jitter_span;
+    let total_ms = base_ms.saturating_add(jitter);
+    Duration::from_millis(total_ms).min(max_wait)
+}
+
+fn format_wait(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 1 {
+        format!("{secs}s")
+    } else {
+        format!("{}ms", d.as_millis().max(1))
+    }
+}
+
+async fn sleep_cancellable(delay: Duration, cancel: &CancellationToken) -> Result<(), ProviderError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(ProviderError::new("user", "Stopped by user")),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+/// POST `body` to `ep`, retrying transient HTTP statuses (`retry_statuses`),
+/// connection/send failures, and pre-header idle timeouts before any stream
+/// bytes have been emitted.
+pub(crate) async fn send_with_retry<F, Fut>(
+    http: &reqwest::Client,
+    ep: &Endpoint,
+    body: &Value,
+    policy: &StreamPolicy,
+    cancel: &CancellationToken,
+    mut on_retry: F,
+) -> Result<(reqwest::Response, Instant), ProviderError>
+where
+    F: FnMut(usize, usize, Duration, &str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let stopped = || ProviderError::new("user", "Stopped by user");
+    let net = |e: reqwest::Error| {
+        ProviderError::new(
+            if ep.local { "error" } else { "provider" },
+            format!("{} request failed: {e}", ep.label),
+        )
+    };
+    let read_body_timeout = policy.idle_timeout.unwrap_or(Duration::from_secs(15)).min(Duration::from_secs(30));
+
+    for attempt in 0..=policy.retries {
+        if cancel.is_cancelled() {
+            return Err(stopped());
+        }
+        let attempt_started = Instant::now();
+        let send_fut = http.post(ep.url()).headers(ep.headers.clone()).json(body).send();
+        let sent: Result<reqwest::Response, Result<reqwest::Error, Duration>> = match policy.idle_timeout {
+            Some(idle) => tokio::select! {
+                _ = cancel.cancelled() => return Err(stopped()),
+                r = tokio::time::timeout(idle, send_fut) => match r {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(e)) => Err(Ok(e)),
+                    Err(_) => Err(Err(idle)),
+                },
+            },
+            None => tokio::select! {
+                _ = cancel.cancelled() => return Err(stopped()),
+                r = send_fut => match r {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => Err(Ok(e)),
+                },
+            },
+        };
+
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(Err(idle)) => {
+                if attempt < policy.retries {
+                    let delay = backoff_delay(attempt, policy.base_delay, policy.max_wait);
+                    let reason = format!("timed out after {}s", idle.as_secs());
+                    on_retry(attempt + 1, policy.retries, delay, &reason).await;
+                    sleep_cancellable(delay, cancel).await?;
+                    continue;
+                }
+                return Err(ProviderError::new(
+                    "provider",
+                    format!("{} timed out after {}s waiting for a response.", ep.label, idle.as_secs()),
+                ));
+            }
+            Err(Ok(e)) => {
+                if attempt < policy.retries && !e.is_builder() {
+                    let delay = backoff_delay(attempt, policy.base_delay, policy.max_wait);
+                    let reason = if e.is_timeout() {
+                        "connection timed out"
+                    } else if e.is_connect() {
+                        "connection error"
+                    } else {
+                        "network error"
+                    };
+                    on_retry(attempt + 1, policy.retries, delay, reason).await;
+                    sleep_cancellable(delay, cancel).await?;
+                    continue;
+                }
+                return Err(net(e));
+            }
+        };
+
+        if resp.status().is_success() {
+            return Ok((resp, attempt_started));
+        }
+
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
+        let text = tokio::select! {
+            _ = cancel.cancelled() => return Err(stopped()),
+            r = tokio::time::timeout(read_body_timeout, resp.text()) => match r {
+                Ok(Ok(t)) => t,
+                _ => String::new(),
+            },
+        };
+
+        let can_retry = attempt < policy.retries
+            && policy.retry_statuses.contains(&status)
+            && !(status == 429 && is_quota_exhausted(&text, &policy.quota_cues));
+
+        if can_retry {
+            let delay = match retry_after {
+                Some(ra) if ra > policy.max_wait => {
+                    return Err(http_error(ep, status, &text));
+                }
+                Some(ra) if ra.is_zero() && !policy.base_delay.is_zero() => Duration::from_millis(250),
+                Some(ra) => ra,
+                None => backoff_delay(attempt, policy.base_delay, policy.max_wait),
+            };
+            let reason = format!("HTTP {status}");
+            on_retry(attempt + 1, policy.retries, delay, &reason).await;
+            sleep_cancellable(delay, cancel).await?;
+            continue;
+        }
+
+        return Err(http_error(ep, status, &text));
+    }
+
+    unreachable!("retry loop always returns on the final attempt")
+}
 
 pub(crate) struct LlmTurnResult {
     pub(crate) tool_calls: Vec<Value>,
@@ -109,6 +351,7 @@ pub(crate) async fn stream_llm_once(
     http: &reqwest::Client,
     ep: &Endpoint,
     payload: &Value,
+    policy: &StreamPolicy,
     cancel: &CancellationToken,
     emit: &EmitFn,
     round_idx: usize,
@@ -116,14 +359,10 @@ pub(crate) async fn stream_llm_once(
     guard: &mut StreamGuard,
 ) -> Result<LlmTurnResult, ProviderError> {
     let stopped = || ProviderError::new("user", "Stopped by user");
-    let net = |e: reqwest::Error| {
-        ProviderError::new(if ep.local { "error" } else { "provider" }, format!("{} request failed: {e}", ep.label))
-    };
     let mut splitter = ThinkStreamSplitter::new();
     let mut clock = ThinkClock { started: None };
     let mut tool_calls_map: BTreeMap<usize, Value> = BTreeMap::new();
     let mut usage_data = Map::new();
-    let started_at = Instant::now();
     let mut saw_done = false;
     let mut end = StreamEnd::Done;
     let ms = |t: &Instant| t.elapsed().as_millis() as u64;
@@ -138,32 +377,61 @@ pub(crate) async fn stream_llm_once(
         p
     };
     let mut anth = ep.anthropic.then(crate::inference::anthropic::StreamTranslator::default);
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(stopped()),
-        r = http.post(ep.url()).headers(ep.headers.clone()).json(&body).send() => r.map_err(net)?,
-    };
-
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(http_error(ep, code, &body));
-    }
+    let (resp, started_at) = send_with_retry(http, ep, &body, policy, cancel, |attempt, max, delay, reason| {
+        let msg = format!(
+            "{} ({reason}); retrying in {} ({attempt}/{max})…",
+            ep.label,
+            format_wait(delay)
+        );
+        emit(
+            "turn.notice".to_string(),
+            json!({ "level": "info", "code": "provider_retry", "message": msg }),
+        )
+    })
+    .await?;
 
     let mut stream = resp.bytes_stream();
     let mut raw_bytes = Vec::new();
 
     'outer: loop {
-        let next_chunk = tokio::select! {
-            _ = cancel.cancelled() => {
-                clock.stop(round);
-                return Err(stopped());
-            }
-            c = stream.next() => c,
+        let next_chunk = match policy.idle_timeout {
+            Some(idle) => tokio::select! {
+                _ = cancel.cancelled() => {
+                    clock.stop(round);
+                    return Err(stopped());
+                }
+                r = tokio::time::timeout(idle, stream.next()) => match r {
+                    Ok(c) => c,
+                    Err(_) => {
+                        clock.stop(round);
+                        return Err(ProviderError::new(
+                            "provider",
+                            format!("{} stopped responding (no data for {}s).", ep.label, idle.as_secs()),
+                        ));
+                    }
+                },
+            },
+            None => tokio::select! {
+                _ = cancel.cancelled() => {
+                    clock.stop(round);
+                    return Err(stopped());
+                }
+                c = stream.next() => c,
+            },
         };
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| ProviderError::new(if ep.local { "error" } else { "provider" }, format!("{} stream error: {e}", ep.label)))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                clock.stop(round);
+                return Err(ProviderError::new(
+                    if ep.local { "error" } else { "provider" },
+                    format!("{} stream error: {e}", ep.label),
+                ));
+            }
+        };
         raw_bytes.extend_from_slice(&chunk);
 
         while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
@@ -184,7 +452,13 @@ pub(crate) async fn stream_llm_once(
             // Anthropic events become OpenAI-style chunks (none, one or two).
             let chunks = match anth.as_mut() {
                 Some(t) => {
-                    let c = t.on_event(&raw_json)?;
+                    let c = match t.on_event(&raw_json) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            clock.stop(round);
+                            return Err(e);
+                        }
+                    };
                     if t.done {
                         saw_done = true;
                     }
@@ -403,4 +677,548 @@ pub(crate) fn compute_telemetry(usage_blob: &Value, elapsed_s: f64, model_id: &s
         "total_ctx": total_ctx,
         "model_id": model_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn test_endpoint(url: String) -> Endpoint {
+        Endpoint {
+            local: false,
+            provider_id: "test".into(),
+            label: "TestCloud".into(),
+            chat_url: url,
+            models_url: String::new(),
+            model_name: "m".into(),
+            headers: HeaderMap::new(),
+            anthropic: false,
+            local_port: None,
+        }
+    }
+
+    fn fast_policy() -> StreamPolicy {
+        StreamPolicy {
+            retries: 2,
+            base_delay: Duration::ZERO,
+            max_wait: Duration::from_secs(5),
+            idle_timeout: Some(Duration::from_secs(5)),
+            retry_statuses: vec![408, 429, 502, 503, 504, 529],
+            quota_cues: vec!["insufficient_quota".into(), "quota exceeded".into()],
+        }
+    }
+
+    fn make_emit(log: Arc<Mutex<Vec<(String, Value)>>>) -> EmitFn {
+        Arc::new(move |ev, data| {
+            let log = log.clone();
+            Box::pin(async move {
+                log.lock().unwrap().push((ev, data));
+            })
+        })
+    }
+
+    fn ok_sse_response(text: &'static str) -> Response {
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": text } }] })
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn dummy_guard() -> StreamGuard {
+        let cfg = crate::inference::generation::LoopGuardCfg {
+            span_chars: 64,
+            repeats: 4,
+            distinct_ratio: 0.2,
+            window_words: 120,
+        };
+        StreamGuard {
+            think_loop: LoopDetector::new(cfg),
+            content_loop: LoopDetector::new(cfg),
+            think_limit: None,
+            think_tokens: 0,
+            first_think_ms: None,
+            first_content_ms: None,
+            leak_markers: Vec::new(),
+            leak_replies: Vec::new(),
+            loops: false,
+        }
+    }
+
+    #[test]
+    fn retry_after_parsing() {
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 0 "), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("1.5"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_retry_after("-3"), None);
+        assert_eq!(parse_retry_after("NaN"), None);
+        assert_eq!(parse_retry_after("inf"), None);
+        assert_eq!(parse_retry_after("1e30"), Some(Duration::MAX));
+        assert_eq!(parse_retry_after("99999999999999999999"), Some(Duration::MAX));
+        assert_eq!(parse_retry_after("not-a-date"), None);
+        assert_eq!(parse_retry_after(""), None);
+        // Past RFC 2822 date clamps to zero; future date returns a positive wait.
+        assert_eq!(parse_retry_after("Wed, 01 Jan 2020 00:00:00 GMT"), Some(Duration::ZERO));
+        let future = (Utc::now() + chrono::Duration::seconds(10)).to_rfc2822();
+        let parsed = parse_retry_after(&future).expect("future RFC 2822 date");
+        assert!(parsed >= Duration::from_secs(7) && parsed <= Duration::from_secs(12), "{parsed:?}");
+    }
+
+    #[test]
+    fn quota_exhaustion_matching() {
+        let cues = vec!["insufficient_quota".into(), "Credit Balance".into()];
+        assert!(is_quota_exhausted("Error: INSUFFICIENT_QUOTA for org", &cues));
+        assert!(is_quota_exhausted("Your credit balance is too low", &cues));
+        assert!(!is_quota_exhausted("Rate limit reached: 10 requests per minute", &cues));
+    }
+
+    #[test]
+    fn backoff_respects_max_wait_and_zero_base() {
+        let d0 = backoff_delay(0, Duration::from_secs(2), Duration::from_secs(60));
+        assert!(d0 >= Duration::from_secs(2) && d0 <= Duration::from_millis(2500));
+        let d_cap = backoff_delay(8, Duration::from_secs(2), Duration::from_secs(10));
+        assert_eq!(d_cap, Duration::from_secs(10));
+        let d_fast = backoff_delay(0, Duration::ZERO, Duration::from_secs(5));
+        assert_eq!(d_fast, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn local_policy_disables_retries_and_idle_timeout() {
+        let cfg = AppConfig::default();
+        let local = StreamPolicy::from_config(&cfg, true);
+        assert_eq!(local.retries, 0);
+        assert_eq!(local.idle_timeout, None);
+        let remote = StreamPolicy::from_config(&cfg, false);
+        assert_eq!(remote.retries, cfg.limits.provider_retries);
+        assert_eq!(remote.idle_timeout, Some(Duration::from_secs(cfg.limits.stream_idle_timeout_s)));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_429_and_529_then_succeeds() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/chat",
+            post(move || {
+                let hits = hits_srv.clone();
+                async move {
+                    match hits.fetch_add(1, Ordering::SeqCst) {
+                        0 => Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("Retry-After", "0")
+                            .body(Body::from("rate limit slow down"))
+                            .unwrap(),
+                        1 => Response::builder()
+                            .status(StatusCode::from_u16(529).unwrap())
+                            .body(Body::from("overloaded_error"))
+                            .unwrap(),
+                        _ => ok_sse_response("Recovered!"),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ep = test_endpoint(url);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let emit = make_emit(events.clone());
+        let mut round = Round::default();
+        let mut guard = dummy_guard();
+
+        let res = stream_llm_once(
+            &http,
+            &ep,
+            &json!({ "model": "m", "messages": [] }),
+            &fast_policy(),
+            &CancellationToken::new(),
+            &emit,
+            0,
+            &mut round,
+            &mut guard,
+        )
+        .await
+        .expect("should succeed on 3rd attempt");
+
+        assert_eq!(res.end, StreamEnd::Done);
+        assert_eq!(round.content, "Recovered!");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let notices: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ev, d)| ev == "turn.notice" && d["code"] == "provider_retry")
+            .cloned()
+            .collect();
+        assert_eq!(notices.len(), 2, "expected 2 retry notices: {notices:?}");
+    }
+
+    #[tokio::test]
+    async fn hard_quota_429_and_excessive_retry_after_fail_fast() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new()
+            .route(
+                "/quota",
+                post({
+                    let hits = hits_srv.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::TOO_MANY_REQUESTS, "insufficient_quota").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/long-wait",
+                post(move || {
+                    let hits = hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("Retry-After", "999")
+                            .body(Body::from("try again tomorrow"))
+                            .unwrap()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let emit = make_emit(Arc::new(Mutex::new(Vec::new())));
+
+        // 1. Hard quota cue fails on first attempt without retrying.
+        let mut round = Round::default();
+        let err = stream_llm_once(
+            &http,
+            &test_endpoint(format!("http://{addr}/quota")),
+            &json!({}),
+            &fast_policy(),
+            &CancellationToken::new(),
+            &emit,
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("hard quota should fail");
+        assert_eq!(err.code, "quota");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Retry-After > max_wait fails fast on first attempt.
+        let err = stream_llm_once(
+            &http,
+            &test_endpoint(format!("http://{addr}/long-wait")),
+            &json!({}),
+            &fast_policy(),
+            &CancellationToken::new(),
+            &emit,
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("excessive Retry-After should fail fast");
+        assert_eq!(err.code, "quota");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_retry_backoff_immediately() {
+        let app = Router::new().route(
+            "/chat",
+            post(|| async move {
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("Retry-After", "30")
+                    .body(Body::from("rate limit"))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            c2.cancel();
+        });
+
+        let mut policy = fast_policy();
+        policy.max_wait = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut round = Round::default();
+        let err = stream_llm_once(
+            &http,
+            &test_endpoint(url),
+            &json!({}),
+            &policy,
+            &cancel,
+            &make_emit(Arc::new(Mutex::new(Vec::new()))),
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("cancelled turn should error");
+        assert_eq!(err.code, "user");
+        assert!(t0.elapsed() < Duration::from_secs(2), "cancel took too long: {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn mid_stream_stall_times_out_without_retrying() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/stall",
+            post(move || {
+                let hits = hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(format!(
+                            "data: {}\n\n",
+                            json!({ "choices": [{ "delta": { "content": "partial " } }] })
+                        ));
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        yield Ok("data: [DONE]\n\n".to_string());
+                    };
+                    Response::builder()
+                        .header("Content-Type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/stall", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let mut policy = fast_policy();
+        policy.idle_timeout = Some(Duration::from_millis(120));
+        let mut round = Round::default();
+        let err = stream_llm_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &test_endpoint(url),
+            &json!({}),
+            &policy,
+            &CancellationToken::new(),
+            &make_emit(Arc::new(Mutex::new(Vec::new()))),
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("stalled stream should time out");
+        assert_eq!(err.code, "provider");
+        assert!(err.message.contains("stopped responding"), "{}", err.message);
+        assert_eq!(round.content, "partial ");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "mid-stream stalls must never retry");
+    }
+
+    #[tokio::test]
+    async fn pre_header_timeout_retries_and_succeeds() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/slow-first",
+            post(move || {
+                let hits = hits_srv.clone();
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    ok_sse_response("After retry")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow-first", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let mut policy = fast_policy();
+        policy.idle_timeout = Some(Duration::from_millis(120));
+        let mut round = Round::default();
+        let res = stream_llm_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &test_endpoint(url),
+            &json!({}),
+            &policy,
+            &CancellationToken::new(),
+            &make_emit(Arc::new(Mutex::new(Vec::new()))),
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .expect("second attempt should succeed");
+        assert_eq!(res.end, StreamEnd::Done);
+        assert_eq!(round.content, "After retry");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_statuses_fail_on_first_attempt() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new()
+            .route(
+                "/bad",
+                post({
+                    let hits = hits_srv.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::BAD_REQUEST, "bad request").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/unauth",
+                post({
+                    let hits = hits_srv.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::UNAUTHORIZED, "bad key").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/err500",
+                post(move || {
+                    let hits = hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let emit = make_emit(Arc::new(Mutex::new(Vec::new())));
+        for (idx, (path, expected_code)) in [("/bad", "provider"), ("/unauth", "auth"), ("/err500", "provider")].into_iter().enumerate() {
+            let mut round = Round::default();
+            let err = stream_llm_once(
+                &http,
+                &test_endpoint(format!("http://{addr}{path}")),
+                &json!({}),
+                &fast_policy(),
+                &CancellationToken::new(),
+                &emit,
+                0,
+                &mut round,
+                &mut dummy_guard(),
+            )
+            .await
+            .err()
+            .expect("non-retryable status should fail");
+            assert_eq!(err.code, expected_code);
+            assert_eq!(hits.load(Ordering::SeqCst), idx + 1, "must not retry {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_exhaustion_returns_final_error_after_all_attempts() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/always503",
+            post(move || {
+                let hits = hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::SERVICE_UNAVAILABLE, "still down").into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/always503", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+        let mut round = Round::default();
+        let err = stream_llm_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &test_endpoint(url),
+            &json!({}),
+            &fast_policy(),
+            &CancellationToken::new(),
+            &make_emit(Arc::new(Mutex::new(Vec::new()))),
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("should fail after exhausting retries");
+        assert_eq!(err.code, "provider");
+        assert!(err.message.contains("503"), "{}", err.message);
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "1 initial + 2 retries");
+    }
+
+    #[tokio::test]
+    async fn connect_error_retries_and_returns_provider_error() {
+        // Bind and immediately drop a listener to get an unused local port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut round = Round::default();
+        let err = stream_llm_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &test_endpoint(format!("http://127.0.0.1:{port}/chat")),
+            &json!({}),
+            &fast_policy(),
+            &CancellationToken::new(),
+            &make_emit(events.clone()),
+            0,
+            &mut round,
+            &mut dummy_guard(),
+        )
+        .await
+        .err()
+        .expect("closed port should fail");
+        assert_eq!(err.code, "provider");
+        let notices: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ev, d)| ev == "turn.notice" && d["code"] == "provider_retry")
+            .cloned()
+            .collect();
+        assert_eq!(notices.len(), 2, "expected 2 retry notices on connect error");
+    }
 }

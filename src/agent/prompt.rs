@@ -6,6 +6,20 @@ use crate::library::SessionMeta;
 use crate::platform::paths::RuntimePaths;
 use crate::profile::presets::{load_instructions, load_preset};
 
+/// Read a prompt snippet from `Profile/<rel>` if present, otherwise from the
+/// embedded `defaults/<rel>`. Returns `None` when the file is empty/whitespace
+/// so a user can blank out a shipped snippet in `Profile/` to disable it.
+pub(crate) fn load_prompt_file(paths: &RuntimePaths, rel: &str) -> Option<String> {
+    let text = std::fs::read_to_string(paths.profile_dir().join(rel))
+        .unwrap_or_else(|_| crate::profile::defaults::text(rel));
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> String {
     let mut parts = Vec::new();
 
@@ -14,13 +28,17 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
     if !instructions.trim().is_empty() {
         parts.push(instructions.trim().to_string());
     }
-    // 1b. How to install tools, and in Keiki never on the host (05-agent
-    // §2.1). Separate files, so a user's own instructions.md keeps them.
-    for (file, on) in [("prompts/installs.md", true), ("prompts/portable.md", paths.portable)] {
+    // 1b. Tool install guidance, time/freshness rules, and Keiki host guard
+    // (05-agent §2.1–2.2). Separate files so a user's own instructions.md
+    // inherits them automatically, while a Profile copy still wins.
+    for (file, on) in [
+        ("prompts/installs.md", true),
+        ("prompts/freshness.md", true),
+        ("prompts/portable.md", paths.portable),
+    ] {
         if on {
-            let text = std::fs::read_to_string(paths.profile_dir().join(file)).unwrap_or_else(|_| crate::profile::defaults::text(file));
-            if !text.trim().is_empty() {
-                parts.push(text.trim().to_string());
+            if let Some(text) = load_prompt_file(paths, file) {
+                parts.push(text);
             }
         }
     }

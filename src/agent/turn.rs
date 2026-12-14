@@ -6,7 +6,7 @@
 use super::history::history_to_wire;
 use super::subagent;
 use super::mentions::resolve_mentions;
-use super::stream::{compute_telemetry, stream_llm_once, StreamEnd, StreamGuard};
+use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
 use crate::inference::engine::{EngineState, LlamaEngine};
@@ -306,7 +306,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let think_limit = resolved.thinking_budget.filter(|_| ep.local).map(|b| {
             if cfg.thinking_budget_field.is_empty() { b } else { b + THINK_WATCHDOG_SLACK.max(b / 4) }
         });
-        let http = reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
+        let http = build_provider_client(&cfg, ep.local, None)?;
+        let stream_policy = StreamPolicy::from_config(&cfg, ep.local);
         let mut identical_calls: HashMap<String, usize> = HashMap::new();
 
         // 3. Round loop. The final allowed round runs without tools so the
@@ -369,7 +370,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
             let mut payload = Value::Object(payload);
             let mut guard = StreamGuard::for_round(&resolved, think_limit);
-            let mut res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard).await;
+            let mut res = stream_llm_once(&http, &ep, &payload, &stream_policy, &stop, &ctx.emit, round_idx, round, &mut guard).await;
             log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard, load_ms.take());
 
             // Reasoning past its budget: close it with a prefill and ask for
@@ -380,7 +381,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 msgs.push(json!({ "role": "assistant", "content": format!("{}{}{}", resolved.think_open, round.thinking.trim(), resolved.think_close) }));
                 payload["messages"] = Value::Array(msgs);
                 let mut guard2 = StreamGuard::for_round(&resolved, Some(THINK_WATCHDOG_SLACK));
-                res = stream_llm_once(&http, &ep, &payload, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
+                res = stream_llm_once(&http, &ep, &payload, &stream_policy, &stop, &ctx.emit, round_idx, round, &mut guard2).await;
                 log_request(&ctx, &ep, &model, round_idx, &payload, &resolved, &res, &guard2, None);
             }
             let res = res?;

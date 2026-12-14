@@ -57,14 +57,23 @@ pub(crate) async fn non_streaming_llm_helper(
             { "role": "user", "content": prompt },
         ]),
     );
+    let families = load_families(paths);
+    let omit_samplers = !ep.local
+        && model
+            .as_ref()
+            .is_some_and(|m| families.for_model(m).omit_cloud_samplers.unwrap_or(false));
     payload.insert("stream".into(), json!(false));
-    payload.insert("temperature".into(), json!(cfg.helper.temperature));
+    if !omit_samplers {
+        payload.insert("temperature".into(), json!(cfg.helper.temperature));
+    }
     payload.insert("max_tokens".into(), json!(cfg.helper.max_tokens));
     if let Some(m) = model.as_ref().filter(|m| m.supports_thinking) {
-        let families = load_families(paths);
-        let wire = families.effort_wire(families.for_model(m), &Effort::off());
-        for (k, v) in crate::inference::generation::effort_fields(&wire, ep.local) {
-            payload.insert(k, v);
+        let supported = families.effort_levels_for(m);
+        if let Some(eff) = Effort::off().resolve_for(&supported, "nearest") {
+            let wire = families.effort_wire(families.for_model(m), &eff);
+            for (k, v) in crate::inference::generation::effort_fields(&wire, ep.local) {
+                payload.insert(k, v);
+            }
         }
     }
     payload.insert(crate::inference::anthropic::THINKING_ENABLED.into(), json!(false));

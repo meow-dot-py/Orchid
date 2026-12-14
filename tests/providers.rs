@@ -63,6 +63,9 @@ async fn chat(AxumState(st): AxumState<Cloud>, headers: HeaderMap, Json(body): J
             .body(Body::from("rate limit slow down"))
             .unwrap();
     }
+    if body["stream"] == false {
+        return Json(json!({ "choices": [{ "message": { "content": "Short recap." } }] })).into_response();
+    }
     let has_tool = body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
     let stream = async_stream::stream! {
         if has_tool {
@@ -409,4 +412,32 @@ async fn test_provider_retry_end_to_end_and_config_ranges() {
         .cloned()
         .collect();
     assert_eq!(notices.len(), 1, "expected 1 retry notice: {notices:?}");
+}
+
+#[tokio::test]
+async fn test_strict_cloud_family_omits_samplers_in_turns_and_helpers() {
+    let h = H::new().await;
+    h.put("/config", json!({ "confirm_cloud": false })).await;
+    h.put("/providers", json!({ "providers": [{ "id": "ms", "kind": "openai", "label": "Moonshot", "base_url": h.cloud_base }] })).await;
+    h.put("/providers/ms/key", json!({ "key": "good" })).await;
+    let (_, v) = h.post("/providers/ms/models", json!({ "remote_models": ["moonshotai/kimi-k3.1-pro"] })).await;
+    let model_id = v["added"][0].as_str().unwrap().to_string();
+    let (_, s) = h.post("/sessions", json!({ "title": "kimi test", "model_id": model_id })).await;
+    let sid = s["session"]["id"].as_str().unwrap().to_string();
+
+    // Main turn omits temperature & top_p.
+    let fin = h.turn(&sid).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    // Non-streaming helper call (recap/refresh) also omits temperature and resolves lowest effort (`low`).
+    let (st, recap) = h.post(&format!("/sessions/{sid}/recap/refresh"), json!({})).await;
+    assert_eq!(st, 200, "{recap}");
+
+    let seen = h.cloud.seen.lock().unwrap();
+    let turn_req = seen.iter().find(|(_, b)| b["stream"] == true).expect("turn request");
+    assert!(turn_req.1.get("temperature").is_none(), "kimi-k3 turn must omit temperature: {}", turn_req.1);
+    assert!(turn_req.1.get("top_p").is_none(), "kimi-k3 turn must omit top_p: {}", turn_req.1);
+
+    let helper_req = seen.iter().find(|(_, b)| b["stream"] == false).expect("helper request");
+    assert!(helper_req.1.get("temperature").is_none(), "kimi-k3 helper must omit temperature: {}", helper_req.1);
+    assert_eq!(helper_req.1["reasoning_effort"], "low", "kimi-k3 helper resolves lowest effort: {}", helper_req.1);
 }

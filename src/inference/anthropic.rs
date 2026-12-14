@@ -167,7 +167,6 @@ pub fn to_request(payload: &Value) -> Value {
         if let Some(effort) = payload["reasoning_effort"].as_str() {
             let mapped = match effort {
                 "med" => "medium",
-                "xhigh" => "max",
                 other => other,
             };
             body.insert("output_config".into(), json!({ "effort": mapped }));

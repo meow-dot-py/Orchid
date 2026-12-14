@@ -110,10 +110,7 @@ pub fn scan_models_dir(paths: &RuntimePaths, directory: &str) -> io::Result<Vec<
         let stem = w.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
 
         let head = header(&w);
-        let family = head
-            .as_ref()
-            .and_then(|h| families.match_arch(&h.architecture))
-            .unwrap_or_else(|| families.match_name(&low));
+        let family = families.match_gguf(head.as_ref().map(|h| h.architecture.as_str()), &low);
         let is_moe = match &head {
             Some(h) => h.experts > 0,
             None => families.is_moe(family, &low),

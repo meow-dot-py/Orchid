@@ -24,19 +24,26 @@ fn test_shipped_defaults_parse() {
     let m: ModelProfile = serde_json::from_str(r#"{"id":"x","label":"x","gguf_path":"x.gguf"}"#).unwrap();
     assert!(m.default_ctx > 0);
 
-    // families: valid, with exactly one trailing catch-all.
+    // families: valid, unique ids, with exactly one trailing catch-all.
     let fam = Families::shipped();
     let catch_all: Vec<_> = fam.families.iter().filter(|f| f.match_any.is_empty()).collect();
     assert_eq!(catch_all.len(), 1, "exactly one catch-all family");
     assert!(fam.families.last().unwrap().match_any.is_empty(), "catch-all must be last");
+    let mut ids = std::collections::HashSet::new();
+    for f in &fam.families {
+        assert!(ids.insert(f.id.as_str()), "duplicate family id: {}", f.id);
+    }
     let generic_levels = fam
         .generic()
         .and_then(|g| g.effort_levels.as_ref())
         .expect("generic family must define effort_levels");
     assert!(!generic_levels.is_empty(), "generic effort_levels cannot be empty");
     for f in &fam.families {
-        let levels = f.effort_levels.as_ref().unwrap_or(generic_levels);
-        assert!(!levels.is_empty(), "{} must have at least one effort level", f.id);
+        // Explicit empty `effort_levels: []` is valid (hides picker / non-effort models).
+        let levels = match f.effort_levels.as_ref() {
+            Some(v) => v,
+            None => generic_levels,
+        };
         for eff in levels {
             assert!(
                 f.effort_wire.contains_key(eff),

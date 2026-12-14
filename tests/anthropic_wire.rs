@@ -87,7 +87,7 @@ fn thinking_off_skips_thinking_and_output_config_and_guarantees_max_tokens() {
     assert!(b.get("cache_control").is_some(), "cache_control stays intact: {b}");
     assert!(b["max_tokens"].as_u64().unwrap_or(0) >= 1, "Anthropic requires positive max_tokens: {b}");
 
-    // Thinking enabled: med -> medium, xhigh -> max, thinking block preserved.
+    // Thinking enabled: xhigh passes through verbatim, max stays max, med -> medium.
     let xhigh_payload = json!({
         "model": "claude-opus-5-5",
         "max_tokens": 8192,
@@ -97,8 +97,28 @@ fn thinking_off_skips_thinking_and_output_config_and_guarantees_max_tokens() {
     });
     let b2 = to_request(&xhigh_payload);
     assert!(b2.get("thinking").is_some(), "thinking block must be present when enabled: {b2}");
-    assert_eq!(b2["output_config"]["effort"], "max");
+    assert_eq!(b2["output_config"]["effort"], "xhigh");
     assert_eq!(b2["max_tokens"], 8192);
+
+    let max_payload = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 8192,
+        "reasoning_effort": "max",
+        THINKING_ENABLED: true,
+        "messages": [ { "role": "user", "content": "max effort" } ]
+    });
+    let b3 = to_request(&max_payload);
+    assert_eq!(b3["output_config"]["effort"], "max");
+
+    let med_payload = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 8192,
+        "reasoning_effort": "med",
+        THINKING_ENABLED: true,
+        "messages": [ { "role": "user", "content": "med effort" } ]
+    });
+    let b4 = to_request(&med_payload);
+    assert_eq!(b4["output_config"]["effort"], "medium");
 
     // strip_private removes both top-level _thinking_enabled and per-message _signed_thinking.
     let mut non_anth = json!({

@@ -3,7 +3,7 @@
 //! budgets, and cloud payload hygiene — all from data.
 
 use orchid::inference::anthropic::strip_private;
-use orchid::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
+use orchid::inference::generation::{anti_repeat, apply_to_payload, resolve, GenerationPolicy, ResolveInput};
 use orchid::inference::Effort;
 use orchid::profile::config::{ModelProfile, SamplerProfile};
 use orchid::profile::families::Families;
@@ -149,7 +149,10 @@ fn test_dynamic_cloud_efforts_and_auto_max_tokens() {
         max_output: Some(32000),
         ..Default::default()
     };
-    assert_eq!(families.effort_levels_for(&claude), vec!["off", "low", "medium", "high", "max"]);
+    assert_eq!(
+        families.effort_levels_for(&claude),
+        vec!["off", "low", "medium", "high", "xhigh", "max"]
+    );
     let r_claude_off = resolve(ResolveInput {
         families: &families,
         model: &claude,
@@ -268,4 +271,168 @@ fn test_cloud_payload_sends_only_what_changes_something() {
     let mut p3 = Map::new();
     apply_to_payload(&r, &mut p3, true, 65536, "thinking_budget_tokens");
     assert!(p3.contains_key("top_p") && p3.contains_key("presence_penalty") && p3.contains_key("min_p"));
+}
+
+#[test]
+fn test_families_catalog_routing_matrix_and_omit_cloud_samplers() {
+    let families = Families::shipped();
+
+    let model_of = |id: &str, remote: Option<&str>, thinking: bool| ModelProfile {
+        id: id.into(),
+        label: id.into(),
+        provider: "cloud".into(),
+        remote_model: remote.map(String::from),
+        supports_thinking: thinking,
+        ..Default::default()
+    };
+
+    let cases: &[(&str, Option<&str>, bool, &str, &[&str])] = &[
+        ("nvidia-z-ai-glm-5.3-flash", Some("z-ai/glm-5.3-flash"), true, "glm-5.3", &["low", "high", "max"]),
+        ("z-glm-5.4", Some("glm-5.4"), true, "glm-5.3", &["low", "high", "max"]),
+        ("z-glm-5.2", Some("glm-5.2"), true, "glm-5.2", &["none", "low", "medium", "high", "max"]),
+        ("z-glm-5", Some("glm-5"), true, "glm-5", &["off", "low", "med", "high"]),
+        ("z-glm-4.7", Some("glm-4.7"), true, "glm-4", &["off", "low", "med", "high"]),
+        ("nv-inkling", Some("thinkingmachines/inkling-2-mini"), true, "inkling", &["none", "minimal", "low", "medium", "high", "xhigh"]),
+        ("nv-kimi-k3", Some("moonshotai/kimi-k3.1-pro"), true, "kimi-k3", &["low", "high", "max"]),
+        ("nv-kimi-k2", Some("moonshotai/kimi-k2.5"), true, "kimi", &[]),
+        ("anth-opus", Some("claude-opus-5-5"), true, "claude", &["off", "low", "medium", "high", "xhigh", "max"]),
+        ("g-neon", Some("gemini-4-neon"), true, "gemini-4-flagship", &["low", "medium", "high", "xhigh"]),
+        ("g-carbon", Some("gemini-4-carbon"), true, "gemini-4", &["low", "medium", "high"]),
+        ("g-3pro", Some("gemini-3-pro-preview"), true, "gemini-3-pro", &["low", "high"]),
+        ("g-3flash", Some("gemini-3-flash"), true, "gemini-3-flash", &["minimal", "low", "medium", "high"]),
+        ("g-31pro", Some("gemini-3.1-pro"), true, "gemini-3", &["low", "medium", "high"]),
+        ("g-25pro", Some("gemini-2.5-pro"), true, "gemini-2.5-pro", &["low", "medium", "high"]),
+        ("g-25flash", Some("gemini-2.5-flash"), true, "gemini-2.5", &["none", "low", "medium", "high"]),
+        ("nv-gpt-oss", Some("openai/gpt-oss-120b"), true, "gpt-oss", &["low", "medium", "high"]),
+        ("oa-54", Some("gpt-5.4"), true, "gpt-5.2", &["none", "minimal", "low", "medium", "high", "xhigh"]),
+        ("oa-5", Some("gpt-5"), true, "gpt-5", &["minimal", "low", "medium", "high"]),
+        ("openai-o3", Some("o3"), true, "openai-o", &["low", "medium", "high"]),
+        ("or-o3", Some("openai/o3"), true, "openai-o", &["low", "medium", "high"]),
+        ("oa-o3-dated", Some("o3-2025-04-16"), true, "openai-o", &["low", "medium", "high"]),
+        ("oa-o1-prev", Some("o1-preview"), true, "openai-o", &["low", "medium", "high"]),
+        ("oa-o4-mini", Some("o4-mini"), true, "openai-o", &["low", "medium", "high"]),
+        ("other-audio3", Some("vendor/audio3-chat"), true, "generic", &["off", "low", "med", "high"]),
+        ("other-pro3", Some("vendor/pro3-instruct"), true, "generic", &["off", "low", "med", "high"]),
+        ("ds-flash", Some("deepseek-flash"), true, "deepseek-v4", &["none", "low", "high", "max"]),
+        ("ds-r1", Some("deepseek-r1"), true, "deepseek-r1", &[]),
+        ("ds-v3", Some("deepseek-chat"), true, "deepseek", &["off", "low", "med", "high"]),
+        ("gemma4", Some("gemma-4-26b-a4b-it"), true, "gemma4", &["off", "low", "med", "high"]),
+        ("gemma3", Some("gemma-3-27b-it"), false, "gemma3", &[]),
+        ("x-46", Some("grok-4.6"), true, "grok-4-flagship", &["low", "medium", "high", "xhigh"]),
+        ("x-43", Some("grok-4.3"), true, "grok-4.3", &["none", "low", "medium", "high"]),
+        ("x-3m", Some("grok-3-mini"), true, "grok-3-mini", &["low", "medium", "high"]),
+        ("x-4fast", Some("grok-4.1-fast"), true, "grok", &[]),
+        ("nv-nemo", Some("nvidia/nemotron-3-super"), true, "nemotron", &["off", "low", "med", "high"]),
+        ("m-mag", Some("magistral-small-2509"), true, "magistral", &[]),
+        ("m-4", Some("mistral-large-4"), true, "mistral4", &["low", "medium", "high"]),
+        ("m-dev", Some("devstral-2"), false, "devstral", &[]),
+        ("mm-m3", Some("minimax-m3"), true, "minimax-m3", &["off", "low", "med", "high"]),
+        ("mm-m25", Some("minimax-m2.5"), true, "minimax", &[]),
+        ("q-38", Some("qwen-3.8-flash"), true, "qwen4", &["off", "low", "med", "high"]),
+        ("q-3coder", Some("qwen3-coder-480b"), false, "qwen3-coder", &[]),
+        ("q-qwq", Some("qwq-32b"), true, "qwq", &[]),
+        ("l-4", Some("llama-4-scout"), false, "llama4", &[]),
+        ("l-3", Some("llama-3.3-70b"), false, "llama", &[]),
+    ];
+
+    for &(id, remote, thinking, expected_fam, expected_efforts) in cases {
+        let m = model_of(id, remote, thinking);
+        assert_eq!(families.for_model(&m).id, expected_fam, "model {id} ({remote:?})");
+        let got = families.effort_levels_for(&m);
+        let want: Vec<String> = expected_efforts.iter().map(|s| s.to_string()).collect();
+        assert_eq!(got, want, "effort_levels for {id} ({remote:?})");
+    }
+
+    // Non-standard think tags resolved cleanly.
+    let g4 = resolve(ResolveInput {
+        families: &families,
+        model: &model_of("g4", Some("gemma-4-26b-a4b-it"), true),
+        effort: Effort::med(),
+        custom: None,
+        ctx_len: 32768,
+        prompt_tokens_estimate: 500,
+        local: true,
+        anthropic: false,
+        policy: GenerationPolicy::default(),
+    });
+    assert_eq!(g4.think_open, "<|channel>thought\n");
+    assert_eq!(g4.think_close, "<channel|>");
+
+    let mag = resolve(ResolveInput {
+        families: &families,
+        model: &model_of("mag", Some("magistral-small"), true),
+        effort: Effort::med(),
+        custom: None,
+        ctx_len: 32768,
+        prompt_tokens_estimate: 500,
+        local: true,
+        anthropic: false,
+        policy: GenerationPolicy::default(),
+    });
+    assert_eq!(mag.think_open, "[THINK]");
+    assert_eq!(mag.think_close, "[/THINK]");
+
+    // omit_cloud_samplers: Kimi K3 omits temperature/top_p/presence_penalty in cloud default & RetryAntiRepeat,
+    // sends them when user sets explicit Custom samplers, and sends full samplers when local.
+    let kimi_m = model_of("nv-kimi", Some("moonshotai/kimi-k3.1-pro"), true);
+    let mut r_cloud = resolve(ResolveInput {
+        families: &families,
+        model: &kimi_m,
+        effort: Effort::high(),
+        custom: None,
+        ctx_len: 131072,
+        prompt_tokens_estimate: 500,
+        local: false,
+        anthropic: false,
+        policy: GenerationPolicy::default(),
+    });
+    assert!(r_cloud.omit_cloud_samplers);
+    let mut p_cloud = Map::new();
+    apply_to_payload(&r_cloud, &mut p_cloud, false, 131072, "thinking_budget_tokens");
+    assert!(!p_cloud.contains_key("temperature"), "strict cloud family must omit temperature: {p_cloud:?}");
+    assert!(!p_cloud.contains_key("top_p"), "strict cloud family must omit top_p: {p_cloud:?}");
+    assert!(!p_cloud.contains_key("presence_penalty"));
+    assert_eq!(p_cloud["reasoning_effort"], "high");
+
+    // RetryAntiRepeat on strict cloud family still omits samplers.
+    r_cloud.samplers = anti_repeat(r_cloud.samplers);
+    let mut p_retry = Map::new();
+    apply_to_payload(&r_cloud, &mut p_retry, false, 131072, "thinking_budget_tokens");
+    assert!(!p_retry.contains_key("temperature") && !p_retry.contains_key("presence_penalty"));
+
+    // Explicit user custom samplers override omit_cloud_samplers.
+    let custom = SamplerProfile { temperature: 0.8, top_p: 0.9, ..Default::default() };
+    let r_custom = resolve(ResolveInput {
+        families: &families,
+        model: &kimi_m,
+        effort: Effort::high(),
+        custom: Some(&custom),
+        ctx_len: 131072,
+        prompt_tokens_estimate: 500,
+        local: false,
+        anthropic: false,
+        policy: GenerationPolicy::default(),
+    });
+    assert!(!r_custom.omit_cloud_samplers);
+    let mut p_custom = Map::new();
+    apply_to_payload(&r_custom, &mut p_custom, false, 131072, "thinking_budget_tokens");
+    assert_eq!(p_custom["temperature"], json!(0.8));
+    assert_eq!(p_custom["top_p"], json!(0.9));
+
+    // Local GGUF ignores omit_cloud_samplers and sends full local samplers.
+    let r_local = resolve(ResolveInput {
+        families: &families,
+        model: &kimi_m,
+        effort: Effort::high(),
+        custom: None,
+        ctx_len: 32768,
+        prompt_tokens_estimate: 500,
+        local: true,
+        anthropic: false,
+        policy: GenerationPolicy::default(),
+    });
+    assert!(!r_local.omit_cloud_samplers);
+    let mut p_local = Map::new();
+    apply_to_payload(&r_local, &mut p_local, true, 32768, "thinking_budget_tokens");
+    assert!(p_local.contains_key("temperature") && p_local.contains_key("top_p"));
 }

@@ -62,12 +62,29 @@ export function formatEffortLabel(s: string): string {
 /** Legacy alias for `formatEffortLabel`. */
 export const capEffort = formatEffortLabel;
 
+/** Mirror Rust `pattern_matches`: `=exact` checks whole part or trailing `/` / `\` segment; others are case-insensitive substrings. */
+function patternMatches(pattern: string, parts: string[]): boolean {
+  if (!pattern) return false;
+  if (pattern.startsWith('=')) {
+    const exact = pattern.slice(1).trim().toLowerCase();
+    if (!exact) return false;
+    return parts.some((part) => {
+      const p = part.trim().toLowerCase();
+      if (!p) return false;
+      return p === exact || p.split(/[/\\]/).pop() === exact;
+    });
+  }
+  const pat = pattern.toLowerCase();
+  return parts.some((part) => part.toLowerCase().includes(pat));
+}
+
 /** Ordered supported effort levels for `model` (empty array hides the effort picker). */
 export function effortLevelsForModel(
   model: ModelProfile | undefined,
   familyEfforts: FamilyEffort[] = []
 ): string[] {
-  const generic = familyEfforts.find((f) => f.id === 'generic')?.effort_levels ?? ['off', 'low', 'med', 'high'];
+  const generic =
+    familyEfforts.find((f) => f.match.length === 0)?.effort_levels ?? ['off', 'low', 'med', 'high'];
   if (!model) return generic;
   if (!model.supports_thinking) return [];
   if (Array.isArray(model.effort_levels)) return model.effort_levels;
@@ -75,10 +92,10 @@ export function effortLevelsForModel(
     const byId = familyEfforts.find((f) => f.id.toLowerCase() === model.family!.toLowerCase());
     if (byId) return byId.effort_levels;
   }
-  const haystack = `${model.id} ${model.remote_model || ''} ${model.gguf_path || ''}`.toLowerCase();
+  const parts = [model.id, model.remote_model || '', model.gguf_path || ''];
   for (const fam of familyEfforts) {
-    if (fam.id === 'generic') continue;
-    if (fam.match.some((tok) => tok && haystack.includes(tok.toLowerCase()))) {
+    if (fam.match.length === 0) continue;
+    if (fam.match.some((tok) => patternMatches(tok, parts))) {
       return fam.effort_levels;
     }
   }

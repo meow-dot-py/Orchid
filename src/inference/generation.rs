@@ -112,6 +112,10 @@ pub struct Resolved {
     pub think_open: String,
     pub think_close: String,
     pub effort_wire: Map<String, Value>,
+    /// True when the family forbids sampling parameters on cloud OpenAI-compat
+    /// endpoints (e.g. Moonshot Kimi K3/K2.7, OpenAI o3/o4-mini/GPT-5) and no
+    /// explicit user `Custom` sampler override was requested.
+    pub omit_cloud_samplers: bool,
 }
 
 /// Field of `fam` (by accessor), else the `generic` family's, else the
@@ -250,6 +254,8 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
         _ => Map::new(),
     };
 
+    let omit_cloud_samplers = !local && custom.is_none() && fam.omit_cloud_samplers.unwrap_or(false);
+
     Resolved {
         samplers,
         max_tokens,
@@ -265,6 +271,7 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
         think_open: pick(families, fam, |f| f.think_open.clone()),
         think_close: pick(families, fam, |f| f.think_close.clone()),
         effort_wire,
+        omit_cloud_samplers,
     }
 }
 
@@ -306,7 +313,9 @@ pub fn apply_to_payload(
     thinking_budget_field: &str,
 ) {
     let s = &r.samplers;
-    payload.insert("temperature".into(), json!(s.temperature));
+    if local || !r.omit_cloud_samplers {
+        payload.insert("temperature".into(), json!(s.temperature));
+    }
     if let Some(mt) = r.max_tokens {
         payload.insert("max_tokens".into(), json!(mt));
     }
@@ -314,11 +323,12 @@ pub fn apply_to_payload(
     // `anthropic::strip_private` before sending to any other provider.
     payload.insert(THINKING_ENABLED.into(), json!(r.thinks));
     // Cloud APIs reject fields they don't know or ranges they don't allow
-    // (Gemini answers 400): send only what changes something (Phase 7.7).
-    if local || s.top_p < 1.0 {
+    // (Gemini answers 400, Kimi K3 / OpenAI o3 reject samplers): send only what
+    // changes something and is accepted by this family (Phase 7.7, decision 0042).
+    if local || (!r.omit_cloud_samplers && s.top_p < 1.0) {
         payload.insert("top_p".into(), json!(s.top_p));
     }
-    if local || s.presence_penalty != 0.0 {
+    if local || (!r.omit_cloud_samplers && s.presence_penalty != 0.0) {
         payload.insert("presence_penalty".into(), json!(s.presence_penalty));
     }
     if local {

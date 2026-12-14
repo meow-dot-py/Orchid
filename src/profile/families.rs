@@ -10,7 +10,7 @@ use crate::inference::Effort;
 use crate::platform::paths::RuntimePaths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -78,6 +78,11 @@ pub struct Family {
     pub think_open: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub think_close: Option<String>,
+    /// When true, cloud OpenAI-compat requests omit `temperature`, `top_p`, and
+    /// `presence_penalty` in model-default mode (strict APIs like Moonshot Kimi
+    /// K3/K2.7 and OpenAI o3/o4-mini/GPT-5 return HTTP 400 on custom samplers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_cloud_samplers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -93,6 +98,33 @@ pub struct Families {
     pub thinking_match: Vec<String>,
     pub families: Vec<Family>,
     pub family_defaults: FamilyDefaults,
+}
+
+/// Match one `families.json` pattern against candidate identifier parts
+/// (`id`, `remote_model`, `gguf_path` or file name):
+/// - `"=exact"` matches iff a trimmed, lowercased part equals `exact` OR its
+///   trailing path segment (after `/` or `\`) equals `exact`.
+/// - Any other non-empty pattern matches as a case-insensitive substring.
+fn pattern_matches(pattern: &str, parts: &[&str]) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if let Some(raw_exact) = pattern.strip_prefix('=') {
+        let exact = raw_exact.trim().to_ascii_lowercase();
+        if exact.is_empty() {
+            return false;
+        }
+        return parts.iter().any(|part| {
+            let p = part.trim().to_ascii_lowercase();
+            !p.is_empty()
+                && (p == exact
+                    || p.rsplit(['/', '\\']).next().is_some_and(|seg| seg == exact))
+        });
+    }
+    let pat = pattern.to_ascii_lowercase();
+    parts
+        .iter()
+        .any(|part| part.to_ascii_lowercase().contains(&pat))
 }
 
 impl Families {
@@ -119,31 +151,68 @@ impl Families {
             .find(|f| f.architectures.iter().any(|a| a.eq_ignore_ascii_case(arch)))
     }
 
-    /// First family whose `match` substring occurs in `haystack`
-    /// (lowercased), else the catch-all family.
-    pub fn match_name(&self, haystack: &str) -> &Family {
-        let low = haystack.to_lowercase();
+    fn catch_all_idx(&self) -> usize {
         self.families
             .iter()
-            .find(|f| f.match_any.iter().any(|m| low.contains(m.as_str())))
-            .or_else(|| self.families.iter().find(|f| f.match_any.is_empty()))
-            .unwrap_or_else(|| &self.families[self.families.len() - 1])
+            .position(|f| f.match_any.is_empty())
+            .unwrap_or_else(|| self.families.len() - 1)
+    }
+
+    fn match_parts_idx(&self, parts: &[&str]) -> Option<usize> {
+        self.families.iter().position(|f| {
+            !f.match_any.is_empty() && f.match_any.iter().any(|m| pattern_matches(m, parts))
+        })
+    }
+
+    /// First family whose `match` pattern matches any element of `parts`
+    /// (supporting `"=exact"` and substring patterns), else the catch-all.
+    pub fn match_parts(&self, parts: &[&str]) -> &Family {
+        let idx = self
+            .match_parts_idx(parts)
+            .unwrap_or_else(|| self.catch_all_idx());
+        &self.families[idx]
+    }
+
+    /// First family matching `name`, else the catch-all family.
+    pub fn match_name(&self, name: &str) -> &Family {
+        self.match_parts(&[name])
+    }
+
+    /// Precedence-respecting match for a local GGUF file: picks the **earlier**
+    /// family index between `arch` (GGUF header `general.architecture`) and
+    /// `file_name`. Renamed files still match by header architecture, while
+    /// specific sub-families listed earlier (e.g. `qwen3-coder` before `qwen3`,
+    /// `glm-5.2` before `glm-5`, `kimi` / `deepseek-r1` before `deepseek`) win
+    /// over broader shared architectures.
+    pub fn match_gguf(&self, arch: Option<&str>, file_name: &str) -> &Family {
+        let arch_idx = arch.and_then(|a| {
+            self.families
+                .iter()
+                .position(|f| f.architectures.iter().any(|x| x.eq_ignore_ascii_case(a)))
+        });
+        let name_idx = self.match_parts_idx(&[file_name]);
+        let idx = match (arch_idx, name_idx) {
+            (Some(a), Some(n)) => a.min(n),
+            (Some(a), None) => a,
+            (None, Some(n)) => n,
+            (None, None) => self.catch_all_idx(),
+        };
+        &self.families[idx]
     }
 
     /// Family of a registered model: its explicit `family`, else matched from
-    /// id + remote_model + file name.
+    /// id, remote_model, and GGUF path.
     pub fn for_model(&self, model: &ModelProfile) -> &Family {
         model
             .family
             .as_deref()
             .and_then(|id| self.by_id(id))
             .unwrap_or_else(|| {
-                self.match_name(&format!(
-                    "{} {} {}",
-                    model.id,
+                self.match_parts(&[
+                    model.id.as_str(),
                     model.remote_model.as_deref().unwrap_or(""),
-                    model.gguf_path
-                ))
+                    model.gguf_path.as_str(),
+                ])
             })
     }
 
@@ -246,15 +315,66 @@ impl Families {
     }
 
     /// Merge shipped families into a user's `Profile/families.json` without
-    /// overwriting user customizations: missing shipped families are inserted
-    /// before the trailing catch-all, missing `effort_levels` are filled, and
-    /// missing `effort_wire` keys/fields (like top-level `reasoning_effort` on
-    /// older `inkling` entries) are filled from shipped.
+    /// overwriting user customizations:
+    /// - Missing `moe_match` / `thinking_match` tokens are appended (case-insensitive dedup).
+    /// - Existing families keep user overrides while gaining missing
+    ///   `effort_levels`, `omit_cloud_samplers`, `think_open`/`think_close`,
+    ///   `architectures`, `match` patterns (non-catch-all), `effort_wire` entries,
+    ///   and `thinking_budget` entries.
+    /// - Newly shipped families are inserted in their shipped precedence order
+    ///   (before the first existing family that comes later in `shipped`, else
+    ///   before the trailing catch-all), so specific families like `kimi-k3` or
+    ///   `glm-5.3` never get shadowed by an older broader family like `kimi`.
     pub fn merge_shipped(mut user: Families, shipped: Families) -> Families {
-        for sf in shipped.families {
+        for tag in shipped.moe_match {
+            if !user.moe_match.iter().any(|u| u.eq_ignore_ascii_case(&tag)) {
+                user.moe_match.push(tag);
+            }
+        }
+        for tag in shipped.thinking_match {
+            if !user
+                .thinking_match
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&tag))
+            {
+                user.thinking_match.push(tag);
+            }
+        }
+        let shipped_order: HashMap<String, usize> = shipped
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id.clone(), i))
+            .collect();
+        for (s_idx, sf) in shipped.families.into_iter().enumerate() {
             if let Some(uf) = user.families.iter_mut().find(|f| f.id == sf.id) {
                 if uf.effort_levels.is_none() {
                     uf.effort_levels = sf.effort_levels;
+                }
+                if uf.omit_cloud_samplers.is_none() {
+                    uf.omit_cloud_samplers = sf.omit_cloud_samplers;
+                }
+                if uf.think_open.is_none() {
+                    uf.think_open = sf.think_open;
+                }
+                if uf.think_close.is_none() {
+                    uf.think_close = sf.think_close;
+                }
+                for arch in sf.architectures {
+                    if !uf
+                        .architectures
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&arch))
+                    {
+                        uf.architectures.push(arch);
+                    }
+                }
+                if !uf.match_any.is_empty() {
+                    for pat in sf.match_any {
+                        if !uf.match_any.iter().any(|m| m.eq_ignore_ascii_case(&pat)) {
+                            uf.match_any.push(pat);
+                        }
+                    }
                 }
                 for (ek, swire) in sf.effort_wire {
                     match uf.effort_wire.get_mut(&ek) {
@@ -268,11 +388,26 @@ impl Families {
                         }
                     }
                 }
+                if let Some(stb) = sf.thinking_budget {
+                    match uf.thinking_budget.as_mut() {
+                        Some(utb) => {
+                            for (k, v) in stb {
+                                utb.entry(k).or_insert(v);
+                            }
+                        }
+                        None => uf.thinking_budget = Some(stb),
+                    }
+                }
             } else {
                 let insert_at = user
                     .families
                     .iter()
-                    .position(|f| f.match_any.is_empty())
+                    .position(|f| {
+                        shipped_order
+                            .get(&f.id)
+                            .is_some_and(|&u_sidx| u_sidx > s_idx)
+                    })
+                    .or_else(|| user.families.iter().position(|f| f.match_any.is_empty()))
                     .unwrap_or(user.families.len());
                 user.families.insert(insert_at, sf);
             }
@@ -358,7 +493,95 @@ mod tests {
         assert_eq!(merged.for_model(&claude_m).id, "claude");
         assert_eq!(
             merged.effort_levels_for(&claude_m),
-            vec!["off", "low", "medium", "high", "max"]
+            vec!["off", "low", "medium", "high", "xhigh", "max"]
         );
+    }
+
+    #[test]
+    fn merge_shipped_preserves_precedence_and_upgrades_existing_broad_families() {
+        // User already has `kimi` and `glm-5` and `qwen3.5` (missing qwen35moe).
+        let existing_json = r#"{
+            "moe_match": ["-moe"],
+            "thinking_match": ["thinking"],
+            "families": [
+                {
+                    "id": "qwen3.5",
+                    "architectures": ["qwen35"],
+                    "match": ["qwen3.5"],
+                    "thinking": true,
+                    "cache_reuse": 0,
+                    "extra_args": [],
+                    "generation": null,
+                    "effort_wire": {}
+                },
+                {
+                    "id": "glm-5",
+                    "match": ["glm-5"],
+                    "thinking": true,
+                    "cache_reuse": 0,
+                    "extra_args": [],
+                    "generation": null,
+                    "effort_wire": {}
+                },
+                {
+                    "id": "kimi",
+                    "match": ["kimi"],
+                    "thinking": true,
+                    "cache_reuse": 0,
+                    "extra_args": [],
+                    "generation": null,
+                    "effort_levels": ["low", "high", "max"],
+                    "effort_wire": { "low": { "reasoning_effort": "low" } }
+                },
+                {
+                    "id": "generic",
+                    "match": [],
+                    "thinking": null,
+                    "cache_reuse": 256,
+                    "extra_args": [],
+                    "generation": null,
+                    "effort_wire": {}
+                }
+            ],
+            "family_defaults": { "force_moe": false, "default_cpu_moe": 34, "kv_quant": { "dense": "q8_0", "moe": null } }
+        }"#;
+        let existing: Families = serde_json::from_str(existing_json).unwrap();
+        let merged = Families::merge_shipped(existing, Families::shipped());
+
+        let idx = |id: &str| merged.families.iter().position(|f| f.id == id).unwrap();
+        assert!(idx("kimi-k3") < idx("kimi"), "kimi-k3 must precede existing kimi");
+        assert!(idx("glm-5.3") < idx("glm-5"), "glm-5.3 must precede existing glm-5");
+        assert!(idx("glm-5.2") < idx("glm-5"), "glm-5.2 must precede existing glm-5");
+        assert!(merged.by_id("qwen3.5").unwrap().architectures.iter().any(|a| a == "qwen35moe"));
+        assert!(merged.by_id("kimi").unwrap().omit_cloud_samplers == Some(true));
+        assert!(merged.moe_match.iter().any(|t| t == "gpt-oss"));
+        assert!(merged.thinking_match.iter().any(|t| t == "glm-5"));
+    }
+
+    #[test]
+    fn match_gguf_and_exact_patterns_respect_precedence_and_avoid_false_positives() {
+        let fam = Families::shipped();
+
+        // Renamed file still matches via GGUF header architecture.
+        assert_eq!(fam.match_gguf(Some("qwen35"), "plain-model.gguf").id, "qwen3.5");
+        assert_eq!(fam.match_gguf(Some("qwen35moe"), "renamed.gguf").id, "qwen3.5");
+        assert_eq!(fam.match_gguf(Some("inkling2"), "renamed.gguf").id, "inkling");
+
+        // Specific sub-families earlier in families.json beat shared broader architectures.
+        assert_eq!(fam.match_gguf(Some("qwen3moe"), "qwen3-coder-30b-a3b.gguf").id, "qwen3-coder");
+        assert_eq!(fam.match_gguf(Some("glm-dsa"), "glm-5.2-q4.gguf").id, "glm-5.2");
+        assert_eq!(fam.match_gguf(Some("deepseek2"), "kimi-k2-thinking.gguf").id, "kimi");
+        assert_eq!(fam.match_gguf(Some("deepseek2"), "deepseek-r1-q4.gguf").id, "deepseek-r1");
+
+        // Exact-match `=o3` / `=o1` patterns match bare/namespaced/path forms without false positives.
+        assert!(pattern_matches("=o3", &["o3"]));
+        assert!(pattern_matches("=o3", &["openai/o3"]));
+        assert!(pattern_matches("=o3", &[r"C:\Models\o3"]));
+        assert!(!pattern_matches("=o3", &["audio3"]));
+        assert!(!pattern_matches("=o3", &["pro3"]));
+        assert!(!pattern_matches("=o3", &["My o3 test.gguf"]));
+        assert!(!pattern_matches("", &["anything"]));
+        assert!(!pattern_matches("=", &["anything"]));
+        assert_eq!(fam.match_name("My o3 test.gguf").id, "generic");
     }
 }

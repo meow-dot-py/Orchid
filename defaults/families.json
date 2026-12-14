@@ -1,13 +1,26 @@
 {
-  "_comment": "Model-family knowledge as data (spec 04-inference §3.1, decision 0042). The scanner picks the first family whose `match` substring appears in the lowercased model id, remote_model, or GGUF file name; the last family has an empty `match` and catches everything else. `effort_levels` lists the ordered UI/API levels; `effort_wire` maps each level to a JSON object merged into the request (cloud endpoints send standard fields like `reasoning_effort`, local llama-server receives all fields). Add a family here instead of adding code. The generic family holds the generation defaults every family inherits unless it sets its own.",
+  "_comment": "Model-family knowledge as data (spec 04-inference §3.1, §4, decision 0042). Entries are ordered most-specific first; the trailing entry with empty `match` catches everything else. `match` supports case-insensitive substrings and exact-token patterns prefixed with `=` (e.g. `=o3` matches `o3` or `openai/o3` without matching `audio3`). `architectures` holds unique GGUF `general.architecture` names. `effort_levels` lists ordered UI/API levels (`[]` hides the effort picker while keeping `thinking` active if `supports_thinking` is true). `omit_cloud_samplers: true` suppresses `temperature`/`top_p`/`presence_penalty` on cloud OpenAI-compat requests in model-default mode for strict APIs.",
   "moe_match": [
     "a3b",
+    "a4b",
+    "a10b",
+    "a17b",
+    "a22b",
+    "a23b",
     "-moe",
     "_moe",
     "mixtral",
     "8x7b",
     "8x22b",
-    "a22b"
+    "17b-16e",
+    "17b-128e",
+    "gpt-oss",
+    "glm-4.5",
+    "glm-4.7",
+    "glm-5",
+    "minimax-m2",
+    "minimax-m3",
+    "nemotron-3"
   ],
   "thinking_match": [
     "qwen3",
@@ -15,6 +28,26 @@
     "qwen4",
     "qwq",
     "deepseek-r1",
+    "deepseek-r2",
+    "deepseek-v4",
+    "deepseek-flash",
+    "deepseek-reasoner",
+    "glm-4.5",
+    "glm-4.6",
+    "glm-4.7",
+    "glm-5",
+    "kimi-k2-thinking",
+    "kimi-k2.5",
+    "kimi-k2.6",
+    "kimi-k2.7",
+    "kimi-k3",
+    "gemma-4",
+    "gemma4",
+    "gpt-oss",
+    "magistral",
+    "minimax-m2",
+    "minimax-m3",
+    "nemotron-3",
     "thinking",
     "reason"
   ],
@@ -22,17 +55,10 @@
     {
       "id": "qwen4",
       "architectures": ["qwen4exp"],
-      "match": [
-        "qwen4"
-      ],
+      "match": ["qwen4", "qwen-4", "qwen3.8", "qwen3_8", "qwen-3.8"],
       "thinking": true,
       "cache_reuse": 0,
-      "extra_args": [
-        "--lazy-mode",
-        "on",
-        "-ot",
-        "per_layer_token_embd=CPU"
-      ],
+      "extra_args": ["--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"],
       "generation": {
         "thinking": {
           "temperature": 1.0,
@@ -53,43 +79,19 @@
       },
       "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
-        "off": {
-          "chat_template_kwargs": {
-            "enable_thinking": false
-          }
-        },
-        "low": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "low"
-        },
-        "med": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "high"
-        },
-        "high": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "xhigh"
-        }
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "low" },
+        "med": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "high" },
+        "high": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "xhigh" }
       }
     },
     {
       "id": "qwen3.5",
-      "architectures": ["qwen35"],
-      "match": [
-        "qwen3.5",
-        "qwen3_5"
-      ],
+      "architectures": ["qwen35", "qwen35moe"],
+      "match": ["qwen3.5", "qwen3_5", "qwen-3.5"],
       "thinking": true,
       "cache_reuse": 0,
-      "extra_args": [
-        "--no-mmproj-offload"
-      ],
+      "extra_args": ["--no-mmproj-offload"],
       "generation": {
         "thinking": {
           "temperature": 1.0,
@@ -110,48 +112,109 @@
       },
       "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
-        "off": {
-          "chat_template_kwargs": {
-            "enable_thinking": false
-          }
-        },
-        "low": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "low"
-        },
-        "med": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "medium"
-        },
-        "high": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "high"
-        }
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "low" },
+        "med": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "medium" },
+        "high": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "high" }
       }
     },
     {
+      "id": "qwen3-coder",
+      "match": ["qwen3-coder", "qwen3_coder"],
+      "thinking": false,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "qwen3",
+      "architectures": ["qwen3", "qwen3moe", "qwen3next", "qwen3vl", "qwen3vlmoe"],
+      "match": ["qwen3", "qwen-3"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 1.5,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "low" },
+        "med": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "medium" },
+        "high": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "qwq",
+      "match": ["qwq"],
+      "thinking": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
       "id": "inkling",
-      "architectures": ["inkling2_loop"],
-      "match": [
-        "inkling"
-      ],
+      "architectures": ["inkling2", "inkling2_loop"],
+      "match": ["inkling"],
       "thinking": true,
       "force_moe": true,
       "default_cpu_moe": 18,
-      "kv_quant": {
-        "dense": "q8_0",
-        "moe": "q8_0"
-      },
+      "kv_quant": { "dense": "q8_0", "moe": "q8_0" },
       "cache_reuse": 0,
-      "extra_args": [
-        "--no-mmproj-offload"
-      ],
+      "extra_args": ["--no-mmproj-offload"],
       "generation": {
         "thinking": {
           "temperature": 1.0,
@@ -172,91 +235,825 @@
       },
       "effort_levels": ["none", "minimal", "low", "medium", "high", "xhigh"],
       "effort_wire": {
-        "none": {
-          "reasoning_effort": "none",
-          "chat_template_kwargs": {
-            "reasoning_effort": "none"
-          }
-        },
-        "minimal": {
-          "reasoning_effort": "minimal",
-          "chat_template_kwargs": {
-            "reasoning_effort": "minimal"
-          }
-        },
-        "low": {
-          "reasoning_effort": "low",
-          "chat_template_kwargs": {
-            "reasoning_effort": "low"
-          }
-        },
-        "medium": {
-          "reasoning_effort": "medium",
-          "chat_template_kwargs": {
-            "reasoning_effort": "medium"
-          }
-        },
-        "high": {
-          "reasoning_effort": "high",
-          "chat_template_kwargs": {
-            "reasoning_effort": "high"
-          }
-        },
-        "xhigh": {
-          "reasoning_effort": "xhigh",
-          "chat_template_kwargs": {
-            "reasoning_effort": "xhigh"
-          }
-        }
+        "none": { "reasoning_effort": "none", "chat_template_kwargs": { "reasoning_effort": "none" } },
+        "minimal": { "reasoning_effort": "minimal", "chat_template_kwargs": { "reasoning_effort": "minimal" } },
+        "low": { "reasoning_effort": "low", "chat_template_kwargs": { "reasoning_effort": "low" } },
+        "medium": { "reasoning_effort": "medium", "chat_template_kwargs": { "reasoning_effort": "medium" } },
+        "high": { "reasoning_effort": "high", "chat_template_kwargs": { "reasoning_effort": "high" } },
+        "xhigh": { "reasoning_effort": "xhigh", "chat_template_kwargs": { "reasoning_effort": "xhigh" } }
       }
     },
     {
-      "id": "kimi",
-      "match": [
-        "kimi"
-      ],
+      "id": "glm-5.3",
+      "architectures": ["glm5-next"],
+      "match": ["glm-5.3", "glm-5.4", "glm5.3", "glm5.4"],
       "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["low", "high", "max"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low", "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "reasoning_effort": "high", "chat_template_kwargs": { "enable_thinking": true } },
+        "max": { "reasoning_effort": "max", "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "glm-5.2",
+      "match": ["glm-5.2", "glm5.2"],
+      "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["none", "low", "medium", "high", "max"],
+      "effort_wire": {
+        "none": { "reasoning_effort": "none", "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "reasoning_effort": "low", "chat_template_kwargs": { "enable_thinking": true } },
+        "medium": { "reasoning_effort": "medium", "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "reasoning_effort": "high", "chat_template_kwargs": { "enable_thinking": true } },
+        "max": { "reasoning_effort": "max", "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "glm-5",
+      "architectures": ["glm-dsa"],
+      "match": ["glm-5", "glm5"],
+      "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true } },
+        "med": { "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "glm-4",
+      "architectures": ["glm4", "glm4moe"],
+      "match": ["glm-4", "glm4"],
+      "thinking": null,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true } },
+        "med": { "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "kimi-k3",
+      "architectures": ["kimi-k3", "kimi-k31"],
+      "match": ["kimi-k3", "kimi_k3", "kimik3"],
+      "thinking": true,
+      "omit_cloud_samplers": true,
       "cache_reuse": 0,
       "extra_args": [],
       "generation": null,
       "effort_levels": ["low", "high", "max"],
       "effort_wire": {
-        "low": {
-          "reasoning_effort": "low"
-        },
-        "high": {
-          "reasoning_effort": "high"
-        },
-        "max": {
-          "reasoning_effort": "max"
-        }
+        "low": { "reasoning_effort": "low" },
+        "high": { "reasoning_effort": "high" },
+        "max": { "reasoning_effort": "max" }
       }
     },
     {
+      "id": "kimi",
+      "architectures": ["kimi-linear"],
+      "match": ["kimi"],
+      "thinking": null,
+      "omit_cloud_samplers": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
       "id": "claude",
-      "match": [
-        "claude"
-      ],
+      "match": ["claude"],
       "thinking": true,
       "cache_reuse": 0,
       "extra_args": [],
       "generation": null,
-      "effort_levels": ["off", "low", "medium", "high", "max"],
+      "effort_levels": ["off", "low", "medium", "high", "xhigh", "max"],
       "effort_wire": {
         "off": {},
-        "low": {
-          "reasoning_effort": "low"
-        },
-        "medium": {
-          "reasoning_effort": "medium"
-        },
-        "high": {
-          "reasoning_effort": "high"
-        },
-        "max": {
-          "reasoning_effort": "max"
-        }
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" },
+        "max": { "reasoning_effort": "max" }
       }
+    },
+    {
+      "id": "gemini-4-flagship",
+      "match": ["gemini-4-neon", "gemini-4-hydrogen"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high", "xhigh"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" }
+      }
+    },
+    {
+      "id": "gemini-4",
+      "match": ["gemini-4"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gemini-3-pro",
+      "match": ["gemini-3-pro"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gemini-3-flash",
+      "match": ["gemini-3-flash", "gemini-3.1-flash", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-robotics-er-2"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["minimal", "low", "medium", "high"],
+      "effort_wire": {
+        "minimal": { "reasoning_effort": "minimal" },
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gemini-3",
+      "match": ["gemini-3"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "match": ["gemini-2.5-pro"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gemini-2.5",
+      "match": ["gemini-2.5"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["none", "low", "medium", "high"],
+      "effort_wire": {
+        "none": { "reasoning_effort": "none" },
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "gpt-oss",
+      "architectures": ["gpt-oss"],
+      "match": ["gpt-oss", "gpt_oss"],
+      "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low", "chat_template_kwargs": { "reasoning_effort": "low" } },
+        "medium": { "reasoning_effort": "medium", "chat_template_kwargs": { "reasoning_effort": "medium" } },
+        "high": { "reasoning_effort": "high", "chat_template_kwargs": { "reasoning_effort": "high" } }
+      }
+    },
+    {
+      "id": "gpt-5.2",
+      "match": ["gpt-5.2", "gpt-5.3", "gpt-5.4"],
+      "thinking": true,
+      "omit_cloud_samplers": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["none", "minimal", "low", "medium", "high", "xhigh"],
+      "effort_wire": {
+        "none": { "reasoning_effort": "none" },
+        "minimal": { "reasoning_effort": "minimal" },
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" }
+      }
+    },
+    {
+      "id": "gpt-5",
+      "match": ["gpt-5"],
+      "thinking": true,
+      "omit_cloud_samplers": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["minimal", "low", "medium", "high"],
+      "effort_wire": {
+        "minimal": { "reasoning_effort": "minimal" },
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "openai-o",
+      "match": [
+        "=o3",
+        "=o1",
+        "o4-mini",
+        "o3-mini",
+        "o3-pro",
+        "o3-deep",
+        "o3-20",
+        "o1-mini",
+        "o1-pro",
+        "o1-preview",
+        "o1-20",
+        "openai/o3",
+        "openai/o4",
+        "openai/o1",
+        "openai-o3",
+        "openai-o1"
+      ],
+      "thinking": true,
+      "omit_cloud_samplers": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "deepseek-v4",
+      "architectures": ["deepseek4", "deepseek41"],
+      "match": ["deepseek-v4", "deepseek_v4", "deepseek-flash", "deepseek-v4.1"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["none", "low", "high", "max"],
+      "effort_wire": {
+        "none": { "reasoning_effort": "none", "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "reasoning_effort": "low", "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "reasoning_effort": "high", "chat_template_kwargs": { "enable_thinking": true } },
+        "max": { "reasoning_effort": "max", "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "deepseek-r1",
+      "match": ["deepseek-r1", "deepseek_r1", "deepseek-r2"],
+      "thinking": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "deepseek",
+      "architectures": ["deepseek", "deepseek32"],
+      "match": ["deepseek"],
+      "thinking": null,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true } },
+        "med": { "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "gemma4",
+      "architectures": ["gemma4", "gemma4-assistant"],
+      "match": ["gemma-4", "gemma4", "gemma_4"],
+      "thinking": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 64,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 64,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true } },
+        "med": { "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "chat_template_kwargs": { "enable_thinking": true } }
+      },
+      "think_open": "<|channel>thought\n",
+      "think_close": "<channel|>"
+    },
+    {
+      "id": "gemma3",
+      "architectures": ["gemma3", "gemma3n", "gemma2", "gemma"],
+      "match": ["gemma-3", "gemma3", "gemma_3", "gemma-2", "gemma2"],
+      "thinking": false,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 64,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 64,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "grok-4-flagship",
+      "match": ["grok-4.5", "grok-4.6", "grok-4.7"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high", "xhigh"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" }
+      }
+    },
+    {
+      "id": "grok-4.3",
+      "match": ["grok-4.3"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["none", "low", "medium", "high"],
+      "effort_wire": {
+        "none": { "reasoning_effort": "none" },
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "grok-3-mini",
+      "match": ["grok-3-mini"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "grok",
+      "architectures": ["grok"],
+      "match": ["grok"],
+      "thinking": null,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "nemotron",
+      "architectures": ["nemotron", "nemotron_h", "nemotron_h_moe"],
+      "match": ["nemotron"],
+      "thinking": null,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "low" }, "reasoning_effort": "low" },
+        "med": { "chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "medium" }, "reasoning_effort": "medium" },
+        "high": { "chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "high" }, "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "magistral",
+      "match": ["magistral"],
+      "thinking": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {},
+      "think_open": "[THINK]",
+      "think_close": "[/THINK]"
+    },
+    {
+      "id": "mistral4",
+      "architectures": ["mistral4", "mistral-large4"],
+      "match": ["mistral-large-4", "mistral-small-4", "mistral-large4", "mistral-small4", "mistral4"],
+      "thinking": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "devstral",
+      "match": ["devstral"],
+      "thinking": false,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.15,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.15,
+          "top_p": 0.95,
+          "top_k": 0,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "minimax-m3",
+      "architectures": ["minimax-m3"],
+      "match": ["minimax-m3", "minimax_m3"],
+      "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": ["off", "low", "med", "high"],
+      "effort_wire": {
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true } },
+        "med": { "chat_template_kwargs": { "enable_thinking": true } },
+        "high": { "chat_template_kwargs": { "enable_thinking": true } }
+      }
+    },
+    {
+      "id": "minimax",
+      "architectures": ["minimax-m2", "minimax-01"],
+      "match": ["minimax"],
+      "thinking": true,
+      "force_moe": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 40,
+          "min_p": 0.01,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "llama4",
+      "architectures": ["llama4"],
+      "match": ["llama-4", "llama4", "llama_4"],
+      "thinking": false,
+      "force_moe": true,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
+    },
+    {
+      "id": "llama",
+      "match": ["llama-3", "llama3", "llama_3"],
+      "thinking": false,
+      "cache_reuse": 256,
+      "extra_args": [],
+      "generation": {
+        "thinking": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        },
+        "instruct": {
+          "temperature": 0.6,
+          "top_p": 0.9,
+          "top_k": 0,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repeat_penalty": 1.0
+        }
+      },
+      "effort_levels": [],
+      "effort_wire": {}
     },
     {
       "id": "generic",
@@ -267,29 +1064,10 @@
       "generation": null,
       "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
-        "off": {
-          "chat_template_kwargs": {
-            "enable_thinking": false
-          }
-        },
-        "low": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "low"
-        },
-        "med": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "medium"
-        },
-        "high": {
-          "chat_template_kwargs": {
-            "enable_thinking": true
-          },
-          "reasoning_effort": "high"
-        }
+        "off": { "chat_template_kwargs": { "enable_thinking": false } },
+        "low": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "low" },
+        "med": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "medium" },
+        "high": { "chat_template_kwargs": { "enable_thinking": true }, "reasoning_effort": "high" }
       },
       "thinking_budget": {
         "off": 0,

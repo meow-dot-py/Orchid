@@ -747,6 +747,7 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
         checkpoint: None,
         artifacts_changed: false,
         agent_id: None,
+        agent_rounds: None,
     };
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
     rec
@@ -878,6 +879,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         checkpoint: None,
         artifacts_changed: false,
         agent_id: None,
+        agent_rounds: None,
     };
 
     // Arguments that aren't JSON: say why, so the model can fix the call.

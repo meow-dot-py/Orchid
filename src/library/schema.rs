@@ -192,6 +192,9 @@ pub struct ToolCallRecord {
     /// Set on `delegate` calls: the sub-agent run in `agents/<id>.jsonl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Set on `delegate` calls: how many rounds the sub-agent executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rounds: Option<usize>,
 }
 
 /// One model call inside a turn: optional thinking and text, then the tool

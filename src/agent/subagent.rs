@@ -19,9 +19,8 @@ use crate::library::{
     get_meta, save_meta, session_root, utc_now_iso, workspace, AssistantMessage, LoopInfo, MessageRecord, Round,
     StopReason, ToolCallRecord, ToolStatus, UserMessage,
 };
-use crate::permissions::{effective_permission, PermissionLevel};
+use crate::permissions::{effective_permission, ExecutionController, PermissionLevel};
 use crate::profile::config::{get_model_by_id, load_config, load_models, ModelProfile};
-use crate::profile::defaults;
 use crate::profile::families::load_families;
 use crate::tools::{find_tool_def, get_active_schemas};
 use futures_util::StreamExt;
@@ -36,6 +35,21 @@ const DEFAULT_TOOLS: &[&str] = &["calc", "files_read"];
 const FILE_MAX_CHARS: usize = 20_000;
 /// Session extra field: providers this session confirmed for delegation.
 const CONFIRMED_KEY: &str = "cloud_confirmed_providers";
+/// Cap recorded opened files in provenance metadata.
+const MAX_PROVENANCE_FILES: usize = 50;
+
+/// Releases a local-engine sub-agent claim on drop, including when
+/// `tokio::time::timeout` cancels `run_agent` mid-flight.
+struct ClaimGuard<'a> {
+    ctrl: &'a ExecutionController,
+    claim: String,
+}
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.ctrl.end_turn(&self.claim);
+    }
+}
 
 /// A validated `delegate` call, ready to run.
 pub(super) struct Plan {
@@ -96,26 +110,47 @@ pub(super) async fn remember_cloud_confirmation(ctx: &TurnCtx<'_>, plan: &Plan) 
     }
 }
 
-/// Whether `target` can run as a sub-agent now, and why not.
-fn availability(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, target: &ModelProfile) -> Result<(), String> {
-    let cfg = load_config(ctx.paths).map_err(|e| e.to_string())?;
+/// Whether `target` can run as a sub-agent now, and `(kind, reason, hint)` why not.
+fn availability(
+    ctx: &TurnCtx<'_>,
+    main: &ModelProfile,
+    main_ep: &Endpoint,
+    target: &ModelProfile,
+) -> Result<(), (&'static str, String, &'static str)> {
+    let cfg = load_config(ctx.paths).map_err(|e| ("config_error", e.to_string(), "check Profile/config.json"))?;
     if is_cloud(target) {
         let provider = load_providers(ctx.paths).ok().and_then(|f| f.providers.into_iter().find(|p| p.id == target.provider));
         let Some(provider) = provider else {
-            return Err(format!("Provider '{}' is not configured.", target.provider));
+            return Err((
+                "provider_missing",
+                format!("Provider '{}' is not configured.", target.provider),
+                "add the provider in Settings → Providers or pick another model from list_models",
+            ));
         };
         if cfg.offline && !provider.on_this_pc {
-            return Err("Offline: cloud models are off.".into());
+            return Err((
+                "offline",
+                "Offline: cloud models are off.".into(),
+                "turn Offline off or delegate to a local model",
+            ));
         }
         if !provider.on_this_pc && !ctx.creds.has(&target.provider) {
-            return Err(format!("No API key for provider '{}'.", target.provider));
+            return Err((
+                "missing_key",
+                format!("No API key for provider '{}'.", target.provider),
+                "add an API key in Settings → Providers or pick another model from list_models",
+            ));
         }
         return Ok(());
     }
     if main_ep.local && target.id != main.id {
-        return Err(format!(
-            "The main model ({}) runs locally and only one local model can be awake: a local sub-agent must use {} too, or pick a cloud model.",
-            main.id, main.id
+        return Err((
+            "engine_conflict",
+            format!(
+                "The main model ({}) runs locally and only one local model can be awake: a local sub-agent must use {} too, or pick a cloud model.",
+                main.id, main.id
+            ),
+            "delegate to the active local model or a cloud model from list_models",
         ));
     }
     Ok(())
@@ -138,7 +173,7 @@ pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep
                 "tools": true,
                 "context": m.default_ctx,
                 "available": avail.is_ok(),
-                "reason": avail.err(),
+                "reason": avail.err().map(|(_, reason, _)| reason),
                 "current": m.id == main.id,
             })
         })
@@ -151,12 +186,13 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
     let model_id = args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").trim();
     let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if task.is_empty() {
-        return Err("delegate needs a task: say what to do and what to return.".into());
+        return Err("Error [invalid_arg]: delegate needs a task: say what to do and what to return. Hint: provide a clear, self-contained task string.".into());
     }
     let target = get_model_by_id(ctx.paths, model_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("No model '{model_id}'. Call list_models to see the ids."))?;
-    availability(ctx, main, main_ep, &target)?;
+        .map_err(|e| format!("Error [config_error]: {e}"))?
+        .ok_or_else(|| format!("Error [not_found]: No model '{model_id}'. Hint: call list_models to see available model ids."))?;
+    availability(ctx, main, main_ep, &target)
+        .map_err(|(kind, reason, hint)| format!("Error [{kind}]: {reason} Hint: {hint}."))?;
     let meta = get_meta(ctx.paths, ctx.session_id).map_err(|e| e.to_string())?;
     let requested: Vec<String> = args
         .get("tools")
@@ -251,62 +287,160 @@ async fn run_one(ctx: &TurnCtx<'_>, main: &ModelProfile, round_idx: usize, mut r
     let timeout = Duration::from_secs(cfg.limits.subagent_timeout_s.max(10));
     let stop = ctx.stop.child_token();
     let outcome = tokio::time::timeout(timeout, run_agent(ctx, main, &agent_id, &plan, &stop)).await;
-    let (stop_reason, answer, error) = match outcome {
-        Ok(r) => r,
+    let (stop_reason, answer, error, rounds_used, files_opened, timed_out) = match outcome {
+        Ok((sr, ans, err, r, f)) => (sr, ans, err, r, f, false),
         Err(_) => {
             stop.cancel();
-            (StopReason::Error, String::new(), Some(format!("timed out after {} s", timeout.as_secs())))
+            (
+                StopReason::Error,
+                String::new(),
+                Some(format!("timed out after {} s", timeout.as_secs())),
+                0,
+                Vec::new(),
+                true,
+            )
         }
     };
-    ctx.send("agent.finished", json!({ "agent_id": agent_id, "stop_reason": stop_reason, "error": error })).await;
+    rec.agent_rounds = Some(rounds_used);
+    ctx.send(
+        "agent.finished",
+        json!({
+            "agent_id": agent_id,
+            "stop_reason": stop_reason,
+            "error": error,
+            "rounds_used": rounds_used,
+            "files_opened": files_opened,
+        }),
+    )
+    .await;
     let label = format!("{} · {}", plan.target.label, plan.effort);
     let cap = cfg.limits.tool_output_max_chars.clamp(crate::tools::TOOL_OUTPUT_CAP_BOUNDS.0, crate::tools::TOOL_OUTPUT_CAP_BOUNDS.1);
+    let partial = if answer.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nPartial answer:\n{answer}")
+    };
     match (stop_reason, error) {
         (_, _) if ctx.stop.is_cancelled() => {
             rec.status = ToolStatus::Cancelled;
-            rec.output = "Cancelled by user.".into();
+            rec.output = format!("[Sub-agent {label}] Error [cancelled]: Cancelled by user.");
+        }
+        (_, err) if timed_out => {
+            rec.status = ToolStatus::Timeout;
+            let detail = err.unwrap_or_else(|| format!("timed out after {} s", timeout.as_secs()));
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [timeout]: {detail}. Hint: reduce scope, split the task, or pick a faster model.{partial}"
+                ),
+                cap,
+            );
         }
         (StopReason::Done, None) if !answer.trim().is_empty() => {
             rec.status = ToolStatus::Done;
             rec.output = crate::tools::truncate_output(&format!("[Sub-agent {label}]\n{answer}"), cap);
         }
-        (reason, err) => {
+        (StopReason::Done, None) => {
             rec.status = ToolStatus::Error;
-            let why = err.unwrap_or_else(|| format!("stopped: {}", serde_json::to_value(reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()));
-            let partial = if answer.trim().is_empty() { String::new() } else { format!("\nPartial answer:\n{answer}") };
-            rec.output = crate::tools::truncate_output(&format!("[Sub-agent {label}] failed ({why}).{partial}"), cap);
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [empty_answer]: sub-agent finished with no answer after {rounds_used} rounds. Hint: clarify the expected output or retry with another model."
+                ),
+                cap,
+            );
+        }
+        (StopReason::MaxRounds, _) => {
+            rec.status = ToolStatus::Error;
+            let max_tool_rounds = cfg.limits.subagent_max_rounds;
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [max_rounds]: reached round limit ({max_tool_rounds} tool rounds; {rounds_used} total). Hint: split the task, narrow scope, or pass explicit search-first instructions.{partial}"
+                ),
+                cap,
+            );
+        }
+        (StopReason::LoopGuard, _) => {
+            rec.status = ToolStatus::Error;
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [loop_guard]: stopped due to repeated output. Hint: simplify the task or try another model.{partial}"
+                ),
+                cap,
+            );
+        }
+        (StopReason::ThinkingBudget, _) => {
+            rec.status = ToolStatus::Error;
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [thinking_budget]: exhausted thinking budget before answering. Hint: raise effort or ask for a narrower output.{partial}"
+                ),
+                cap,
+            );
+        }
+        (StopReason::MaxTokens, _) => {
+            rec.status = ToolStatus::Error;
+            rec.output = crate::tools::truncate_output(
+                &format!(
+                    "[Sub-agent {label}] Error [max_tokens]: answer truncated at output token limit. Hint: ask for a shorter response or split the task.{partial}"
+                ),
+                cap,
+            );
+        }
+        (_, err) => {
+            rec.status = ToolStatus::Error;
+            let detail = err.unwrap_or_else(|| "unknown error".to_string());
+            let (kind, hint) = if detail.to_ascii_lowercase().contains("engine busy") {
+                ("engine_busy", "wait for the active local turn to finish or delegate to a cloud model")
+            } else {
+                ("model_error", "inspect the error or retry with another model")
+            };
+            rec.output = crate::tools::truncate_output(
+                &format!("[Sub-agent {label}] Error [{kind}]: {detail}. Hint: {hint}.{partial}"),
+                cap,
+            );
         }
     }
     finish_tool(ctx, round_idx, rec).await
 }
 
-/// The sub-agent's own round loop. Returns (stop reason, final answer, error).
-async fn run_agent(ctx: &TurnCtx<'_>, main: &ModelProfile, agent_id: &str, plan: &Plan, stop: &tokio_util::sync::CancellationToken) -> (StopReason, String, Option<String>) {
+/// The sub-agent's own round loop. Returns (stop reason, final answer, error, rounds_used, files_opened).
+async fn run_agent(
+    ctx: &TurnCtx<'_>,
+    main: &ModelProfile,
+    agent_id: &str,
+    plan: &Plan,
+    stop: &tokio_util::sync::CancellationToken,
+) -> (StopReason, String, Option<String>, usize, Vec<String>) {
     let paths = ctx.paths;
     let cfg = match load_config(paths) {
         Ok(c) => c,
-        Err(e) => return (StopReason::Error, String::new(), Some(e.to_string())),
+        Err(e) => return (StopReason::Error, String::new(), Some(e.to_string()), 0, Vec::new()),
     };
     let target = &plan.target;
     let ep = match endpoint_for(paths, &cfg, ctx.creds, target) {
         Ok(ep) => ep,
-        Err(e) => return (StopReason::Error, String::new(), Some(e.message)),
+        Err(e) => return (StopReason::Error, String::new(), Some(e.message), 0, Vec::new()),
     };
 
     // Engine: reuse the loaded model when the main is local; a cloud main
-    // lends the engine to this sub-agent (claimed, so other chats wait).
-    let claim = format!("agent-{agent_id}");
-    let mut claimed = false;
+    // lends the engine to this sub-agent (claimed via RAII guard so timeout
+    // cancellation also releases it).
+    let mut _claim_guard: Option<ClaimGuard<'_>> = None;
     let ctx_len = if ep.local {
         let st = ctx.engine.status();
         if is_cloud(main) {
+            let claim = format!("agent-{agent_id}");
             if ctx.ctrl.start_turn(&claim, agent_id, true).is_err() {
-                return (StopReason::Error, String::new(), Some("engine busy: another chat is using the local model".into()));
+                return (
+                    StopReason::Error,
+                    String::new(),
+                    Some("engine busy: another chat is using the local model".into()),
+                    0,
+                    Vec::new(),
+                );
             }
-            claimed = true;
+            _claim_guard = Some(ClaimGuard { ctrl: ctx.ctrl, claim });
             if let Err(e) = ctx.engine.ensure_loaded(paths, &target.id, target.default_ctx, false, Some(stop)).await {
-                ctx.ctrl.end_turn(&claim);
-                return (StopReason::Error, String::new(), Some(e));
+                return (StopReason::Error, String::new(), Some(e), 0, Vec::new());
             }
             target.default_ctx
         } else {
@@ -316,11 +450,28 @@ async fn run_agent(ctx: &TurnCtx<'_>, main: &ModelProfile, agent_id: &str, plan:
         target.default_ctx
     };
 
-    let result = agent_rounds(ctx, agent_id, plan, &ep, ctx_len, stop, &cfg).await;
-    if claimed {
-        ctx.ctrl.end_turn(&claim);
+    agent_rounds(ctx, agent_id, plan, &ep, ctx_len, stop, &cfg).await
+}
+
+fn record_opened_files(files_opened: &mut Vec<String>, rec: &ToolCallRecord) {
+    if rec.status != ToolStatus::Done || files_opened.len() >= MAX_PROVENANCE_FILES {
+        return;
     }
-    result
+    let keys: &[&str] = match rec.name.as_str() {
+        "read_file" | "search_files" | "list_files" | "view_image" | "write_file" | "edit_file" | "delete_file" => &["path"],
+        "move_file" | "copy_file" => &["from", "to"],
+        _ => return,
+    };
+    for k in keys {
+        if files_opened.len() >= MAX_PROVENANCE_FILES {
+            break;
+        }
+        if let Some(p) = rec.args.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            if !files_opened.iter().any(|x| x == p) {
+                files_opened.push(p.to_string());
+            }
+        }
+    }
 }
 
 async fn agent_rounds(
@@ -331,7 +482,7 @@ async fn agent_rounds(
     ctx_len: u32,
     stop: &tokio_util::sync::CancellationToken,
     cfg: &crate::profile::config::AppConfig,
-) -> (StopReason, String, Option<String>) {
+) -> (StopReason, String, Option<String>, usize, Vec<String>) {
     let paths = ctx.paths;
     let target = &plan.target;
     let child = TurnCtx {
@@ -349,15 +500,17 @@ async fn agent_rounds(
     };
 
     let started_at = utc_now_iso();
-    let mut system = defaults::text("prompts/subagent.md").trim().to_string();
+    let mut sys_parts: Vec<String> = Vec::new();
+    if let Some(base) = super::prompt::load_prompt_file(paths, "prompts/subagent.md") {
+        sys_parts.push(base);
+    }
     if let Some(freshness) = super::prompt::load_prompt_file(paths, "prompts/freshness.md") {
-        system.push_str("\n\n");
-        system.push_str(&freshness);
+        sys_parts.push(freshness);
     }
     if !plan.instructions.is_empty() {
-        system.push_str("\n\n");
-        system.push_str(&plan.instructions);
+        sys_parts.push(plan.instructions.clone());
     }
+    let system = sys_parts.join("\n\n");
     let files = attachments(ctx, &plan.files);
     let user_text = if files.is_empty() { plan.task.clone() } else { format!("{files}\n\n{}", plan.task) };
     let wire_user_text = match super::history::format_wire_timestamp(&started_at) {
@@ -382,13 +535,14 @@ async fn agent_rounds(
     let mut resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: ((system.len() + wire_user_text.len()) / 3) as u32 });
     let http = match build_provider_client(cfg, ep.local, None) {
         Ok(c) => c,
-        Err(e) => return (StopReason::Error, String::new(), Some(e)),
+        Err(e) => return (StopReason::Error, String::new(), Some(e), 0, Vec::new()),
     };
     let stream_policy = StreamPolicy::from_config(cfg, ep.local);
     crate::inference::generation::apply_guards(&mut resolved, &cfg.guards);
     // 0 = no limit (05-agent §14); the sub-agent timeout still applies.
     let max_rounds = if cfg.limits.subagent_max_rounds == 0 { usize::MAX } else { cfg.limits.subagent_max_rounds };
     let mut rounds: Vec<Round> = Vec::new();
+    let mut files_opened: Vec<String> = Vec::new();
     let mut stop_reason = StopReason::Done;
     let mut error: Option<String> = None;
 
@@ -471,6 +625,7 @@ async fn agent_rounds(
                     checkpoint: None,
                     artifacts_changed: false,
                     agent_id: None,
+                    agent_rounds: None,
                 };
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await
@@ -488,6 +643,7 @@ async fn agent_rounds(
                 crate::inference::vision::effective(paths, cfg, target, None)
             };
             round_images.extend(view_images(ctx.paths, ctx.session_id, std::iter::once(&mut rec), vision));
+            record_opened_files(&mut files_opened, &rec);
             wire.push(json!({ "role": "tool", "tool_call_id": rec.call_id, "content": rec.output }));
             rounds[r].tool_calls.push(rec);
         }
@@ -497,14 +653,27 @@ async fn agent_rounds(
         }
     }
 
+    let rounds_used = rounds.len();
     let answer = rounds.last().map(|r| r.content.clone()).unwrap_or_default();
-    save_transcript(ctx, agent_id, plan, &started_at, &user_text, rounds, stop_reason, error.clone());
-    (stop_reason, answer, error)
+    save_transcript(ctx, agent_id, plan, &started_at, &user_text, rounds, rounds_used, &files_opened, stop_reason, error.clone());
+    (stop_reason, answer, error, rounds_used, files_opened)
 }
 
 /// `agents/<agent_id>.jsonl`: a header, the task as a user record, the
 /// sub-agent's answer as an assistant record (spec 03 §5.1).
-fn save_transcript(ctx: &TurnCtx<'_>, agent_id: &str, plan: &Plan, started_at: &str, user_text: &str, rounds: Vec<Round>, stop_reason: StopReason, error: Option<String>) {
+#[allow(clippy::too_many_arguments)]
+fn save_transcript(
+    ctx: &TurnCtx<'_>,
+    agent_id: &str,
+    plan: &Plan,
+    started_at: &str,
+    user_text: &str,
+    rounds: Vec<Round>,
+    rounds_used: usize,
+    files_opened: &[String],
+    stop_reason: StopReason,
+    error: Option<String>,
+) {
     let Ok(root) = session_root(ctx.paths, ctx.session_id) else { return };
     let dir = root.join("agents");
     if std::fs::create_dir_all(&dir).is_err() {
@@ -514,6 +683,7 @@ fn save_transcript(ctx: &TurnCtx<'_>, agent_id: &str, plan: &Plan, started_at: &
         "type": "agent", "id": agent_id, "at": started_at, "parent_turn_id": ctx.turn_id,
         "model": { "provider": plan.target.provider, "model_id": plan.target.id }, "effort": plan.effort,
         "task": plan.task, "instructions": plan.instructions, "tools": plan.groups.iter().collect::<Vec<_>>(), "files": plan.files,
+        "rounds_used": rounds_used, "files_opened": files_opened,
     });
     let user = MessageRecord::User(UserMessage { id: new_ulid(), at: started_at.to_string(), text: user_text.to_string(), mentions: Vec::new() });
     let assistant = MessageRecord::Assistant(AssistantMessage {

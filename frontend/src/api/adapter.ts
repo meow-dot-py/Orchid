@@ -13,6 +13,7 @@ export function toolStep(c: ToolCallWire): ToolStep {
     output: c.output,
     artifacts_changed: c.artifacts_changed,
     agent_id: c.agent_id,
+    agent_rounds: c.agent_rounds,
   };
 }
 

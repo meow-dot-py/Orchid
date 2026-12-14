@@ -212,6 +212,7 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
                     checkpoint: None,
                     artifacts_changed: st["artifacts_changed"].as_bool().unwrap_or(false),
                     agent_id: None,
+                    agent_rounds: None,
             })
                 .collect()
         })

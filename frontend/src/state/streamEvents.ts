@@ -155,7 +155,15 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
     case 'agent.prompt_progress':
     case 'agent.finished':
       return withAgent(m, String(d.agent_id), (a) => {
-        if (ev.type === 'agent.finished') return { ...a, finished: true, status: String(d.stop_reason || 'done') };
+        if (ev.type === 'agent.finished') {
+          return {
+            ...a,
+            finished: true,
+            status: String(d.stop_reason || 'done'),
+            rounds_used: typeof d.rounds_used === 'number' ? d.rounds_used : a.rounds_used,
+            files_opened: Array.isArray(d.files_opened) ? (d.files_opened as string[]) : a.files_opened,
+          };
+        }
         if (ev.type === 'agent.prompt_progress') return { ...a, status: 'reading prompt…' };
         if (ev.type === 'agent.tool_result') {
           const call = d.call as { name?: string } | undefined;

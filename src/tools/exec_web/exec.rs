@@ -96,6 +96,12 @@ pub(crate) fn snapshot_rec(base: &Path, dir: &Path, gi: &crate::library::workspa
     }
 }
 
+pub(crate) enum SubprocOutcome {
+    Exited(i32),
+    TimedOut,
+    Cancelled,
+}
+
 pub(crate) async fn exec_subprocess(
     paths: &RuntimePaths,
     exe: &str,
@@ -104,7 +110,7 @@ pub(crate) async fn exec_subprocess(
     timeout_s: u64,
     session_id: &str,
     ctrl: &ExecutionController,
-) -> Result<(i32, String, bool), String> {
+) -> Result<(SubprocOutcome, String, bool), String> {
     let cwd_owned = cwd.to_path_buf();
     let before = tokio::task::spawn_blocking(move || snapshot_mtimes(&cwd_owned))
         .await
@@ -123,7 +129,7 @@ pub(crate) async fn exec_subprocess(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed spawning {exe}: {e}"))?;
+        .map_err(|e| format!("Error [spawn]: Failed spawning {exe}: {e}. Hint: verify the shell/executable is installed and on PATH."))?;
 
     let job = WindowsJobObject::new(0).map_err(|e| format!("Failed creating Job Object: {e}"))?;
     if let Some(pid) = child.id() {
@@ -182,20 +188,20 @@ pub(crate) async fn exec_subprocess(
         _ = cancel_proc.cancelled() => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            Err("Cancelled by user.".to_string())
+            Ok(SubprocOutcome::Cancelled)
         }
         res = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait()) => {
             match res {
-                Ok(Ok(status)) => Ok(status.code().unwrap_or(0)),
+                Ok(Ok(status)) => Ok(SubprocOutcome::Exited(status.code().unwrap_or(0))),
                 Ok(Err(e)) => {
                     let _ = child.start_kill();
-                    Err(format!("Subprocess error: {e}"))
+                    Err(format!("Error [subprocess]: Subprocess error: {e}"))
                 }
                 Err(_) => {
                     ctrl.clear_process(session_id);
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    Ok(-9999) // sentinel for timeout
+                    Ok(SubprocOutcome::TimedOut)
                 }
             }
         }
@@ -213,18 +219,23 @@ pub(crate) async fn exec_subprocess(
         Err(msg) => {
             out_task.abort();
             err_task.abort();
-            Ok((-1, msg, changed))
+            Err(msg)
         }
-        Ok(-9999) => {
+        Ok(SubprocOutcome::Cancelled) => {
+            out_task.abort();
+            err_task.abort();
+            Ok((SubprocOutcome::Cancelled, "Cancelled by user.".to_string(), changed))
+        }
+        Ok(SubprocOutcome::TimedOut) => {
             out_task.abort();
             err_task.abort();
             Ok((
-                -1,
+                SubprocOutcome::TimedOut,
                 format!("Timed out after {timeout_s}s and was terminated."),
                 changed,
             ))
         }
-        Ok(rc) => {
+        Ok(SubprocOutcome::Exited(rc)) => {
             let out_bytes = out_task.await.unwrap_or_default();
             let err_bytes = err_task.await.unwrap_or_default();
             let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
@@ -235,7 +246,7 @@ pub(crate) async fn exec_subprocess(
                 }
                 combined.push_str(err_str.trim_end());
             }
-            Ok((rc, combined.trim().to_string(), changed))
+            Ok((SubprocOutcome::Exited(rc), combined.trim().to_string(), changed))
         }
     }
 }
@@ -321,12 +332,18 @@ pub async fn run_python_tool(
     let res = exec_subprocess(paths, &py_exe, &args, &cwd, limits.run_python_timeout_s, session_id, ctrl).await;
     let _ = fs::remove_file(&script_path);
 
-    let (rc, out, changed) = res?;
-    let timed_out = rc == -1 && out.starts_with("Timed out");
-    let display_out = if out.is_empty() { "(no output)" } else { &out };
-    let hint = prefix_hint(paths, session_id, code, rc);
+    let (outcome, out, changed) = res?;
+    let (rc, timed_out, output) = match outcome {
+        SubprocOutcome::TimedOut => (-1, true, format!("Exit code: -1\n{out}")),
+        SubprocOutcome::Cancelled => (-1, false, format!("Exit code: -1\n{out}")),
+        SubprocOutcome::Exited(rc) => {
+            let display_out = if out.is_empty() { "(no output)" } else { &out };
+            let hint = prefix_hint(paths, session_id, code, rc);
+            (rc, false, format!("Exit code: {rc}\n{display_out}{hint}"))
+        }
+    };
     Ok(json!({
-        "output": format!("Exit code: {rc}\n{display_out}{hint}"),
+        "output": output,
         "exit_code": rc,
         "error": rc != 0,
         "timed_out": timed_out,
@@ -360,12 +377,29 @@ pub async fn run_command_tool(
     #[cfg(not(windows))]
     let (exe, args) = ("sh", vec!["-c".to_string(), command.to_string()]);
 
-    let (rc, out, changed) = exec_subprocess(paths, exe, &args, &cwd, limits.run_command_timeout_s, session_id, ctrl).await?;
-    let timed_out = rc == -1 && out.starts_with("Timed out");
-    let display_out = if out.is_empty() { "(no output)" } else { &out };
-    let hint = prefix_hint(paths, session_id, command, rc);
+    let (outcome, out, changed) = exec_subprocess(paths, exe, &args, &cwd, limits.run_command_timeout_s, session_id, ctrl).await?;
+    let (rc, timed_out, output) = match outcome {
+        SubprocOutcome::TimedOut => (
+            -1,
+            true,
+            format!(
+                "Error [timeout]: Timed out after {}s and was terminated. Hint: narrow the command, avoid interactive or non-exiting processes, or raise run_command_timeout_s in Settings → Agent.",
+                limits.run_command_timeout_s
+            ),
+        ),
+        SubprocOutcome::Cancelled => (-1, false, "Error [cancelled]: Cancelled by user.".to_string()),
+        SubprocOutcome::Exited(0) => {
+            let display_out = if out.is_empty() { "(no output)" } else { &out };
+            (0, false, format!("Exit code: 0\n{display_out}"))
+        }
+        SubprocOutcome::Exited(rc) => {
+            let display_out = if out.is_empty() { "(no output)" } else { &out };
+            let hint = prefix_hint(paths, session_id, command, rc);
+            (rc, false, format!("Exit code: {rc} [exit_code]\n{display_out}{hint}"))
+        }
+    };
     Ok(json!({
-        "output": format!("Exit code: {rc}\n{display_out}{hint}"),
+        "output": output,
         "exit_code": rc,
         "error": rc != 0,
         "timed_out": timed_out,

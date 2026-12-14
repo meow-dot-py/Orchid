@@ -39,7 +39,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "fetch_url",
             group: "fetch_url",
-            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown. Use this to read the full source page (docs, release notes, articles) when web_search snippets are not enough or when the user gives a URL.",
+            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown (GitHub /blob/ and /raw/ URLs auto-fetch raw content; plain text and JSON stay verbatim). Use this to read the full source page (docs, release notes, articles) when web_search snippets are not enough or when the user gives a URL. For large pages, pass offset (and optionally max_chars) to paginate.",
             is_subprocess: false,
         },
         ToolDef {
@@ -105,7 +105,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "web_search",
             group: "web_search",
-            description: "Search the web via DuckDuckGo. Use this for current, time-sensitive, or uncertain information (software releases, docs, APIs, prices, recent events) instead of answering from stale memory. Include the current year when freshness matters. Keep queries concise and avoid firing many rapid searches (DuckDuckGo rate-limits bursts).",
+            description: "Search the web via DuckDuckGo. Use this for current, time-sensitive, or uncertain information (software releases, docs, APIs, prices, recent events) instead of answering from stale memory. Include the current year or pass freshness (day, week, month, year) when freshness matters. Keep queries concise and avoid firing many rapid searches (DuckDuckGo rate-limits bursts).",
             is_subprocess: false,
         },
         ToolDef {
@@ -187,7 +187,11 @@ fn tool_parameters(name: &str) -> Value {
         }),
         "fetch_url" => json!({
             "type": "object",
-            "properties": { "url": { "type": "string" } },
+            "properties": {
+                "url": { "type": "string" },
+                "offset": { "type": "integer", "default": 0, "description": "Character offset into extracted content for paginating large pages" },
+                "max_chars": { "type": "integer", "description": "Optional max characters to return (capped to fit output firewall)" }
+            },
             "required": ["url"]
         }),
         "list_recaps" | "list_models" => json!({ "type": "object", "properties": {} }),
@@ -270,7 +274,8 @@ fn tool_parameters(name: &str) -> Value {
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
-                "max_results": { "type": "integer", "default": 5 }
+                "max_results": { "type": "integer", "default": 5 },
+                "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Optional recency filter (day, week, month, year)" }
             },
             "required": ["query"]
         }),
@@ -495,11 +500,37 @@ pub async fn dispatch_tool(
                 .get("max_results")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
-            exec_web::run_web_search(q, max_r, &limits).await
+            let freshness = args.get("freshness").and_then(|v| v.as_str());
+            exec_web::run_web_search_opts(q, max_r, freshness, &limits).await
         }
         "fetch_url" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            exec_web::run_fetch_url(url, &limits).await
+            let offset = match args.get("offset") {
+                None | Some(Value::Null) => Ok(0usize),
+                Some(v) => v
+                    .as_u64()
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .ok_or_else(|| {
+                        "Error [invalid_arg]: offset must be a non-negative integer. Hint: pass 0 or a positive character offset."
+                            .to_string()
+                    }),
+            };
+            let max_chars = match args.get("max_chars") {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_u64() {
+                    Some(0) | None => Err(
+                        "Error [invalid_arg]: max_chars must be a positive integer (>= 1). Hint: omit max_chars or pass a positive integer."
+                            .to_string(),
+                    ),
+                    Some(n) => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+                },
+            };
+            match (offset, max_chars) {
+                (Ok(off), Ok(mc)) => {
+                    exec_web::run_fetch_url_opts(url, off, mc, output_cap, &limits).await
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
         }
         // Run by the turn itself (it needs the engine, keys and events).
         "list_models" | "delegate" => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
@@ -521,9 +552,16 @@ pub async fn dispatch_tool(
             }
             val
         }
-        Err(exc) => json!({
-            "output": truncate_output(&format!("Tool error ({name}): {exc}"), output_cap),
-            "error": true,
-        }),
+        Err(exc) => {
+            let formatted = if exc.starts_with("Error [") {
+                format!("{name}: {exc}")
+            } else {
+                format!("Tool error ({name}): {exc}")
+            };
+            json!({
+                "output": truncate_output(&formatted, output_cap),
+                "error": true,
+            })
+        }
     }
 }

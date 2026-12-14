@@ -12,24 +12,38 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
   const modelId = live?.model_id || String(step.args.model_id || '');
   const effort = live?.effort || String(step.args.effort || '');
   const task = live?.task || String(step.args.task || '');
-  const running = step.status === 'running' || (live && !live.finished && step.status !== 'done' && step.status !== 'error');
+  const terminal =
+    step.status === 'done' ||
+    step.status === 'error' ||
+    step.status === 'cancelled' ||
+    step.status === 'timeout' ||
+    step.status === 'blocked' ||
+    step.status === 'declined';
+  const running = step.status === 'running' || (Boolean(live && !live.finished) && !terminal);
   const answer = step.status === 'done' ? step.output.replace(/^\[Sub-agent[^\]]*\]\n?/, '') : live?.text || '';
   const agentId = live?.id || step.agent_id;
 
   const [expanded, setExpanded] = useState(Boolean(running));
   const [open, setOpen] = useState(false);
   const [transcript, setTranscript] = useState<string | null>(null);
+  const [transcriptMeta, setTranscriptMeta] = useState<{ rounds_used?: number; files_opened?: string[] } | null>(null);
+  const rounds = live?.rounds_used ?? step.agent_rounds ?? transcriptMeta?.rounds_used;
 
   const loadTranscript = async () => {
     if (!sessionId || !agentId || transcript !== null) return;
     try {
       const t = await api.agentTranscript(sessionId, agentId);
-      const rounds = (t.messages[1]?.rounds || []) as { content?: string; tool_calls?: { name: string; status: string; output: string }[] }[];
-      const lines = rounds.flatMap((r) => [
+      const savedRounds = (t.messages[1]?.rounds || []) as { content?: string; tool_calls?: { name: string; status: string; output: string }[] }[];
+      const hdr = (t.header || {}) as { rounds_used?: number; files_opened?: string[] };
+      const rUsed = typeof hdr.rounds_used === 'number' ? hdr.rounds_used : savedRounds.length;
+      const files = Array.isArray(hdr.files_opened) ? hdr.files_opened : [];
+      setTranscriptMeta({ rounds_used: rUsed, files_opened: files });
+      const metaLine = `Rounds: ${rUsed}${files.length ? ` · Files opened: ${files.join(', ')}` : ''}`;
+      const lines = savedRounds.flatMap((r) => [
         ...(r.tool_calls || []).map((c) => `· ${c.name} (${c.status}): ${c.output.split('\n')[0].slice(0, 160)}`),
         ...(r.content ? [r.content] : []),
       ]);
-      setTranscript(lines.join('\n\n') || '(empty)');
+      setTranscript([metaLine, ...(lines.length ? lines : ['(empty)'])].join('\n\n'));
     } catch (e) {
       setTranscript(`Could not load the transcript: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -47,6 +61,9 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
         <CornerDownRight className="w-3.5 h-3.5 shrink-0 text-violet-300" />
         <span className="font-medium text-obsidian-text">Sub-agent</span>
         <span className="font-mono text-obsidian-muted truncate">· {modelId}{effort ? ` · ${effort}` : ''}</span>
+        {rounds != null && (
+          <span className="font-mono text-[10px] text-obsidian-muted shrink-0">· {rounds}r</span>
+        )}
         {live?.provider && live.provider !== 'local' && (
           <span className="px-1 rounded border border-violet-400/40 font-mono text-[9.5px] text-violet-300 shrink-0">CLOUD</span>
         )}

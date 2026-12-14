@@ -124,7 +124,20 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
             if task.contains("SLOW") {
                 tokio::time::sleep(Duration::from_millis(800)).await;
             }
-            if task.contains("WRITE") && !after_tool {
+            if task.contains("LOOP_READ") {
+                let tools_present = body.get("tools").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+                if tools_present {
+                    yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_r",
+                        "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt", "start_line": 1, "end_line": 5 }).to_string() } }] } }] })));
+                } else {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "content": "partial summary after limit" } }] })));
+                }
+            } else if task.contains("COPY_AND_READ") && !after_tool {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [
+                    { "index": 0, "id": "sub_r1", "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt" }).to_string() } },
+                    { "index": 1, "id": "sub_c1", "function": { "name": "copy_file", "arguments": json!({ "from": "files/info.txt", "to": "files/info_copy.txt" }).to_string() } }
+                ] } }] })));
+            } else if task.contains("WRITE") && !after_tool {
                 yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_w",
                     "function": { "name": "write_file", "arguments": json!({ "path": "sub.txt", "content": "x" }).to_string() } }] } }] })));
             } else {
@@ -2077,4 +2090,110 @@ async fn test_wire_timestamps_kv_stability_and_subagent_freshness() {
     let sub_sys2 = sub_req2["messages"][0]["content"].as_str().unwrap();
     assert!(!sub_sys2.contains("<time_and_freshness>"), "{sub_sys2}");
     assert!(!sub_sys2.ends_with("\n\n"), "no dangling blank lines: {sub_sys2:?}");
+}
+
+/// Phase 7.12: `fetch_url` exposes `offset`/`max_chars`, `web_search` exposes
+/// `freshness` enum, sub-agents include the search-first efficiency preamble,
+/// record `rounds_used` + `files_opened` provenance (excluding blocked calls
+/// and including `copy_file` `from`/`to`), persist `agent_rounds` on the
+/// parent `ToolCallRecord`, and return prescriptive typed `Error [max_rounds]`
+/// with partial answer on round cap.
+#[tokio::test]
+async fn test_phase_7_12_schemas_subagent_provenance_and_max_rounds() {
+    use orchid::permissions::{PermissionLevel, PermissionMap};
+    use orchid::tools::get_active_schemas;
+
+    // 1. Schemas expose new Phase 7.12 parameters.
+    let mut perms = PermissionMap::default();
+    perms.insert("web_search".into(), PermissionLevel::Auto);
+    perms.insert("fetch_url".into(), PermissionLevel::Auto);
+    let schemas = get_active_schemas(&perms, false);
+    let fu = schemas.iter().find(|s| s["function"]["name"] == "fetch_url").unwrap();
+    let fu_props = &fu["function"]["parameters"]["properties"];
+    assert!(fu_props.get("offset").is_some() && fu_props.get("max_chars").is_some(), "{fu}");
+    let ws = schemas.iter().find(|s| s["function"]["name"] == "web_search").unwrap();
+    let fresh_enum = ws["function"]["parameters"]["properties"]["freshness"]["enum"].as_array().unwrap();
+    assert_eq!(fresh_enum, &vec![json!("day"), json!("week"), json!("month"), json!("year")]);
+
+    // 2. Sub-agent provenance + efficiency preamble + persisted agent_rounds.
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "model_id": "m" })).await;
+    orchid::library::write_file_text(&h.paths, &sid, "info.txt", "hello provenance").unwrap();
+    h.c.patch(h.url(&format!("/sessions/{sid}")))
+        .json(&json!({ "permissions": { "agents": "auto", "files_read": "auto", "files_write": "auto" } }))
+        .send()
+        .await
+        .unwrap();
+
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall {
+            name: "delegate",
+            args: json!({ "model_id": "m", "task": "COPY_AND_READ check", "tools": ["files_read", "files_write"] }),
+        },
+        Script::Text("done provenance"),
+    ]);
+    let t1 = h.send(&sid, "run provenance", json!([])).await;
+    let fin1 = h.finished(&t1).await;
+
+    // Sub-agent system prompt contains search-first efficiency preamble.
+    let sub_req = h.mock.seen.lock().unwrap().iter().find(|b| {
+        b["stream"] == true && b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
+    }).cloned().expect("sub-agent request");
+    let sub_sys = sub_req["messages"][0]["content"].as_str().unwrap();
+    assert!(sub_sys.contains("search_files") && sub_sys.contains("paging sequentially"), "{sub_sys}");
+
+    // Parent ToolCallRecord persists `agent_rounds` and `agent.finished` carries provenance.
+    let del_call = &fin1["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(del_call["status"], "done", "{del_call}");
+    assert_eq!(del_call["agent_rounds"], 2, "{del_call}");
+    let agent_id = del_call["agent_id"].as_str().unwrap();
+
+    let ag_fin = h.events.lock().unwrap().iter()
+        .find(|e| e["type"] == "agent.finished" && e["data"]["agent_id"] == agent_id)
+        .cloned()
+        .expect("agent.finished event");
+    assert_eq!(ag_fin["data"]["rounds_used"], 2, "{ag_fin}");
+    let opened: Vec<String> = ag_fin["data"]["files_opened"].as_array().unwrap()
+        .iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(opened.contains(&"files/info.txt".to_string()) && opened.contains(&"files/info_copy.txt".to_string()), "{opened:?}");
+
+    let tr = h.get(&format!("/sessions/{sid}/agents/{agent_id}")).await;
+    assert_eq!(tr["header"]["rounds_used"], 2);
+    assert_eq!(tr["header"]["files_opened"], ag_fin["data"]["files_opened"]);
+
+    // 3. Sub-agent max_rounds returns prescriptive Error [max_rounds] + Hint + partial answer.
+    let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
+    cfg.limits.subagent_max_rounds = 1;
+    orchid::profile::config::save_config(&h.paths, cfg).unwrap();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall {
+            name: "delegate",
+            args: json!({ "model_id": "m", "task": "LOOP_READ forever", "tools": ["files_read"] }),
+        },
+        Script::Text("handled limit"),
+    ]);
+    let t2 = h.send(&sid, "hit subagent max rounds", json!([])).await;
+    let fin2 = h.finished(&t2).await;
+    let del2 = &fin2["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(del2["status"], "error", "{del2}");
+    let out2 = del2["output"].as_str().unwrap();
+    assert!(out2.contains("Error [max_rounds]:") && out2.contains("Hint:") && out2.contains("partial summary after limit"), "{out2}");
+    assert_eq!(del2["agent_rounds"], 2, "{del2}");
+
+    // 4. Profile/prompts/subagent.md override wins cleanly.
+    let sub_override = h.paths.profile_dir().join("prompts/subagent.md");
+    std::fs::create_dir_all(sub_override.parent().unwrap()).unwrap();
+    std::fs::write(&sub_override, "You are a sub-agent with custom override rules.").unwrap();
+    h.mock.seen.lock().unwrap().clear();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "override check", "tools": [] }) },
+        Script::Text("override ok"),
+    ]);
+    let t3 = h.send(&sid, "override test", json!([])).await;
+    h.finished(&t3).await;
+    let sub_req3 = h.mock.seen.lock().unwrap().iter().find(|b| {
+        b["stream"] == true && b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
+    }).cloned().expect("override sub-agent request");
+    let sub_sys3 = sub_req3["messages"][0]["content"].as_str().unwrap();
+    assert!(sub_sys3.contains("custom override rules") && !sub_sys3.contains("paging sequentially"), "{sub_sys3}");
 }

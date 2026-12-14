@@ -56,6 +56,7 @@ export interface ToolCallWire {
   exit_code: number | null;
   artifacts_changed?: boolean;
   agent_id?: string;
+  agent_rounds?: number;
 }
 
 export interface RoundWire {

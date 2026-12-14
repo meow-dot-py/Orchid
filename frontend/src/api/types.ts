@@ -305,8 +305,9 @@ export interface ToolStep {
   };
   is_subprocess?: boolean;
   started_at?: number;
-  /** delegate calls: the sub-agent run (saved id, and live state while it runs). */
+  /** delegate calls: the sub-agent run (saved id, rounds, and live state while it runs). */
   agent_id?: string;
+  agent_rounds?: number;
   agent?: {
     id: string;
     model_id: string;
@@ -316,6 +317,8 @@ export interface ToolStep {
     status: string;
     text: string;
     finished?: boolean;
+    rounds_used?: number;
+    files_opened?: string[];
   };
 }
 

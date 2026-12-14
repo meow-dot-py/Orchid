@@ -479,3 +479,51 @@ async fn test_live_paths_roots_ignored_files_and_command_hints() {
     let err = run_read_file(&paths, &sid, "notes.txt", 1, 150).unwrap_err();
     assert!(err.contains("There is @/notes.txt in the linked folder"), "{err}");
 }
+
+
+#[tokio::test]
+async fn test_phase_7_12_run_command_typed_errors_and_fetch_arg_validation() {
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    paths.ensure_dirs().unwrap();
+    let sid = create_session(&paths, NewSession { title: Some("p712"), preset: "code", model_id: None, ctx: None }).unwrap().id;
+    let ctrl = ExecutionController::new();
+
+    // Non-zero exit keeps "Exit code:" prefix and tags [exit_code].
+    let fail = run_command_tool(&paths, &sid, "exit 3", &ctrl).await.unwrap();
+    assert_eq!(fail["exit_code"], 3);
+    assert_eq!(fail["timed_out"], false);
+    assert!(fail["output"].as_str().unwrap().starts_with("Exit code: 3 [exit_code]"), "{fail}");
+
+    // Timeout emits Error [timeout] + Hint and sets timed_out: true.
+    let mut cfg = orchid::profile::config::load_config(&paths).unwrap();
+    cfg.limits.run_command_timeout_s = 1;
+    orchid::profile::config::save_config(&paths, cfg).unwrap();
+    let slow = run_command_tool(&paths, &sid, "Start-Sleep -Seconds 5", &ctrl).await.unwrap();
+    assert_eq!(slow["timed_out"], true, "{slow}");
+    let sout = slow["output"].as_str().unwrap();
+    assert!(sout.starts_with("Error [timeout]:") && sout.contains("Hint:"), "{sout}");
+
+    // dispatch_tool validates negative offset and zero max_chars on fetch_url.
+    let bad_off = orchid::tools::dispatch_tool(
+        &paths,
+        &sid,
+        "fetch_url",
+        &serde_json::json!({ "url": "https://example.com", "offset": -5 }),
+        &ctrl,
+    )
+    .await;
+    assert_eq!(bad_off["error"], true);
+    assert!(bad_off["output"].as_str().unwrap().contains("Error [invalid_arg]:"), "{bad_off}");
+
+    let bad_max = orchid::tools::dispatch_tool(
+        &paths,
+        &sid,
+        "fetch_url",
+        &serde_json::json!({ "url": "https://example.com", "max_chars": 0 }),
+        &ctrl,
+    )
+    .await;
+    assert_eq!(bad_max["error"], true);
+    assert!(bad_max["output"].as_str().unwrap().contains("Error [invalid_arg]:"), "{bad_max}");
+}

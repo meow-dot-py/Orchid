@@ -1,5 +1,5 @@
 export type PermissionLevel = 'off' | 'ask' | 'auto';
-export type EffortLevel = 'Off' | 'Low' | 'Med' | 'High';
+export type EffortLevel = string;
 
 export interface AppConfig {
   offline: boolean;
@@ -24,6 +24,9 @@ export interface AppConfig {
   sessions_dir: string;
   think_animation: 'pulse' | 'spin';
   thinking_budget_field: string;
+  effort_fallback?: 'nearest' | 'default';
+  omit_max_tokens_when_auto?: boolean;
+  anthropic_default_max_output?: number;
   local_request_extra: Record<string, unknown>;
   reasoning_budget_message: string;
   tailscale_host: string;
@@ -47,6 +50,8 @@ export interface AgentGuards {
   ask_on_installs: boolean;
   /** Rewrite github.com /blob/ and /raw/ links to raw.githubusercontent.com (05-agent §9, §14). */
   fetch_github_raw: boolean;
+  /** Strip reasoning / think blocks from history sent back to models (05-agent §3, §14). */
+  strip_thinking_history: boolean;
 }
 
 /** Opt-in downloads (04-inference §2.5). */
@@ -118,10 +123,13 @@ export interface ModelProfile {
   /** `local` or a provider id (spec 04 §1). */
   provider?: string;
   remote_model?: string | null;
+  family?: string | null;
   type: 'dense' | 'moe';
   gguf_path: string;
   mmproj_path: string | null;
   default_ctx: number;
+  max_output?: number | null;
+  effort_levels?: string[] | null;
   default_cpu_moe: number | null;
   /** Pins -ngl; empty lets llama.cpp fit the model (04-inference §2.2). */
   gpu_layers?: number | null;
@@ -280,7 +288,7 @@ export interface SamplersConfig {
   top_k: number;
   presence_penalty: number;
   repeat_penalty: number;
-  max_tokens: number;
+  max_tokens?: number | null;
 }
 
 export interface ToolStep {
@@ -361,7 +369,7 @@ export interface ChatMessage {
   /** Prompt reading progress before the first token of the round. */
   reading?: { done: number; total: number } | null;
   /** The round's limits: denominators of the status line. */
-  round_limits?: { max_tokens: number; thinking_budget: number | null };
+  round_limits?: { max_tokens: number | null; thinking_budget: number | null };
 }
 
 export interface DisplayRound {
@@ -438,10 +446,17 @@ export interface HardwareInfo {
   gpus: GpuDeviceInfo[];
 }
 
+export interface FamilyEffort {
+  id: string;
+  match: string[];
+  effort_levels: string[];
+}
+
 export interface BootstrapPayload {
   preset_errors?: string[];
   config: AppConfig;
   models: ModelProfile[];
+  family_efforts?: FamilyEffort[];
   presets: PresetData[];
   commands: CommandData[];
   flavor: FlavorData;

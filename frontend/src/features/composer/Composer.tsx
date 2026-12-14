@@ -3,10 +3,12 @@ import { ArrowUp, ChevronUp, Paperclip, Shield, Square } from 'lucide-react';
 import { api } from '../../api/client';
 import { isOnThisPc, LocalExternalChip } from './ModelList';
 import type { VisionState } from '../../state/vision';
+import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
   CommandData,
   EffortLevel,
   EngineStatus,
+  FamilyEffort,
   MentionItem,
   ModelProfile,
   PermissionLevel,
@@ -37,6 +39,7 @@ interface ComposerProps {
   sessions: SessionSummary[];
   files: SessionFileInfo[];
   models: ModelProfile[];
+  familyEfforts: FamilyEffort[];
   presets: PresetData[];
   commands: CommandData[];
   engine: EngineStatus;
@@ -280,6 +283,7 @@ export function Composer(props: ComposerProps) {
 
   const netOn = props.permissions.web_search !== 'off' || props.permissions.fetch_url !== 'off';
   const activeModelObj = props.models.find((m) => m.id === props.draftModelId);
+  const effortLevels = effortLevelsForModel(activeModelObj, props.familyEfforts);
   const modelLabel = activeModelObj ? activeModelObj.label.split('(')[0].trim() : 'Select Model';
   const usedK = ((props.session?.used_tokens ?? 0) / 1000).toFixed(1) + 'K';
   // Context meter turns amber near the limit and red at it (checklist D6).
@@ -347,6 +351,7 @@ export function Composer(props: ComposerProps) {
         {popover === 'model' && (
           <ModelPopover
             models={props.models}
+            familyEfforts={props.familyEfforts}
             presets={props.presets}
             providerPresets={props.providerPresets}
             activeModelId={props.draftModelId}
@@ -663,10 +668,10 @@ export function Composer(props: ComposerProps) {
                   </span>
                 )}
                 <span className="font-medium text-obsidian-text/90 max-w-36 truncate">{modelLabel}</span>
-                {(!activeModelObj || activeModelObj.supports_thinking) && (
+                {effortLevels.length > 0 && (
                   <>
                     <span className="text-obsidian-muted/60 shrink-0">·</span>
-                    <span className="font-mono text-[11px] shrink-0">{props.effort}</span>
+                    <span className="font-mono text-[11px] shrink-0">{formatEffortLabel(props.effort)}</span>
                   </>
                 )}
                 <ChevronUp className="w-3.5 h-3.5 text-obsidian-muted shrink-0" />

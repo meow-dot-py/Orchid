@@ -7,7 +7,7 @@ import { api } from '../../api/client';
 import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
-type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'fetch_github_raw';
+type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'fetch_github_raw' | 'strip_thinking_history';
 
 interface NumberRow {
   field: string; // "limits.x" or "guards.x"
@@ -56,6 +56,12 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
         label: 'Clean up model output',
         on: 'Cuts chat-template text and fake next turns from answers, and refuses or cleans tool calls with format markup in them.',
         off: 'Off: answers keep template text, and a call with markup in its arguments runs as written.',
+      },
+      {
+        key: 'strip_thinking_history',
+        label: 'Strip thinking from chat history',
+        on: 'Never sends past reasoning or <think> blocks back to the model on later turns (signed Anthropic blocks stay intact).',
+        off: 'Off: keeps inline think tags and fallback-promoted reasoning in history as written.',
       },
     ],
     rows: [],

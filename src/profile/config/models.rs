@@ -1,6 +1,6 @@
 //! Model registry (models.json) and per-model sampler profiles.
 
-use crate::inference::generation::{DrySettings, LoopGuardCfg, PerEffort};
+use crate::inference::generation::{DrySettings, LoopGuardCfg, PerEffortMap};
 use crate::inference::Effort;
 use crate::profile::defaults::{field_defaults_value, section};
 use crate::platform::paths::{read_json_file, write_json_atomic, RuntimePaths};
@@ -152,6 +152,14 @@ pub struct ModelProfile {
     pub mmproj_path: Option<String>,
     #[serde(default = "default_ctx")]
     pub default_ctx: u32,
+    /// Max output tokens this model supports (detected from catalog when
+    /// reported, user-editable; `None` = Auto / omit where supported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
+    /// Ordered reasoning effort levels this model supports (`None` = inherit
+    /// family defaults; `Some([])` = hide effort control).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
     #[serde(default)]
     pub default_cpu_moe: Option<i32>,
     /// Pins `-ngl`; without it the engine fits the model to memory when it
@@ -187,11 +195,11 @@ pub struct ModelProfile {
     /// it are matched by file name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
-    /// Per-model overrides of the family's budgets and loop guard.
+    /// Optional per-model overrides keyed by effort level (missing = no limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budgets: Option<PerEffort>,
+    pub budgets: Option<PerEffortMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_budget: Option<PerEffort>,
+    pub thinking_budget: Option<PerEffortMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_guard: Option<LoopGuardCfg>,
 }
@@ -207,6 +215,8 @@ impl Default for ModelProfile {
             gguf_path: String::new(),
             mmproj_path: None,
             default_ctx: default_ctx(),
+            max_output: None,
+            effort_levels: None,
             default_cpu_moe: None,
             gpu_layers: None,
             vision: None,
@@ -266,11 +276,12 @@ pub fn get_model_by_id(paths: &RuntimePaths, model_id: &str) -> io::Result<Optio
     Ok(reg.models.into_iter().find(|m| m.id == model_id))
 }
 
-pub fn default_samplers_for_model(model: Option<&ModelProfile>, effort: Effort) -> SamplerProfile {
+pub fn default_samplers_for_model(model: Option<&ModelProfile>, effort: impl AsRef<str>) -> SamplerProfile {
     let Some(m) = model else {
         return SamplerProfile::default();
     };
-    let use_instruct = !m.supports_thinking || effort == Effort::Off;
+    let eff = Effort::new(effort.as_ref());
+    let use_instruct = !m.supports_thinking || eff.is_off();
     let chosen = if use_instruct {
         m.samplers_instruct
             .as_ref()

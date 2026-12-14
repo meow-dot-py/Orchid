@@ -26,6 +26,10 @@ use std::collections::HashMap;
 /// it (`strip_private`).
 pub const SIGNED_THINKING: &str = "_signed_thinking";
 
+/// Top-level private wire key indicating whether thinking is enabled on this
+/// request. Stripped by `strip_private` before sending to non-Anthropic APIs.
+pub const THINKING_ENABLED: &str = "_thinking_enabled";
+
 /// The shipped `anthropic` preset (request extras and headers).
 fn preset() -> Value {
     crate::inference::providers::presets()["presets"]
@@ -41,6 +45,9 @@ pub fn preset_headers() -> Map<String, Value> {
 
 /// Remove Orchid-only keys before a request goes to any other provider.
 pub fn strip_private(payload: &mut Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove(THINKING_ENABLED);
+    }
     if let Some(msgs) = payload["messages"].as_array_mut() {
         for m in msgs {
             if let Some(o) = m.as_object_mut() {
@@ -125,7 +132,12 @@ pub fn to_request(payload: &Value) -> Value {
     let stream = payload["stream"].as_bool().unwrap_or(false);
     let mut body = Map::new();
     body.insert("model".into(), payload["model"].clone());
-    body.insert("max_tokens".into(), payload["max_tokens"].clone());
+    // Anthropic Messages API always requires a positive integer `max_tokens`.
+    let max_tokens = payload["max_tokens"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .unwrap_or(16384);
+    body.insert("max_tokens".into(), json!(max_tokens));
     if !system.is_empty() {
         body.insert("system".into(), json!([{ "type": "text", "text": system.join("\n\n") }]));
     }
@@ -149,16 +161,28 @@ pub fn to_request(payload: &Value) -> Value {
             .collect();
         body.insert("tools".into(), Value::Array(defs));
     }
-    if let Some(effort) = payload["reasoning_effort"].as_str() {
-        let e = if effort == "none" { "low" } else { effort };
-        body.insert("output_config".into(), json!({ "effort": e }));
+    let thinking_off = payload[THINKING_ENABLED].as_bool() == Some(false)
+        || matches!(payload["reasoning_effort"].as_str(), Some("off" | "none"));
+    if !thinking_off {
+        if let Some(effort) = payload["reasoning_effort"].as_str() {
+            let mapped = match effort {
+                "med" => "medium",
+                "xhigh" => "max",
+                other => other,
+            };
+            body.insert("output_config".into(), json!({ "effort": mapped }));
+        }
     }
     if stream {
         body.insert("stream".into(), json!(true));
     }
     // Thinking (adaptive, summarized, drop-on-mismatch) and caching: data.
+    // When thinking is off, omit only `thinking` while keeping `cache_control`.
     if let Some(extra) = preset()["request"].as_object() {
         for (k, v) in extra {
+            if thinking_off && k == "thinking" {
+                continue;
+            }
             body.insert(k.clone(), v.clone());
         }
     }

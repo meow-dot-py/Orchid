@@ -28,6 +28,9 @@ pub struct Guards {
     pub repeat_call_block: bool,
     /// Cut template leaks and fake turns; refuse or clean garbled calls.
     pub output_cleanup: bool,
+    /// Exclude promoted thinking rounds and strip stray `<think>` blocks from
+    /// replayed assistant history (05-agent §3, §14, decision 0042).
+    pub strip_thinking_history: bool,
     /// A call flagged as installing or downloading asks even on `auto`
     /// (05-agent §5, decision 0038).
     pub ask_on_installs: bool,
@@ -235,6 +238,15 @@ pub struct AppConfig {
     pub auto_load_on_startup: bool,
     pub about_me_default: bool,
     pub think_animation: String,
+    /// Fallback when a session's effort level is not in a model's supported
+    /// list: `"nearest"` (relative rank) or `"default"` (04-inference §4).
+    pub effort_fallback: String,
+    /// When `max_tokens` is Auto and `model.max_output` is unset, omit
+    /// `max_tokens` on cloud OpenAI-compatible requests (04-inference §4).
+    pub omit_max_tokens_when_auto: bool,
+    /// Fallback `max_tokens` for Anthropic Messages API when `model.max_output`
+    /// is unset (Anthropic requires a positive integer).
+    pub anthropic_default_max_output: u32,
     /// Request field that carries the thinking budget to the local engine
     /// (llama.cpp: `thinking_budget_tokens`). Empty = Orchid enforces it alone.
     pub thinking_budget_field: String,
@@ -302,6 +314,12 @@ impl AppConfig {
     fn normalize(&mut self) {
         if self.think_animation != "pulse" && self.think_animation != "spin" {
             self.think_animation = "pulse".to_string();
+        }
+        if self.effort_fallback != "nearest" && self.effort_fallback != "default" {
+            self.effort_fallback = "nearest".to_string();
+        }
+        if self.anthropic_default_max_output == 0 {
+            self.anthropic_default_max_output = 16384;
         }
     }
 }

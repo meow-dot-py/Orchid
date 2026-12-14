@@ -44,8 +44,9 @@ async fn models(headers: HeaderMap) -> Response {
         return r;
     }
     Json(json!({ "data": [
-        { "id": "models/gemini-x", "context_length": 1048576, "architecture": { "input_modalities": ["text", "image"] } },
-        { "id": "gemini-y", "architecture": { "input_modalities": ["text"] } }
+        { "id": "models/gemini-x", "context_length": 1048576, "max_output_tokens": 65536, "architecture": { "input_modalities": ["text", "image"] }, "supports_thinking": true, "supported_effort_levels": ["off", "low", "med", "high"] },
+        { "id": "gemini-y", "architecture": { "input_modalities": ["text"] } },
+        { "id": "nvidia-vlm", "context_window": 262144, "model_type": "vlm", "supports_thinking": true }
     ] })).into_response()
 }
 
@@ -199,20 +200,38 @@ async fn test_cloud_provider_flow() {
 
     // Models: fetched ids (prefix stripped), then added by hand with dedupe.
     let (_, v) = h.post("/providers/gem/models/fetch", json!({})).await;
-    assert_eq!(v["models"], json!(["gemini-x", "gemini-y"]));
-    assert_eq!(v["contexts"], json!({ "gemini-x": 1048576 }), "reported context sizes come along");
-    // Image input, when the provider reports it (04-inference §2.4).
-    assert_eq!(v["vision"], json!({ "gemini-x": true, "gemini-y": false }));
-    let (contexts, vision) = (v["contexts"].clone(), v["vision"].clone());
-    let (_, v) = h.post("/providers/gem/models", json!({ "remote_models": ["gemini-x", "gemini-x", " "], "contexts": contexts, "vision": vision })).await;
+    assert_eq!(v["models"], json!(["gemini-x", "gemini-y", "nvidia-vlm"]));
+    assert_eq!(v["contexts"], json!({ "gemini-x": 1048576, "nvidia-vlm": 262144 }), "reported context sizes come along");
+    assert_eq!(v["max_outputs"], json!({ "gemini-x": 65536 }));
+    // Image input, when the provider reports it (04-inference §2.4) or model_type == "vlm".
+    assert_eq!(v["vision"], json!({ "gemini-x": true, "gemini-y": false, "nvidia-vlm": true }));
+    assert_eq!(v["thinking"], json!({ "gemini-x": true, "nvidia-vlm": true }));
+    assert_eq!(v["effort_levels"], json!({ "gemini-x": ["off", "low", "med", "high"] }));
+    let (contexts, max_outputs, vision, thinking, effort_levels) = (
+        v["contexts"].clone(),
+        v["max_outputs"].clone(),
+        v["vision"].clone(),
+        v["thinking"].clone(),
+        v["effort_levels"].clone(),
+    );
+    let (_, v) = h.post("/providers/gem/models", json!({
+        "remote_models": ["gemini-x", "gemini-x", " "],
+        "contexts": contexts,
+        "max_outputs": max_outputs,
+        "vision": vision,
+        "thinking": thinking,
+        "effort_levels": effort_levels,
+    })).await;
     assert_eq!(v["added"], json!(["gem-gemini-x"]));
     let added = v["models"].as_array().unwrap().iter().find(|m| m["id"] == "gem-gemini-x").unwrap().clone();
     assert_eq!(added["default_ctx"], 1048576);
+    assert_eq!(added["max_output"], 65536);
     assert_eq!(added["vision"], true);
+    assert_eq!(added["effort_levels"], json!(["off", "low", "med", "high"]));
 
     // A cloud session asks for confirmation first, then never touches the
     // local engine.
-    let (_, v) = h.post("/sessions", json!({ "model_id": "gem-gemini-x" })).await;
+    let (_, v) = h.post("/sessions", json!({ "model_id": "gem-gemini-x", "ctx": 1048576 })).await;
     let sid = v["session"]["id"].as_str().unwrap().to_string();
     assert_eq!(v["session"]["model"]["provider"], "gem");
     let (_, list) = h.send(reqwest::Method::GET, "/sessions", json!(null)).await;
@@ -233,9 +252,10 @@ async fn test_cloud_provider_flow() {
     let (auth, body) = h.cloud.seen.lock().unwrap()[0].clone();
     assert_eq!(auth, "Bearer good");
     assert_eq!(body["model"], "gemini-x", "the provider's own model name");
-    for local_only in ["dry_multiplier", "top_k", "min_p", "thinking_budget_tokens", "return_progress", "chat_template_kwargs"] {
-        assert!(body.get(local_only).is_none(), "{local_only} is llama.cpp-only: {body}");
+    for local_only in ["dry_multiplier", "top_k", "min_p", "thinking_budget_tokens", "return_progress", "chat_template_kwargs", "_thinking_enabled"] {
+        assert!(body.get(local_only).is_none(), "{local_only} must not be sent to non-Anthropic cloud: {body}");
     }
+    assert_eq!(body["max_tokens"], 65536, "reported max_output applies when present");
     // A thinking model's effort goes as the standard field (med → "medium").
     let added_model = h.send(reqwest::Method::GET, "/models", json!(null)).await.1["models"].as_array().unwrap().iter().find(|m| m["id"] == "gem-gemini-x").cloned().unwrap();
     if added_model["supports_thinking"] == true {
@@ -318,7 +338,12 @@ async fn test_provider_on_this_pc() {
     let fin = h.turn(&sid).await;
     assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
     // (pc_chat answers 400 when a key is sent, so "done" also proves none was.)
-    assert!(!h.cloud.seen.lock().unwrap().is_empty());
+    let seen = h.cloud.seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    let pc_body = &seen[0].1;
+    assert!(pc_body.get("max_tokens").is_none(), "Auto max_tokens omitted when model has no max_output: {pc_body}");
+    assert!(pc_body.get("_thinking_enabled").is_none(), "private marker stripped on non-Anthropic providers: {pc_body}");
+    drop(seen);
 
     // Unmarked, the same address is treated as a cloud provider again.
     let (st, _) = h.put("/providers", json!({ "providers": [{ "id": "pc", "kind": "openai", "label": "PC Box", "base_url": pc_base }] })).await;

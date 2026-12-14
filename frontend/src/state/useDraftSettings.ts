@@ -4,19 +4,21 @@ import type {
   AppConfig,
   BootstrapPayload,
   EffortLevel,
+  FamilyEffort,
   ModelProfile,
   PermissionLevel,
   PresetData,
   SamplersConfig,
   SessionDetail,
 } from '../api/types';
-import { capEffort, resolveModelSamplers, UNSET_SAMPLERS } from './drafts';
+import { effortLevelsForModel, resolveEffortForModel, resolveModelSamplers, UNSET_SAMPLERS } from './drafts';
 
 type Patch = (patch: Partial<SessionDetail>) => Promise<void>;
 
 interface Deps {
   config: AppConfig | null;
   models: ModelProfile[];
+  familyEfforts: FamilyEffort[];
   presets: PresetData[];
   fallbackSamplers: SamplersConfig;
   activeSession: SessionDetail | null;
@@ -33,6 +35,7 @@ interface Deps {
 export function useDraftSettings({
   config,
   models,
+  familyEfforts,
   presets,
   fallbackSamplers,
   activeSession,
@@ -41,7 +44,7 @@ export function useDraftSettings({
 }: Deps) {
   const [modelId, setModelId] = useState('');
   const [ctx, setCtx] = useState(0);
-  const [effort, setEffort] = useState<EffortLevel>('Med');
+  const [effort, setEffort] = useState<EffortLevel>('med');
   const [preset, setPreset] = useState('');
   const [samplers, setSamplers] = useState<SamplersConfig>(UNSET_SAMPLERS);
   const [customSamplers, setCustomSamplers] = useState(false);
@@ -53,35 +56,37 @@ export function useDraftSettings({
   const initFromBootstrap = useCallback((data: BootstrapPayload) => {
     const defId = data.config.default_model_id || data.models[0]?.id || '';
     const defModel = data.models.find((m) => m.id === defId);
+    const levels = effortLevelsForModel(defModel, data.family_efforts || []);
+    const eff = resolveEffortForModel('med', levels, data.config.effort_fallback || 'nearest');
     setModelId(defId);
+    setEffort(eff);
     setPreset(data.config.session_defaults.preset);
     setPermissions({ ...data.config.permission_defaults });
     setCtx(defModel ? defModel.default_ctx : data.config.session_defaults.ctx);
-    setSamplers(resolveModelSamplers(defModel, 'Med', data.fallback_samplers));
+    setSamplers(resolveModelSamplers(defModel, eff, data.fallback_samplers));
   }, []);
 
   const syncFromSession = useCallback(
     (s: SessionDetail) => {
       const d = config?.session_defaults;
+      const m = models.find((x) => x.id === s.model_id);
+      const levels = effortLevelsForModel(m, familyEfforts);
+      const eff = resolveEffortForModel(s.effort || 'med', levels, config?.effort_fallback || 'nearest');
       setModelId(s.model_id || '');
       setCtx(s.ctx || d?.ctx || 0);
-      setEffort(capEffort(s.effort || 'med'));
+      setEffort(eff);
       setPreset(s.preset || d?.preset || '');
       setSamplers(
         s.custom_samplers
           ? s.samplers
-          : resolveModelSamplers(
-              models.find((m) => m.id === s.model_id),
-              capEffort(s.effort || 'med'),
-              fallbackSamplers
-            )
+          : resolveModelSamplers(m, eff, fallbackSamplers)
       );
       setCustomSamplers(s.custom_samplers);
       setPlanMode(s.plan_mode);
       setVisionMode(s.vision);
       setPermissions(s.permissions);
     },
-    [config, models, fallbackSamplers]
+    [config, models, familyEfforts, fallbackSamplers]
   );
 
   /** Create a session carrying every composer setting in one call. No title:
@@ -92,7 +97,7 @@ export function useDraftSettings({
       model_id: modelId,
       ctx,
       settings: {
-        effort: effort.toLowerCase(),
+        effort: effort.trim().toLowerCase(),
         vision: visionMode,
         plan_mode: planMode,
         samplers,
@@ -110,13 +115,17 @@ export function useDraftSettings({
   const selectModel = async (id: string) => {
     setModelId(id);
     const m = models.find((x) => x.id === id);
-    const nextSamplers = resolveModelSamplers(m, effort, fallbackSamplers);
+    const levels = effortLevelsForModel(m, familyEfforts);
+    const nextEffort = resolveEffortForModel(effort, levels, config?.effort_fallback || 'nearest');
+    setEffort(nextEffort);
+    const nextSamplers = resolveModelSamplers(m, nextEffort, fallbackSamplers);
     setSamplers(nextSamplers);
     setCustomSamplers(false);
     if (m) setCtx(m.default_ctx);
     if (activeSession) {
       await patchActive({
         model_id: id,
+        effort: nextEffort,
         samplers: nextSamplers,
         custom_samplers: false,
         ...(m ? { ctx: m.default_ctx } : {}),
@@ -130,16 +139,17 @@ export function useDraftSettings({
   };
 
   const changeEffort = async (eff: EffortLevel) => {
-    setEffort(eff);
+    const norm = eff.trim().toLowerCase();
+    setEffort(norm);
     const m = models.find((x) => x.id === modelId);
     if (!customSamplers) {
-      const nextSamplers = resolveModelSamplers(m, eff, fallbackSamplers);
+      const nextSamplers = resolveModelSamplers(m, norm, fallbackSamplers);
       setSamplers(nextSamplers);
       if (activeSession) {
-        await patchActive({ effort: eff.toLowerCase(), samplers: nextSamplers });
+        await patchActive({ effort: norm, samplers: nextSamplers });
       }
     } else if (activeSession) {
-      await patchActive({ effort: eff.toLowerCase() });
+      await patchActive({ effort: norm });
     }
   };
 

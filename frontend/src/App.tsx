@@ -7,6 +7,7 @@ import type {
   AppConfig,
   CommandData,
   EngineStatus,
+  FamilyEffort,
   FlavorData,
   MentionItem,
   ModelProfile,
@@ -60,6 +61,7 @@ export default function App() {
 
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [models, setModels] = useState<ModelProfile[]>([]);
+  const [familyEfforts, setFamilyEfforts] = useState<FamilyEffort[]>([]);
   // Downloads saved by an earlier run (paused ones resume from Settings).
   useEffect(() => {
     void refreshDownloads();
@@ -106,6 +108,7 @@ export default function App() {
   const drafts = useDraftSettings({
     config,
     models,
+    familyEfforts,
     presets,
     fallbackSamplers,
     activeSession,
@@ -174,6 +177,7 @@ export default function App() {
       .then((data) => {
         setConfig(data.config);
         setModels(data.models);
+        setFamilyEfforts(data.family_efforts || []);
         setProviders(data.providers || []);
         setProviderPresets(data.provider_presets || []);
         setEdition(data.edition);
@@ -678,6 +682,7 @@ export default function App() {
             sessions={sessions}
             files={sessionFiles}
             models={models}
+            familyEfforts={familyEfforts}
             presets={presets}
             commands={commands}
             engine={engine}
@@ -811,6 +816,7 @@ export default function App() {
           initialTab={settingsTab}
           config={config}
           models={models}
+          familyEfforts={familyEfforts}
           providers={providers}
           providerPresets={providerPresets}
           activeSessionId={activeSession?.id ?? null}

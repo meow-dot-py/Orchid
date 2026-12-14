@@ -27,11 +27,92 @@ fn format_wire_timestamp_with_offset(rfc3339: &str, offset: chrono::FixedOffset)
     Some(dt.with_timezone(&offset).format("[%a %Y-%m-%d %H:%M %:z]").to_string())
 }
 
+/// Options controlling think-history hygiene when rebuilding wire history
+/// (05-agent §3, decision 0042).
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryOpts {
+    pub strip_thinking: bool,
+    pub think_open: String,
+    pub think_close: String,
+}
+
+impl Default for HistoryOpts {
+    fn default() -> Self {
+        Self {
+            strip_thinking: true,
+            think_open: "<think>".to_string(),
+            think_close: "</think>".to_string(),
+        }
+    }
+}
+
+/// Remove `<think>...</think>` and family `think_open..think_close` blocks
+/// (plus unclosed trailing open tags and stray closing tags) from assistant
+/// text before replaying it on the wire. Uses ASCII-only case folding so
+/// byte indices are always valid UTF-8 boundaries even with multi-byte chars.
+pub(crate) fn sanitize_thinking_text(text: &str, think_open: &str, think_close: &str) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let custom_o = think_open.trim();
+    let custom_c = think_close.trim();
+    if !custom_o.is_empty() && !custom_c.is_empty() {
+        pairs.push((custom_o.to_ascii_lowercase(), custom_c.to_ascii_lowercase()));
+    }
+    if !pairs.iter().any(|(o, c)| o == "<think>" && c == "</think>") {
+        pairs.push(("<think>".to_string(), "</think>".to_string()));
+    }
+    let mut cur = text.to_string();
+    for (open_low, close_low) in &pairs {
+        cur = strip_tag_pair(&cur, open_low, close_low);
+    }
+    cur.trim().to_string()
+}
+
+fn strip_tag_pair(input: &str, open_low: &str, close_low: &str) -> String {
+    if open_low.is_empty() || close_low.is_empty() {
+        return input.to_string();
+    }
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        if let Some(rel_o) = lower[pos..].find(open_low) {
+            let o_start = pos + rel_o;
+            out.push_str(&input[pos..o_start]);
+            let after_open = o_start + open_low.len();
+            if let Some(rel_c) = lower[after_open..].find(close_low) {
+                pos = after_open + rel_c + close_low.len();
+            } else {
+                // Unclosed trailing `<think>...`: drop to end of string.
+                pos = input.len();
+            }
+        } else {
+            out.push_str(&input[pos..]);
+            break;
+        }
+    }
+    // Strip any stray closing tags left over outside paired blocks.
+    let lower2 = out.to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(out.len());
+    let mut p2 = 0usize;
+    while p2 < out.len() {
+        if let Some(rel_c) = lower2[p2..].find(close_low) {
+            let c_start = p2 + rel_c;
+            cleaned.push_str(&out[p2..c_start]);
+            p2 = c_start + close_low.len();
+        } else {
+            cleaned.push_str(&out[p2..]);
+            break;
+        }
+    }
+    cleaned
+}
+
 pub(crate) fn history_to_wire(
     paths: &RuntimePaths,
     session: &SessionMeta,
     records: &[MessageRecord],
     vision: crate::inference::vision::Vision,
+    opts: &HistoryOpts,
 ) -> Vec<Value> {
     let mut wire = vec![json!({
         "role": "system",
@@ -96,15 +177,25 @@ pub(crate) fn history_to_wire(
                 let last = a.rounds.len().saturating_sub(1);
                 for (ri, round) in a.rounds.iter().enumerate() {
                     signed.extend(round.signed_thinking.iter().cloned());
+                    let clean_content = if opts.strip_thinking
+                        && round.promoted_thinking
+                        && round.tool_calls.is_empty()
+                    {
+                        String::new()
+                    } else if opts.strip_thinking {
+                        sanitize_thinking_text(&round.content, &opts.think_open, &opts.think_close)
+                    } else {
+                        round.content.clone()
+                    };
                     if round.tool_calls.is_empty() {
                         if ri < last {
-                            if !round.content.trim().is_empty() {
-                                carry.push_str(round.content.trim());
+                            if !clean_content.trim().is_empty() {
+                                carry.push_str(clean_content.trim());
                                 carry.push_str("\n\n");
                             }
                             continue;
                         }
-                        let text = format!("{carry}{}", round.content);
+                        let text = format!("{carry}{clean_content}");
                         carry.clear();
                         if !text.trim().is_empty() {
                             let mut m = json!({ "role": "assistant", "content": text });
@@ -131,7 +222,7 @@ pub(crate) fn history_to_wire(
                         .collect();
                     let mut m = json!({
                         "role": "assistant",
-                        "content": format!("{}{}", std::mem::take(&mut carry), round.content),
+                        "content": format!("{}{}", std::mem::take(&mut carry), clean_content),
                         "tool_calls": calls,
                     });
                     if !signed.is_empty() {
@@ -301,7 +392,7 @@ mod tests {
             text: "check the note".into(),
             mentions: vec!["note.txt".into()],
         })];
-        let wire = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false });
+        let wire = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false }, &HistoryOpts::default());
         let body = wire[1]["content"].as_str().unwrap();
         assert!(body.starts_with(&format!("{stamp1}\n<attached_file")), "{body}");
         assert!(body.contains("check the note"), "{body}");
@@ -314,7 +405,7 @@ mod tests {
             text: "describe this".into(),
             mentions: vec!["pic.png".into()],
         })];
-        let wire_img = history_to_wire(&paths, &meta, &img_records, Vision { can_see: true, on: true });
+        let wire_img = history_to_wire(&paths, &meta, &img_records, Vision { can_see: true, on: true }, &HistoryOpts::default());
         let parts = wire_img[1]["content"].as_array().unwrap();
         let first_text = parts[0]["text"].as_str().unwrap();
         assert!(first_text.starts_with(&format!("{stamp1}\ndescribe this")), "{first_text}");
@@ -337,7 +428,7 @@ mod tests {
                 mentions: vec![],
             }),
         ];
-        let wire_merged = history_to_wire(&paths, &meta, &merged_records, Vision { can_see: false, on: false });
+        let wire_merged = history_to_wire(&paths, &meta, &merged_records, Vision { can_see: false, on: false }, &HistoryOpts::default());
         assert_eq!(wire_merged.len(), 2);
         assert_eq!(
             wire_merged[1]["content"].as_str().unwrap(),
@@ -351,7 +442,79 @@ mod tests {
             text: "plain text".into(),
             mentions: vec![],
         })];
-        let wire_bad = history_to_wire(&paths, &meta, &bad_records, Vision { can_see: false, on: false });
+        let wire_bad = history_to_wire(&paths, &meta, &bad_records, Vision { can_see: false, on: false }, &HistoryOpts::default());
         assert_eq!(wire_bad[1]["content"].as_str().unwrap(), "plain text");
+    }
+
+    #[test]
+    fn sanitize_thinking_and_promoted_rounds_hygiene() {
+        use crate::library::schema::ModelRef;
+        use crate::library::{AssistantMessage, Round, StopReason};
+
+        // Multi-byte Unicode (Turkish İ U+0130 expands under Unicode to_lowercase), paired, unclosed, stray.
+        let tricky = "İstanbul <THINK>secret\nmultiline</think> answer </think> <think>unclosed tail";
+        assert_eq!(sanitize_thinking_text(tricky, "<think>\n", "\n</think>\n\n"), "İstanbul  answer");
+        let custom = "before [THOUGHT]internal[/THOUGHT] after";
+        assert_eq!(sanitize_thinking_text(custom, "[THOUGHT]", "[/THOUGHT]"), "before  after");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = RuntimePaths::for_test(tmp.path(), false);
+        paths.ensure_dirs().unwrap();
+        let cfg = crate::profile::config::load_config(&paths).unwrap();
+        let meta = create_session(
+            &paths,
+            NewSession { title: Some("hygiene"), preset: &cfg.session_defaults.preset, model_id: None, ctx: None },
+        )
+        .unwrap();
+
+        let mk_asst = |id: &str, rounds: Vec<Round>| {
+            MessageRecord::Assistant(AssistantMessage {
+                id: id.into(),
+                at: "2026-12-14T18:00:00Z".into(),
+                turn_id: "t1".into(),
+                model: ModelRef { provider: "local".into(), model_id: "m".into() },
+                rounds,
+                stop_reason: StopReason::Done,
+                error: None,
+                error_code: None,
+                telemetry: json!({}),
+                migrated: false,
+                continues: None,
+            })
+        };
+
+        // Round 0 carry + Round 1 promoted_thinking: carry + signed_thinking must survive while promoted thinking is omitted.
+        let records = vec![
+            MessageRecord::User(UserMessage { id: "u1".into(), at: "2026-12-14T18:00:00Z".into(), text: "q1".into(), mentions: vec![] }),
+            mk_asst(
+                "a1",
+                vec![
+                    Round {
+                        content: "kept carry <think>drop me</think>".into(),
+                        signed_thinking: vec![json!({"type": "thinking", "thinking": "sig", "signature": "abc"})],
+                        ..Round::default()
+                    },
+                    Round {
+                        content: "promoted reasoning text".into(),
+                        promoted_thinking: true,
+                        ..Round::default()
+                    },
+                ],
+            ),
+            MessageRecord::User(UserMessage { id: "u2".into(), at: "2026-12-14T18:01:00Z".into(), text: "q2".into(), mentions: vec![] }),
+        ];
+
+        let wire_on = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false }, &HistoryOpts::default());
+        assert_eq!(wire_on[2]["role"], "assistant");
+        let a_text = wire_on[2]["content"].as_str().unwrap();
+        assert!(a_text.contains("kept carry"), "{a_text}");
+        assert!(!a_text.contains("drop me") && !a_text.contains("promoted reasoning"), "{a_text}");
+        assert_eq!(wire_on[2][SIGNED_THINKING].as_array().unwrap().len(), 1);
+
+        // With strip_thinking = false, promoted text and raw <think> tags stay intact.
+        let off_opts = HistoryOpts { strip_thinking: false, ..HistoryOpts::default() };
+        let wire_off = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false }, &off_opts);
+        let a_text_off = wire_off[2]["content"].as_str().unwrap();
+        assert!(a_text_off.contains("drop me") && a_text_off.contains("promoted reasoning"), "{a_text_off}");
     }
 }

@@ -1,5 +1,5 @@
 {
-  "_comment": "Model-family knowledge as data (spec 04-inference §3.1). The scanner picks the first family whose `match` substring appears in the lowercased GGUF file name; the last family has an empty `match` and catches everything else. `effort_wire` is merged into each chat request as-is. Add a family here instead of adding code. The generic family also holds the generation defaults every family inherits unless it sets its own: `budgets` (max_tokens per effort), `thinking_budget` (thinking tokens per effort), `loop_guard`, `dry`, and the `think_open`/`think_close` markers.",
+  "_comment": "Model-family knowledge as data (spec 04-inference §3.1, decision 0042). The scanner picks the first family whose `match` substring appears in the lowercased model id, remote_model, or GGUF file name; the last family has an empty `match` and catches everything else. `effort_levels` lists the ordered UI/API levels; `effort_wire` maps each level to a JSON object merged into the request (cloud endpoints send standard fields like `reasoning_effort`, local llama-server receives all fields). Add a family here instead of adding code. The generic family holds the generation defaults every family inherits unless it sets its own.",
   "moe_match": [
     "a3b",
     "-moe",
@@ -51,6 +51,7 @@
           "repeat_penalty": 1.0
         }
       },
+      "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
         "off": {
           "chat_template_kwargs": {
@@ -107,6 +108,7 @@
           "repeat_penalty": 1.0
         }
       },
+      "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
         "off": {
           "chat_template_kwargs": {
@@ -168,26 +170,91 @@
           "repeat_penalty": 1.0
         }
       },
+      "effort_levels": ["none", "minimal", "low", "medium", "high", "xhigh"],
       "effort_wire": {
-        "off": {
+        "none": {
+          "reasoning_effort": "none",
           "chat_template_kwargs": {
             "reasoning_effort": "none"
           }
         },
+        "minimal": {
+          "reasoning_effort": "minimal",
+          "chat_template_kwargs": {
+            "reasoning_effort": "minimal"
+          }
+        },
         "low": {
+          "reasoning_effort": "low",
           "chat_template_kwargs": {
             "reasoning_effort": "low"
           }
         },
-        "med": {
+        "medium": {
+          "reasoning_effort": "medium",
           "chat_template_kwargs": {
             "reasoning_effort": "medium"
           }
         },
         "high": {
+          "reasoning_effort": "high",
           "chat_template_kwargs": {
             "reasoning_effort": "high"
           }
+        },
+        "xhigh": {
+          "reasoning_effort": "xhigh",
+          "chat_template_kwargs": {
+            "reasoning_effort": "xhigh"
+          }
+        }
+      }
+    },
+    {
+      "id": "kimi",
+      "match": [
+        "kimi"
+      ],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "high", "max"],
+      "effort_wire": {
+        "low": {
+          "reasoning_effort": "low"
+        },
+        "high": {
+          "reasoning_effort": "high"
+        },
+        "max": {
+          "reasoning_effort": "max"
+        }
+      }
+    },
+    {
+      "id": "claude",
+      "match": [
+        "claude"
+      ],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["off", "low", "medium", "high", "max"],
+      "effort_wire": {
+        "off": {},
+        "low": {
+          "reasoning_effort": "low"
+        },
+        "medium": {
+          "reasoning_effort": "medium"
+        },
+        "high": {
+          "reasoning_effort": "high"
+        },
+        "max": {
+          "reasoning_effort": "max"
         }
       }
     },
@@ -198,6 +265,7 @@
       "cache_reuse": 256,
       "extra_args": [],
       "generation": null,
+      "effort_levels": ["off", "low", "med", "high"],
       "effort_wire": {
         "off": {
           "chat_template_kwargs": {
@@ -223,17 +291,13 @@
           "reasoning_effort": "high"
         }
       },
-      "budgets": {
-        "off": 4096,
-        "low": 8192,
-        "med": 16384,
-        "high": 32768
-      },
       "thinking_budget": {
         "off": 0,
+        "minimal": 256,
         "low": 512,
         "med": 2048,
-        "high": 8192
+        "high": 8192,
+        "xhigh": 16384
       },
       "loop_guard": {
         "span_chars": 96,

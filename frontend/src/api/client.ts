@@ -145,11 +145,35 @@ export const api = {
     ),
   detectLocalServers: () => req<{ servers: LocalServer[] }>('/api/providers/detect', post()),
   fetchProviderModels: (id: string) =>
-    req<{ models: string[]; contexts?: Record<string, number>; vision?: Record<string, boolean> }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
-  addProviderModels: (id: string, remoteModels: string[], contexts?: Record<string, number>, vision?: Record<string, boolean>) =>
+    req<{
+      models: string[];
+      contexts?: Record<string, number>;
+      max_outputs?: Record<string, number>;
+      vision?: Record<string, boolean>;
+      thinking?: Record<string, boolean>;
+      effort_levels?: Record<string, string[]>;
+    }>(`/api/providers/${encodeURIComponent(id)}/models/fetch`, post()),
+  addProviderModels: (
+    id: string,
+    remoteModels: string[],
+    opts?: {
+      contexts?: Record<string, number>;
+      max_outputs?: Record<string, number>;
+      vision?: Record<string, boolean>;
+      thinking?: Record<string, boolean>;
+      effort_levels?: Record<string, string[]>;
+    }
+  ) =>
     req<{ models: ModelProfile[]; added: string[] }>(
       `/api/providers/${encodeURIComponent(id)}/models`,
-      post({ remote_models: remoteModels, contexts, vision })
+      post({
+        remote_models: remoteModels,
+        contexts: opts?.contexts,
+        max_outputs: opts?.max_outputs,
+        vision: opts?.vision,
+        thinking: opts?.thinking,
+        effort_levels: opts?.effort_levels,
+      })
     ),
   modelsFit: () => req<FitReport>('/api/models/fit'),
   // Opt-in downloads (04-inference §2.5).

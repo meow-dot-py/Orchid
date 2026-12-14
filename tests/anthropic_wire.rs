@@ -1,6 +1,6 @@
 //! The Anthropic Messages translation (04-inference §1.2, Phase 7.7): edge
 //! cases the end-to-end test in api_v2 doesn't reach.
-use orchid::inference::anthropic::{response_text, to_request, StreamTranslator, SIGNED_THINKING};
+use orchid::inference::anthropic::{response_text, strip_private, to_request, StreamTranslator, SIGNED_THINKING, THINKING_ENABLED};
 use serde_json::json;
 
 #[test]
@@ -30,7 +30,8 @@ fn request_shapes_tool_results_images_prefill_and_effort() {
     for gone in ["temperature", "top_p", "presence_penalty", "reasoning_effort"] {
         assert!(b.get(gone).is_none(), "{gone}: {b}");
     }
-    assert_eq!(b["output_config"]["effort"], "low", "none maps to low");
+    assert!(b.get("thinking").is_none(), "reasoning_effort: none disables thinking on Anthropic: {b}");
+    assert!(b.get("output_config").is_none(), "reasoning_effort: none omits output_config on Anthropic: {b}");
     assert_eq!(b["system"][0]["text"], "You are Orchid.");
     let msgs = b["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 3, "user, assistant, user (prefill dropped): {msgs:?}");
@@ -66,4 +67,46 @@ fn stream_translation_stops_and_errors() {
     assert_eq!(e.code, "quota");
 
     assert_eq!(response_text(&json!({ "content": [ { "type": "thinking", "thinking": "x" }, { "type": "text", "text": "Hi" } ] })), "Hi");
+}
+
+#[test]
+fn thinking_off_skips_thinking_and_output_config_and_guarantees_max_tokens() {
+    // Effort off / non-thinking model: no `thinking`, no `output_config`, keeps `cache_control`,
+    // and guarantees a positive integer `max_tokens` even if omitted in the OpenAI-shape payload.
+    let off_payload = json!({
+        "model": "claude-opus-5-5",
+        "stream": true,
+        "reasoning_effort": "none",
+        THINKING_ENABLED: false,
+        "messages": [ { "role": "user", "content": "hi" } ]
+    });
+    let b = to_request(&off_payload);
+    assert!(b.get("thinking").is_none(), "thinking must be omitted when disabled: {b}");
+    assert!(b.get("output_config").is_none(), "output_config must be omitted when disabled: {b}");
+    assert!(b.get(THINKING_ENABLED).is_none());
+    assert!(b.get("cache_control").is_some(), "cache_control stays intact: {b}");
+    assert!(b["max_tokens"].as_u64().unwrap_or(0) >= 1, "Anthropic requires positive max_tokens: {b}");
+
+    // Thinking enabled: med -> medium, xhigh -> max, thinking block preserved.
+    let xhigh_payload = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 8192,
+        "reasoning_effort": "xhigh",
+        THINKING_ENABLED: true,
+        "messages": [ { "role": "user", "content": "think hard" } ]
+    });
+    let b2 = to_request(&xhigh_payload);
+    assert!(b2.get("thinking").is_some(), "thinking block must be present when enabled: {b2}");
+    assert_eq!(b2["output_config"]["effort"], "max");
+    assert_eq!(b2["max_tokens"], 8192);
+
+    // strip_private removes both top-level _thinking_enabled and per-message _signed_thinking.
+    let mut non_anth = json!({
+        "model": "other",
+        THINKING_ENABLED: true,
+        "messages": [ { "role": "assistant", "content": "ok", SIGNED_THINKING: [ { "type": "thinking" } ] } ]
+    });
+    strip_private(&mut non_anth);
+    assert!(non_anth.get(THINKING_ENABLED).is_none());
+    assert!(non_anth["messages"][0].get(SIGNED_THINKING).is_none());
 }

@@ -209,7 +209,7 @@ fn tool_parameters(name: &str) -> Value {
             "properties": {
                 "model_id": { "type": "string", "description": "A model id from list_models" },
                 "task": { "type": "string", "description": "What to do and what to return. The sub-agent sees nothing else." },
-                "effort": { "type": "string", "enum": ["off", "low", "med", "high"] },
+                "effort": { "type": "string", "description": "Optional reasoning effort level supported by the target model (see list_models effort_levels)" },
                 "instructions": { "type": "string", "description": "Optional extra system prompt (role, style)" },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool groups it may use, e.g. [\"files_read\", \"calc\"]; default read-only. Never more than this chat allows." },
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to attach: files/… or @/…" }

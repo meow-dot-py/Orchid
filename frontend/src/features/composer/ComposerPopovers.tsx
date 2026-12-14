@@ -2,9 +2,11 @@ import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject }
 import { contextPresets, fmtCtx, isCloudModel, ModelBadges, ModelList } from './ModelList';
 import { NumberInput } from '../../ui/NumberInput';
 import { ChevronDown, ChevronRight, FilePenLine, Minimize2 } from 'lucide-react';
+import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
   CommandData,
   EffortLevel,
+  FamilyEffort,
   MentionItem,
   ModelProfile,
   PermissionLevel,
@@ -379,6 +381,7 @@ export function PermissionsPopover({
 
 export function ModelPopover({
   models,
+  familyEfforts = [],
   presets,
   activeModelId,
   activeCtx,
@@ -405,6 +408,7 @@ export function ModelPopover({
   providerPresets?: ProviderPreset[];
   offline: boolean;
   models: ModelProfile[];
+  familyEfforts?: FamilyEffort[];
   presets: PresetData[];
   activeModelId: string;
   activeCtx: number;
@@ -429,6 +433,7 @@ export function ModelPopover({
   const panelRef = useRef<HTMLDivElement>(null);
   const fit = useFitToWindow(panelRef);
   const selectedModel = models.find((m) => m.id === activeModelId);
+  const effortLevels = effortLevelsForModel(selectedModel, familyEfforts);
   const activePresetObj = presets.find((p) => p.name === activePreset);
   const needsReload =
     Boolean(activeModelId) &&
@@ -537,24 +542,25 @@ export function ModelPopover({
         </div>
       </div>
 
-      {(!selectedModel || selectedModel.supports_thinking) && (
+      {effortLevels.length > 0 && (
         <div>
           <div className="font-mono text-[10px] uppercase tracking-wider text-obsidian-muted mb-1.5">
             Thinking Effort
           </div>
-          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-obsidian-bg border border-obsidian-border">
-            {(['Off', 'Low', 'Med', 'High'] as EffortLevel[]).map((lvl) => (
+          <div className="flex flex-wrap gap-1 p-0.5 rounded-lg bg-obsidian-bg border border-obsidian-border">
+            {effortLevels.map((lvl) => (
               <button
                 key={lvl}
                 type="button"
+                title={lvl}
                 onClick={() => onChangeEffort(lvl)}
-                className={`py-1 rounded-md font-mono text-[11px] transition ${
-                  effort === lvl
+                className={`flex-1 min-w-[3.2rem] px-1.5 py-1 rounded-md font-mono text-[11px] transition ${
+                  effort.toLowerCase() === lvl.toLowerCase()
                     ? 'bg-obsidian-elevated text-obsidian-text'
                     : 'text-obsidian-muted hover:text-obsidian-text'
                 }`}
               >
-                {lvl}
+                {formatEffortLabel(lvl)}
               </button>
             ))}
           </div>
@@ -694,11 +700,13 @@ export function ModelPopover({
             <label className="block">
               <span className="font-mono text-[10px] text-obsidian-muted">Max Tokens</span>
               <NumberInput
+                nullable
                 integer
                 step={256}
                 min={1}
                 clampOnBlur
-                value={samplers.max_tokens}
+                placeholder="Auto"
+                value={samplers.max_tokens ?? null}
                 onChange={(n) => onChangeSamplers({ ...samplers, max_tokens: n })}
                 className="mt-0.5 w-full h-7 px-2 rounded bg-obsidian-bg border border-obsidian-border font-mono text-xs text-obsidian-text focus:outline-none focus:border-orchid-blue"
               />

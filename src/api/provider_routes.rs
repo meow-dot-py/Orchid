@@ -70,11 +70,15 @@ pub(crate) async fn delete_key_ep(State(state): State<AppState>, AxumPath(id): A
     Ok(Json(json!({ "has_key": false })))
 }
 
-/// `GET {base_url}/models` with the key: model ids with their context size
-/// when the API reports one, or a coded error.
-/// One listed model: id, context size and whether it takes images, when the
-/// API says.
-type Listed = (String, Option<u64>, Option<bool>);
+/// One listed model from `GET {base_url}/models` with optional metadata.
+struct Listed {
+    id: String,
+    ctx: Option<u64>,
+    max_output: Option<u32>,
+    vision: Option<bool>,
+    thinking: Option<bool>,
+    effort_levels: Option<Vec<String>>,
+}
 
 async fn list_remote(state: &AppState, id: &str) -> Result<Vec<Listed>, (String, String)> {
     let p = find(state, id).map_err(|_| ("not_found".to_string(), format!("No provider '{id}'")))?;
@@ -100,22 +104,40 @@ async fn list_remote(state: &AppState, id: &str) -> Result<Vec<Listed>, (String,
             a.iter()
                 .filter_map(|m| {
                     let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim_start_matches("models/").to_string();
-                    // OpenRouter: context_length; Groq: context_window; Gemini native: inputTokenLimit.
+                    // OpenRouter: context_length; Groq/NVIDIA: context_window; Gemini native: inputTokenLimit.
                     // Anthropic: max_input_tokens.
                     let ctx = ["context_length", "context_window", "inputTokenLimit", "max_context_length", "max_input_tokens"]
                         .iter()
                         .find_map(|k| m[*k].as_u64().or_else(|| m["top_provider"][*k].as_u64()));
-                    // OpenRouter: architecture.input_modalities (04 §2.4).
+                    // Anthropic/OpenRouter/Gemini/OpenAI-compat output ceilings.
+                    let max_output = ["max_output_tokens", "max_completion_tokens", "outputTokenLimit", "max_tokens"]
+                        .iter()
+                        .find_map(|k| m[*k].as_u64().or_else(|| m["top_provider"][*k].as_u64()))
+                        .filter(|&v| v >= 1)
+                        .map(|v| v.min(u32::MAX as u64) as u32);
+                    // OpenRouter: architecture.input_modalities (04 §2.4); NVIDIA: model_type == "vlm".
                     let vision = m["architecture"]["input_modalities"]
                         .as_array()
-                        .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
-                    Some((id, ctx, vision))
+                        .map(|a| a.iter().any(|x| x.as_str() == Some("image")))
+                        .or_else(|| (m["model_type"].as_str() == Some("vlm")).then_some(true));
+                    let thinking = m["supports_thinking"].as_bool();
+                    let effort_levels = ["supported_effort_levels", "reasoning_efforts"]
+                        .iter()
+                        .find_map(|k| m[*k].as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|v| !v.is_empty());
+                    Some(Listed { id, ctx, max_output, vision, thinking, effort_levels })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    ids.sort();
-    ids.dedup_by(|a, b| a.0 == b.0);
+    ids.sort_by(|a, b| a.id.cmp(&b.id));
+    ids.dedup_by(|a, b| a.id == b.id);
     Ok(ids)
 }
 
@@ -131,10 +153,20 @@ pub(crate) async fn fetch_models_ep(State(state): State<AppState>, AxumPath(id):
         let status = if code == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_GATEWAY };
         api_code(status, &code, msg)
     })?;
-    let contexts: serde_json::Map<String, Value> = models.iter().filter_map(|(id, c, _)| c.map(|c| (id.clone(), json!(c)))).collect();
-    let vision: serde_json::Map<String, Value> = models.iter().filter_map(|(id, _, v)| v.map(|v| (id.clone(), json!(v)))).collect();
-    let ids: Vec<&String> = models.iter().map(|(id, _, _)| id).collect();
-    Ok(Json(json!({ "models": ids, "contexts": contexts, "vision": vision })))
+    let contexts: serde_json::Map<String, Value> = models.iter().filter_map(|m| m.ctx.map(|c| (m.id.clone(), json!(c)))).collect();
+    let max_outputs: serde_json::Map<String, Value> = models.iter().filter_map(|m| m.max_output.map(|o| (m.id.clone(), json!(o)))).collect();
+    let vision: serde_json::Map<String, Value> = models.iter().filter_map(|m| m.vision.map(|v| (m.id.clone(), json!(v)))).collect();
+    let thinking: serde_json::Map<String, Value> = models.iter().filter_map(|m| m.thinking.map(|t| (m.id.clone(), json!(t)))).collect();
+    let effort_levels: serde_json::Map<String, Value> = models.iter().filter_map(|m| m.effort_levels.as_ref().map(|e| (m.id.clone(), json!(e)))).collect();
+    let ids: Vec<&String> = models.iter().map(|m| &m.id).collect();
+    Ok(Json(json!({
+        "models": ids,
+        "contexts": contexts,
+        "max_outputs": max_outputs,
+        "vision": vision,
+        "thinking": thinking,
+        "effort_levels": effort_levels,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -143,9 +175,18 @@ pub(crate) struct AddModelsReq {
     /// Context sizes from Fetch models, when the provider reported them.
     #[serde(default)]
     contexts: std::collections::HashMap<String, u64>,
+    /// Output token ceilings from Fetch models, when the provider reported them.
+    #[serde(default)]
+    max_outputs: std::collections::HashMap<String, u32>,
     /// Whether each takes images, when Fetch models said (04 §2.4).
     #[serde(default)]
     vision: std::collections::HashMap<String, bool>,
+    /// Whether each supports thinking, when Fetch models said.
+    #[serde(default)]
+    thinking: std::collections::HashMap<String, bool>,
+    /// Supported effort levels per model, when Fetch models said.
+    #[serde(default)]
+    effort_levels: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Model entry ids: `<provider>-<remote>`, lowercase, safe characters.
@@ -175,6 +216,15 @@ pub(crate) async fn add_models_ep(State(state): State<AppState>, AxumPath(id): A
             ..ModelProfile::default()
         };
         m.vision = body.vision.get(remote).copied();
+        if let Some(&t) = body.thinking.get(remote) {
+            m.supports_thinking = t;
+        }
+        if let Some(&o) = body.max_outputs.get(remote).filter(|o| **o >= 1) {
+            m.max_output = Some(o);
+        }
+        if let Some(levels) = body.effort_levels.get(remote).filter(|v| !v.is_empty()) {
+            m.effort_levels = Some(levels.clone());
+        }
         if let Some(c) = body.contexts.get(remote).filter(|c| **c >= 1024) {
             m.default_ctx = (*c).min(u32::MAX as u64) as u32;
         }

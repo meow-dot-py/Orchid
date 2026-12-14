@@ -14,6 +14,10 @@ fn test_shipped_defaults_parse() {
     let cfg = AppConfig::default();
     assert!(cfg.limits.max_tool_rounds > 0);
     assert!(!cfg.permission_defaults.is_empty());
+    assert_eq!(cfg.effort_fallback, "nearest");
+    assert!(cfg.omit_max_tokens_when_auto);
+    assert!(cfg.anthropic_default_max_output >= 1);
+    assert!(cfg.guards.strip_thinking_history);
 
     // field defaults feed serde defaults without panicking.
     let _ = SamplerProfile::default();
@@ -25,9 +29,20 @@ fn test_shipped_defaults_parse() {
     let catch_all: Vec<_> = fam.families.iter().filter(|f| f.match_any.is_empty()).collect();
     assert_eq!(catch_all.len(), 1, "exactly one catch-all family");
     assert!(fam.families.last().unwrap().match_any.is_empty(), "catch-all must be last");
+    let generic_levels = fam
+        .generic()
+        .and_then(|g| g.effort_levels.as_ref())
+        .expect("generic family must define effort_levels");
+    assert!(!generic_levels.is_empty(), "generic effort_levels cannot be empty");
     for f in &fam.families {
-        for eff in ["off", "low", "med", "high"] {
-            assert!(f.effort_wire.contains_key(eff), "{} lacks effort_wire.{eff}", f.id);
+        let levels = f.effort_levels.as_ref().unwrap_or(generic_levels);
+        assert!(!levels.is_empty(), "{} must have at least one effort level", f.id);
+        for eff in levels {
+            assert!(
+                f.effort_wire.contains_key(eff),
+                "{} lists effort_levels entry '{eff}' without effort_wire.{eff}",
+                f.id
+            );
         }
     }
 

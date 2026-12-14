@@ -10,7 +10,7 @@
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
 use super::EmitFn;
-use crate::inference::generation::{apply_to_payload, resolve, ResolveInput};
+use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
 use crate::inference::providers::{endpoint_for, is_cloud, leaves_pc, load_providers, Endpoint};
 use crate::inference::Effort;
 use crate::library::ids::new_ulid;
@@ -159,6 +159,7 @@ fn availability(
 /// `list_models`: every model with what it can do and whether it is usable now.
 pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint) -> String {
     let models = load_models(ctx.paths).map(|r| r.models).unwrap_or_default();
+    let families = load_families(ctx.paths);
     let list: Vec<Value> = models
         .iter()
         .map(|m| {
@@ -169,6 +170,7 @@ pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep
                 "provider": m.provider,
                 "local": !is_cloud(m),
                 "thinking": m.supports_thinking,
+                "effort_levels": families.effort_levels_for(m),
                 "vision": crate::inference::vision::can_see(ctx.paths, m),
                 "tools": true,
                 "context": m.default_ctx,
@@ -204,9 +206,20 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
         .into_iter()
         .filter(|g| g != "agents" && effective_permission(g, &meta.permissions, meta.plan_mode) != PermissionLevel::Off)
         .collect();
+    let cfg = load_config(ctx.paths).unwrap_or_default();
+    let families = load_families(ctx.paths);
+    let supported = families.effort_levels_for(&target);
+    let raw_effort = args
+        .get("effort")
+        .and_then(|v| v.as_str())
+        .map(Effort::from)
+        .unwrap_or_else(|| meta.model.effort.clone());
+    let effort = raw_effort
+        .resolve_for(&supported, &cfg.effort_fallback)
+        .unwrap_or(raw_effort);
     Ok(Plan {
         cloud: is_cloud(&target),
-        effort: args.get("effort").and_then(|v| v.as_str()).map(Effort::from).unwrap_or(meta.model.effort),
+        effort,
         instructions: args.get("instructions").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
         files: args.get("files").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         groups,
@@ -532,7 +545,18 @@ async fn agent_rounds(
         .collect();
 
     let families = load_families(paths);
-    let mut resolved = resolve(ResolveInput { families: &families, model: target, effort: plan.effort, custom: None, ctx_len, prompt_tokens_estimate: ((system.len() + wire_user_text.len()) / 3) as u32 });
+    let mut resolved = resolve(ResolveInput {
+        families: &families,
+        model: target,
+        effort: plan.effort.clone(),
+        custom: None,
+        ctx_len,
+        prompt_tokens_estimate: ((system.len() + wire_user_text.len()) / 3) as u32,
+        local: ep.local,
+        anthropic: ep.anthropic,
+        policy: GenerationPolicy::from_config(cfg),
+    });
+    let max_tokens_cap = resolved.max_tokens;
     let http = match build_provider_client(cfg, ep.local, None) {
         Ok(c) => c,
         Err(e) => return (StopReason::Error, String::new(), Some(e), 0, Vec::new()),
@@ -552,6 +576,9 @@ async fn agent_rounds(
             break;
         }
         let tools_allowed = r < max_rounds && !schemas.is_empty();
+        let est = (wire.iter().map(|m| m.to_string().len()).sum::<usize>() / 3) as u32;
+        let room = ctx_len.saturating_sub(est).saturating_sub(256);
+        resolved.max_tokens = max_tokens_cap.map(|cap| cap.min(room.max(256)).max(1));
         let mut payload = Map::new();
         payload.insert("model".into(), json!(ep.model_name));
         payload.insert("messages".into(), Value::Array(wire.clone()));
@@ -599,6 +626,7 @@ async fn agent_rounds(
         }
         if res.tool_calls.is_empty() && round.content.trim().is_empty() && !round.thinking.trim().is_empty() {
             round.content = std::mem::take(&mut round.thinking);
+            round.promoted_thinking = true;
         }
         if res.tool_calls.is_empty() {
             if !tools_allowed && r == max_rounds {
@@ -606,7 +634,12 @@ async fn agent_rounds(
             }
             break;
         }
-        wire.push(json!({ "role": "assistant", "content": round.content, "tool_calls": res.tool_calls }));
+        let wire_content = if cfg.guards.strip_thinking_history {
+            super::history::sanitize_thinking_text(&round.content, &resolved.think_open, &resolved.think_close)
+        } else {
+            round.content.clone()
+        };
+        wire.push(json!({ "role": "assistant", "content": wire_content, "tool_calls": res.tool_calls }));
         let mut round_images: Vec<Value> = Vec::new();
         for tc in &res.tool_calls {
             if stop.is_cancelled() {

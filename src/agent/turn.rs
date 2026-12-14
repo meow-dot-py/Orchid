@@ -3,14 +3,14 @@
 //! Generation safety (spec 04 §4): resolved budgets, the thinking-budget
 //! watchdog, the loop guard, the output cap and repeated-tool-call blocking.
 
-use super::history::history_to_wire;
+use super::history::{history_to_wire, sanitize_thinking_text, HistoryOpts};
 use super::subagent;
 use super::mentions::resolve_mentions;
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
 use crate::inference::engine::{EngineState, LlamaEngine};
-use crate::inference::generation::{anti_repeat, apply_guards, apply_to_payload, resolve, ResolveInput, Resolved};
+use crate::inference::generation::{anti_repeat, apply_guards, apply_to_payload, resolve, GenerationPolicy, ResolveInput, Resolved};
 use crate::inference::providers::{endpoint_for, Endpoint, ProviderError};
 use crate::platform::credentials::CredentialStore;
 use crate::library::checkpoints;
@@ -143,6 +143,7 @@ fn resolved_json(r: &Resolved, mode: TurnMode) -> Value {
         "samplers": r.samplers,
         "max_tokens": r.max_tokens,
         "thinking_budget": r.thinking_budget,
+        "effective_effort": r.effective_effort,
         "loop_guard": r.loop_guard,
         "loop_guard_on": r.loop_guard_on,
         "output_cleanup": !r.leak_markers.is_empty() || !r.leak_replies.is_empty(),
@@ -266,7 +267,6 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
         let meta = get_meta(paths, ctx.session_id).map_err(|e| e.to_string())?;
         let records = read_messages(paths, ctx.session_id).map_err(|e| e.to_string())?;
-        let mut wire = history_to_wire(paths, &meta, &records, vision);
 
         let families = load_families(paths);
         let custom = match (&meta.generation.mode, &meta.generation.custom) {
@@ -276,13 +276,22 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let mut resolved = resolve(ResolveInput {
             families: &families,
             model: &model,
-            effort: meta.model.effort,
+            effort: meta.model.effort.clone(),
             custom,
             ctx_len,
             // Clamped to the context left before every round (below).
             prompt_tokens_estimate: 0,
+            local: ep.local,
+            anthropic: ep.anthropic,
+            policy: GenerationPolicy::from_config(&cfg),
         });
         apply_guards(&mut resolved, &cfg.guards);
+        let history_opts = HistoryOpts {
+            strip_thinking: cfg.guards.strip_thinking_history,
+            think_open: resolved.think_open.clone(),
+            think_close: resolved.think_close.clone(),
+        };
+        let mut wire = history_to_wire(paths, &meta, &records, vision, &history_opts);
         let max_tokens_cap = resolved.max_tokens;
         // Context used so far: the last round's prompt + completion tokens
         // from the server, plus what was appended since (estimated).
@@ -293,7 +302,9 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         if ctx.mode == TurnMode::RetryAntiRepeat {
             resolved.samplers = anti_repeat(resolved.samplers);
         }
-        // Continue: an answer cut inside its reasoning resumes as the answer.
+        // Continue: intentional single-turn prefill injection so an answer cut
+        // inside its reasoning can resume as the answer; never re-sent on
+        // subsequent normal turns (`history_to_wire` excludes thinking).
         if ctx.mode == TurnMode::Continue {
             if let Some(last_round) = last_assistant(&records).and_then(|a| a.rounds.last()) {
                 if last_round.content.trim().is_empty() && !last_round.thinking.trim().is_empty() {
@@ -345,7 +356,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 ctx.notice("context_full", "The context is full. Compact the chat to keep going.", Some("compact_continue")).await;
                 break;
             }
-            resolved.max_tokens = max_tokens_cap.min(room.max(256)).max(1);
+            resolved.max_tokens = max_tokens_cap.map(|cap| cap.min(room.max(256)).max(1));
 
             let mut payload = Map::new();
             payload.insert("model".into(), json!(ep.model_name));
@@ -450,8 +461,18 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 && !round.thinking.trim().is_empty()
             {
                 round.content = std::mem::take(&mut round.thinking);
+                round.promoted_thinking = true;
                 ctx.send("turn.delta", json!({ "round": round_idx, "channel": "content", "text": round.content })).await;
             }
+            let wire_content_for = |r: &Round| -> String {
+                if !cfg.guards.strip_thinking_history {
+                    return r.content.clone();
+                }
+                if r.promoted_thinking {
+                    return String::new();
+                }
+                sanitize_thinking_text(&r.content, &resolved.think_open, &resolved.think_close)
+            };
             // Open tasks: a text-only round mid-work gets one nudge (05 §1 item 8).
             if res.tool_calls.is_empty() && !stop.is_cancelled() && tools_allowed && nudges < cfg.limits.open_tasks_nudges {
                 let open: Vec<String> = crate::library::tasks::read_tasks(paths, ctx.session_id)
@@ -463,7 +484,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 if !open.is_empty() {
                     nudges += 1;
                     let nudge = crate::profile::defaults::text("prompts/continue-open-tasks.md").trim().replace("{open}", &open.join(", "));
-                    let mut said = json!({ "role": "assistant", "content": round.content });
+                    let mut said = json!({ "role": "assistant", "content": wire_content_for(round) });
                     if !round.signed_thinking.is_empty() {
                         said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
                     }
@@ -486,7 +507,12 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 if used_tools && (text.is_empty() || (text.chars().count() < 600 && announces)) {
                     step_nudges += 1;
                     let nudge = crate::profile::defaults::text("prompts/continue-next-step.md").trim().to_string();
-                    let mut said = json!({ "role": "assistant", "content": text });
+                    let said_text = if cfg.guards.strip_thinking_history {
+                        wire_content_for(round)
+                    } else {
+                        text
+                    };
+                    let mut said = json!({ "role": "assistant", "content": said_text });
                     if !round.signed_thinking.is_empty() {
                         said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
                     }
@@ -511,7 +537,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 break;
             }
 
-            let mut call_msg = json!({ "role": "assistant", "content": round.content, "tool_calls": res.tool_calls });
+            let mut call_msg = json!({ "role": "assistant", "content": wire_content_for(round), "tool_calls": res.tool_calls });
             if !round.signed_thinking.is_empty() {
                 call_msg[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
             }
@@ -774,6 +800,8 @@ fn log_request(
         Err(_) if ctx.stop.is_cancelled() => "user".to_string(),
         Err(e) => format!("{}: {}", e.code, e.message),
     };
+    let mut logged_payload = payload.clone();
+    crate::inference::anthropic::strip_private(&mut logged_payload);
     ctx.requests.push(
         ctx.session_id,
         RequestRecord {
@@ -782,7 +810,7 @@ fn log_request(
             round: round_idx,
             provider: ep.provider_id.clone(),
             model_id: model.id.clone(),
-            payload: payload.clone(),
+            payload: logged_payload,
             resolved: resolved_json(resolved, ctx.mode),
             outcome,
             latency,

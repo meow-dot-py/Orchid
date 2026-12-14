@@ -1,13 +1,15 @@
-//! Generation settings resolution (spec 04-inference §4): which sampler
-//! values, token budgets, thinking budget and loop-guard thresholds a request
-//! uses. Every number comes from data: the model entry, then its family in
-//! `families.json`, then the `generic` family, then the shipped families.
+//! Generation settings resolution (spec 04-inference §4, decision 0042):
+//! sampler values, dynamic per-model effort levels, `max_tokens: Auto | number`,
+//! local thinking budgets, and loop-guard thresholds. Every default comes from
+//! data (`families.json`, `models.json`, `config.json`).
 
+use crate::inference::anthropic::THINKING_ENABLED;
 use crate::inference::Effort;
-use crate::profile::config::{ModelProfile, SamplerProfile};
+use crate::profile::config::{AppConfig, ModelProfile, SamplerProfile};
 use crate::profile::families::{Families, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 /// DRY anti-repetition sampler (llama.cpp). `penalty_last_n: -1` means the
 /// whole context; it is sent as the context size because some builds reject -1.
@@ -24,24 +26,28 @@ pub struct DrySettings {
     pub penalty_last_n: i64,
 }
 
-/// A value per effort level (`off|low|med|high`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PerEffort {
-    pub off: u32,
-    pub low: u32,
-    pub med: u32,
-    pub high: u32,
-}
+/// Optional per-effort numeric map keyed by effort level string. Missing key =
+/// no limit (decision 0042). Deserializes legacy `{"off":..,"low":..,"med":..,"high":..}`
+/// objects transparently.
+pub type PerEffortMap = BTreeMap<String, u32>;
 
-impl PerEffort {
-    pub fn get(&self, effort: Effort) -> u32 {
-        match effort {
-            Effort::Off => self.off,
-            Effort::Low => self.low,
-            Effort::Med => self.med,
-            Effort::High => self.high,
-        }
+/// Look up an effort level in a `PerEffortMap` by exact lowercase key, then
+/// known spelling alias (`none` <-> `off`, `medium` <-> `med`, `max` <-> `xhigh`).
+pub fn per_effort_get(map: &PerEffortMap, effort: &str) -> Option<u32> {
+    let key = effort.trim().to_ascii_lowercase();
+    if let Some(&v) = map.get(&key) {
+        return Some(v);
     }
+    let alias = match key.as_str() {
+        "none" => Some("off"),
+        "off" => Some("none"),
+        "medium" => Some("med"),
+        "med" => Some("medium"),
+        "max" => Some("xhigh"),
+        "xhigh" => Some("max"),
+        _ => None,
+    };
+    alias.and_then(|a| map.get(a).copied())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -56,13 +62,47 @@ pub struct LoopGuardCfg {
     pub window_words: usize,
 }
 
+/// User-configurable resolution policy pulled from `AppConfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationPolicy {
+    pub effort_fallback: String,
+    pub omit_max_tokens_when_auto: bool,
+    pub anthropic_default_max_output: u32,
+}
+
+impl Default for GenerationPolicy {
+    fn default() -> Self {
+        let cfg = AppConfig::default();
+        Self::from_config(&cfg)
+    }
+}
+
+impl GenerationPolicy {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            effort_fallback: cfg.effort_fallback.clone(),
+            omit_max_tokens_when_auto: cfg.omit_max_tokens_when_auto,
+            anthropic_default_max_output: cfg.anthropic_default_max_output.max(1),
+        }
+    }
+}
+
 /// Everything one request needs from the generation layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     pub samplers: SamplerProfile,
-    pub max_tokens: u32,
-    /// Thinking tokens allowed this request; `None` when thinking is off or
-    /// the model does not think.
+    /// Resolved output token cap, or `None` to omit `max_tokens` on the wire
+    /// (Auto mode on cloud OpenAI-compatible endpoints when `model.max_output`
+    /// is unset and `omit_max_tokens_when_auto` is true).
+    pub max_tokens: Option<u32>,
+    /// Resolved effort level after checking the model's supported list, or
+    /// `None` when the model has no effort selector (empty `effort_levels` or
+    /// `supports_thinking: false`).
+    pub effective_effort: Option<Effort>,
+    /// Whether reasoning/thinking is active for this request.
+    pub thinks: bool,
+    /// Thinking tokens allowed this request (local engine only); `None` when
+    /// thinking is off, cloud, or the level has no configured budget.
     pub thinking_budget: Option<u32>,
     pub loop_guard: LoopGuardCfg,
     pub leak_markers: Vec<String>,
@@ -99,6 +139,9 @@ pub struct ResolveInput<'a> {
     pub ctx_len: u32,
     /// Rough size of the prompt, to keep `max_tokens` inside the context.
     pub prompt_tokens_estimate: u32,
+    pub local: bool,
+    pub anthropic: bool,
+    pub policy: GenerationPolicy,
 }
 
 /// The user's guard settings over the resolved values (05-agent §14): the
@@ -118,41 +161,104 @@ pub fn apply_guards(resolved: &mut Resolved, g: &crate::profile::config::Guards)
 }
 
 pub fn resolve(input: ResolveInput<'_>) -> Resolved {
-    let ResolveInput { families, model, effort, custom, ctx_len, prompt_tokens_estimate } = input;
+    let ResolveInput {
+        families,
+        model,
+        effort,
+        custom,
+        ctx_len,
+        prompt_tokens_estimate,
+        local,
+        anthropic,
+        policy,
+    } = input;
     let fam = families.for_model(model);
-    let thinks = model.supports_thinking && effort != Effort::Off;
+    let supported = families.effort_levels_for(model);
+    let effective_effort = effort.resolve_for(&supported, &policy.effort_fallback);
+    // A thinking model with explicit empty `effort_levels` still thinks
+    // (always-on reasoning, no effort knob); only `supports_thinking: false`
+    // or an off/none resolved effort turns thinking off.
+    let thinks = model.supports_thinking && !effective_effort.as_ref().is_some_and(Effort::is_off);
 
+    let sampler_effort = effective_effort
+        .as_ref()
+        .map(Effort::as_str)
+        .unwrap_or(if thinks { "med" } else { "off" });
     let mut samplers = match custom {
         Some(c) => c.clone(),
-        None => crate::profile::config::default_samplers_for_model(Some(model), effort),
+        None => crate::profile::config::default_samplers_for_model(Some(model), sampler_effort),
     };
     if samplers.dry.is_none() {
         samplers.dry = Some(pick(families, fam, |f| f.dry));
     }
 
-    let budgets = model.budgets.unwrap_or_else(|| pick(families, fam, |f| f.budgets));
-    let wanted = custom.and_then(|c| c.max_tokens).unwrap_or_else(|| budgets.get(effort));
-    let room = ctx_len.saturating_sub(prompt_tokens_estimate).saturating_sub(256).max(256);
-    let max_tokens = wanted.min(room).max(1);
+    let room = ctx_len
+        .saturating_sub(prompt_tokens_estimate)
+        .saturating_sub(256)
+        .max(256);
 
-    let thinking_budget = if thinks {
-        let tb = model.thinking_budget.unwrap_or_else(|| pick(families, fam, |f| f.thinking_budget));
-        Some(tb.get(effort)).filter(|b| *b > 0)
+    // max_tokens is decoupled from effort (decision 0042):
+    // 1. Explicit session override (`custom.max_tokens`)
+    // 2. Explicit user per-model `model.budgets[effort]` override (if configured)
+    // 3. Auto:
+    //    - Anthropic: always a positive integer (`min(max_output ?? fallback, room)`)
+    //    - Local: `min(max_output ?? room, room)`
+    //    - Cloud OpenAI-compat: `min(max_output, room)` if `max_output` is set,
+    //      else omitted when `omit_max_tokens_when_auto` is true, else `room`.
+    let explicit_budget = model.budgets.as_ref().and_then(|b| {
+        effective_effort
+            .as_ref()
+            .and_then(|e| per_effort_get(b, e.as_str()))
+    });
+    let max_tokens = if let Some(explicit) = custom.and_then(|c| c.max_tokens) {
+        Some(explicit.min(room).max(1))
+    } else if let Some(b) = explicit_budget {
+        Some(b.min(room).max(1))
+    } else if anthropic {
+        let cap = model
+            .max_output
+            .unwrap_or(policy.anthropic_default_max_output.max(1));
+        Some(cap.min(room).max(1))
+    } else if local {
+        let cap = model.max_output.unwrap_or(room);
+        Some(cap.min(room).max(1))
+    } else if let Some(mo) = model.max_output {
+        Some(mo.min(room).max(1))
+    } else if policy.omit_max_tokens_when_auto {
+        None
+    } else {
+        Some(room.max(1))
+    };
+
+    // Thinking budgets are local-only; missing key = no limit.
+    let thinking_budget = if local && thinks {
+        let eff_key = effective_effort.as_ref().map(Effort::as_str).unwrap_or("med");
+        let tb_map = model
+            .thinking_budget
+            .as_ref()
+            .or(fam.thinking_budget.as_ref())
+            .or_else(|| families.generic().and_then(|g| g.thinking_budget.as_ref()));
+        tb_map
+            .and_then(|m| per_effort_get(m, eff_key))
+            .filter(|&b| b > 0)
     } else {
         None
     };
 
-    let effort_wire = if model.supports_thinking {
-        families.effort_wire(fam, effort)
-    } else {
-        Map::new()
+    let effort_wire = match (&effective_effort, model.supports_thinking) {
+        (Some(eff), true) => families.effort_wire(fam, eff),
+        _ => Map::new(),
     };
 
     Resolved {
         samplers,
         max_tokens,
+        effective_effort,
+        thinks,
         thinking_budget,
-        loop_guard: model.loop_guard.unwrap_or_else(|| pick(families, fam, |f| f.loop_guard)),
+        loop_guard: model
+            .loop_guard
+            .unwrap_or_else(|| pick(families, fam, |f| f.loop_guard)),
         leak_markers: pick(families, fam, |f| f.leak_markers.clone()),
         leak_replies: pick(families, fam, |f| f.leak_replies.clone()),
         loop_guard_on: true,
@@ -167,19 +273,20 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
 /// presence +0.5, `min_p` at least 0.05.
 pub fn anti_repeat(mut s: SamplerProfile) -> SamplerProfile {
     if let Some(d) = s.dry.as_mut() {
-        d.multiplier = if d.multiplier > 0.0 { d.multiplier + 0.4 } else { d.retry_multiplier };
+        d.multiplier = if d.multiplier > 0.0 {
+            d.multiplier + 0.4
+        } else {
+            d.retry_multiplier
+        };
     }
     s.presence_penalty += 0.5;
     s.min_p = s.min_p.max(0.05);
     s
 }
 
-/// Sampler fields, budgets and the effort wire, written into a chat request.
-/// `local` adds llama.cpp-only fields (DRY, top_k, min_p, repeat_penalty,
-/// the thinking budget under `thinking_budget_field`).
 /// Effort fields a cloud provider understands: the OpenAI-standard
 /// `reasoning_effort`. Template fields such as `chat_template_kwargs` are
-/// llama.cpp-only, and strict APIs (Gemini) reject unknown fields.
+/// llama.cpp-only, and strict APIs (Gemini, Anthropic) reject unknown fields.
 const CLOUD_EFFORT_FIELDS: [&str; 1] = ["reasoning_effort"];
 
 /// The effort wire for this endpoint: all of it for the local engine, only
@@ -191,10 +298,21 @@ pub fn effort_fields(wire: &Map<String, Value>, local: bool) -> Map<String, Valu
         .collect()
 }
 
-pub fn apply_to_payload(r: &Resolved, payload: &mut Map<String, Value>, local: bool, ctx_len: u32, thinking_budget_field: &str) {
+pub fn apply_to_payload(
+    r: &Resolved,
+    payload: &mut Map<String, Value>,
+    local: bool,
+    ctx_len: u32,
+    thinking_budget_field: &str,
+) {
     let s = &r.samplers;
     payload.insert("temperature".into(), json!(s.temperature));
-    payload.insert("max_tokens".into(), json!(r.max_tokens));
+    if let Some(mt) = r.max_tokens {
+        payload.insert("max_tokens".into(), json!(mt));
+    }
+    // Private marker read only by `anthropic::to_request` and stripped by
+    // `anthropic::strip_private` before sending to any other provider.
+    payload.insert(THINKING_ENABLED.into(), json!(r.thinks));
     // Cloud APIs reject fields they don't know or ranges they don't allow
     // (Gemini answers 400): send only what changes something (Phase 7.7).
     if local || s.top_p < 1.0 {
@@ -208,7 +326,11 @@ pub fn apply_to_payload(r: &Resolved, payload: &mut Map<String, Value>, local: b
         payload.insert("min_p".into(), json!(s.min_p));
         payload.insert("repeat_penalty".into(), json!(s.repeat_penalty));
         if let Some(d) = s.dry.filter(|d| d.multiplier > 0.0) {
-            let last_n = if d.penalty_last_n < 0 { i64::from(ctx_len) } else { d.penalty_last_n };
+            let last_n = if d.penalty_last_n < 0 {
+                i64::from(ctx_len)
+            } else {
+                d.penalty_last_n
+            };
             payload.insert("dry_multiplier".into(), json!(d.multiplier));
             payload.insert("dry_base".into(), json!(d.base));
             payload.insert("dry_allowed_length".into(), json!(d.allowed_length));

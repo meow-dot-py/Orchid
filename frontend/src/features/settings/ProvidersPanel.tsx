@@ -60,7 +60,10 @@ function ProviderCard({
   const [busy, setBusy] = useState(false);
   const [fetched, setFetched] = useState<string[] | null>(null);
   const [contexts, setContexts] = useState<Record<string, number>>({});
+  const [maxOutputs, setMaxOutputs] = useState<Record<string, number>>({});
   const [visionOfFetched, setVisionOfFetched] = useState<Record<string, boolean>>({});
+  const [thinkingOfFetched, setThinkingOfFetched] = useState<Record<string, boolean>>({});
+  const [effortLevelsOfFetched, setEffortLevelsOfFetched] = useState<Record<string, string[]>>({});
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [byHand, setByHand] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -83,7 +86,13 @@ function ProviderCard({
 
   const addModels = (ids: string[]) =>
     run(async () => {
-      const r = await api.addProviderModels(p.id, ids, contexts, visionOfFetched);
+      const r = await api.addProviderModels(p.id, ids, {
+        contexts,
+        max_outputs: maxOutputs,
+        vision: visionOfFetched,
+        thinking: thinkingOfFetched,
+        effort_levels: effortLevelsOfFetched,
+      });
       onModelsChange(r.models);
       onToast(r.added.length ? `Added ${r.added.length} model(s) to ${p.label}` : 'Those models are already in the list');
       setPicked(new Set());
@@ -183,7 +192,10 @@ function ProviderCard({
                 const r = await api.fetchProviderModels(p.id);
                 setFetched(r.models);
                 setContexts(r.contexts || {});
+                setMaxOutputs(r.max_outputs || {});
                 setVisionOfFetched(r.vision || {});
+                setThinkingOfFetched(r.thinking || {});
+                setEffortLevelsOfFetched(r.effort_levels || {});
               })
             }
           >

@@ -135,7 +135,7 @@ fn test_build_llama_args_dense_non_thinking_and_kv_quant_serde() {
     assert_eq!(args[idx_cr + 1], "256");
     assert!(!args.contains(&"--n-cpu-moe".to_string()));
     assert!(!args.contains(&"--reasoning-budget-message".to_string()));
-    assert!((default_samplers_for_model(Some(&llama), "med".into()).presence_penalty - 1.5).abs() < 1e-6);
+    assert!((default_samplers_for_model(Some(&llama), "med").presence_penalty - 1.5).abs() < 1e-6);
 
     let q4 = ModelProfile {
         id: "q4".into(),
@@ -154,8 +154,8 @@ fn test_build_llama_args_dense_non_thinking_and_kv_quant_serde() {
         }),
         ..Default::default()
     };
-    assert!((default_samplers_for_model(Some(&q4), "med".into()).presence_penalty - 0.0).abs() < 1e-6);
-    assert!((default_samplers_for_model(Some(&q4), "off".into()).presence_penalty - 1.5).abs() < 1e-6);
+    assert!((default_samplers_for_model(Some(&q4), "med").presence_penalty - 0.0).abs() < 1e-6);
+    assert!((default_samplers_for_model(Some(&q4), "off").presence_penalty - 1.5).abs() < 1e-6);
 
     // Explicit null vs omitted kv_quant deserialization
     let reg: ModelsRegistry = serde_json::from_str(

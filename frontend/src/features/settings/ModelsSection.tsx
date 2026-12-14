@@ -4,7 +4,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Download, FolderSearch, Plus, Search, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
-import type { AppConfig, ModelProfile, ProviderInfo, ProviderPreset, SamplersConfig } from '../../api/types';
+import type { AppConfig, FamilyEffort, ModelProfile, ProviderInfo, ProviderPreset, SamplersConfig } from '../../api/types';
+import { effortLevelsForModel } from '../../state/drafts';
 import { fmtCtx, isCloudModel, ModelBadges } from '../composer/ModelList';
 import { FitBadge } from '../composer/FitBadge';
 import { HubDownload } from './HubDownload';
@@ -62,6 +63,7 @@ const HUB = '__download__';
 export function ModelsSection({
   config,
   models,
+  familyEfforts = [],
   providers,
   providerPresets = [],
   loadedModelId,
@@ -72,6 +74,7 @@ export function ModelsSection({
 }: {
   config: AppConfig;
   models: ModelProfile[];
+  familyEfforts?: FamilyEffort[];
   providers: ProviderInfo[];
   providerPresets?: ProviderPreset[];
   loadedModelId: string | null;
@@ -86,10 +89,30 @@ export function ModelsSection({
   const [advanced, setAdvanced] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [benching, setBenching] = useState<string | null>(null);
+  const [effortDraft, setEffortDraft] = useState('');
   const fitReport = useModelFit();
   useEffect(() => setDraft(models), [models]);
 
   const current = draft.find((m) => m.id === selected) || null;
+  useEffect(() => {
+    setEffortDraft(
+      current?.effort_levels && current.effort_levels.length > 0 ? current.effort_levels.join(', ') : ''
+    );
+  }, [current?.id]);
+  const familyDefaultEfforts = current
+    ? effortLevelsForModel({ ...current, effort_levels: null }, familyEfforts)
+    : [];
+  const effortHidden = Array.isArray(current?.effort_levels) && current.effort_levels.length === 0;
+  const commitEffortLevels = () => {
+    if (!current || effortHidden) return;
+    const seen = new Set<string>();
+    const parsed = effortDraft
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0 && !seen.has(s) && (seen.add(s), true));
+    update({ effort_levels: parsed.length > 0 ? parsed : null });
+    setEffortDraft(parsed.join(', '));
+  };
   const errors = current ? validate(current, draft) : {};
   const allValid = draft.every((m) => Object.keys(validate(m, draft)).length === 0);
   const dirty = JSON.stringify(draft) !== JSON.stringify(models);
@@ -235,6 +258,18 @@ export function ModelsSection({
                     onChange={(n) => update({ default_ctx: n })}
                   />
                 </Field>
+                <Field label="Max output tokens" hint="Empty: Auto (provider default; Anthropic uses config ceiling)">
+                  <NumberInput
+                    nullable
+                    integer
+                    min={1}
+                    step={1024}
+                    placeholder="Auto"
+                    className={inputCls}
+                    value={current.max_output ?? null}
+                    onChange={(n) => update({ max_output: n })}
+                  />
+                </Field>
                 {isCloudModel(current) ? (
                   <>
                     <Field label="Model name at the provider" error={errors.remote}>
@@ -371,6 +406,51 @@ export function ModelsSection({
                 </div>
               )}
               <Toggle checked={current.supports_thinking} onChange={(v) => update({ supports_thinking: v })} label="Thinking model" hint="Shows the effort control and sends the family's thinking settings." />
+
+              {current.supports_thinking && (
+                <div className="space-y-2 rounded-lg border border-obsidian-border bg-obsidian-bg/40 p-3">
+                  <label className="flex items-center gap-2 text-xs text-obsidian-text">
+                    <input
+                      type="checkbox"
+                      checked={effortHidden}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          update({ effort_levels: [] });
+                          setEffortDraft('');
+                        } else {
+                          update({ effort_levels: null });
+                          setEffortDraft('');
+                        }
+                      }}
+                    />
+                    <span>Hide effort picker for this model</span>
+                  </label>
+                  {!effortHidden && (
+                    <Field
+                      label="Effort levels (comma-separated)"
+                      hint={
+                        familyDefaultEfforts.length > 0
+                          ? `Empty inherits family default (${familyDefaultEfforts.join(', ')})`
+                          : 'Empty inherits family default'
+                      }
+                    >
+                      <input
+                        className={inputCls}
+                        value={effortDraft}
+                        placeholder={familyDefaultEfforts.length > 0 ? familyDefaultEfforts.join(', ') : 'off, low, med, high'}
+                        onChange={(e) => setEffortDraft(e.target.value)}
+                        onBlur={commitEffortLevels}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitEffortLevels();
+                          }
+                        }}
+                      />
+                    </Field>
+                  )}
+                </div>
+              )}
 
               <button type="button" onClick={() => setAdvanced((v) => !v)} className="flex items-center gap-1 text-[11px] text-obsidian-muted hover:text-obsidian-text">
                 <ChevronRight className={`w-3 h-3 transition-transform ${advanced ? 'rotate-90' : ''}`} /> Advanced: sampler values

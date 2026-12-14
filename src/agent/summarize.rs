@@ -62,19 +62,25 @@ pub(crate) async fn non_streaming_llm_helper(
     payload.insert("max_tokens".into(), json!(cfg.helper.max_tokens));
     if let Some(m) = model.as_ref().filter(|m| m.supports_thinking) {
         let families = load_families(paths);
-        let wire = families.effort_wire(families.for_model(m), Effort::Off);
+        let wire = families.effort_wire(families.for_model(m), &Effort::off());
         for (k, v) in crate::inference::generation::effort_fields(&wire, ep.local) {
             payload.insert(k, v);
         }
     }
+    payload.insert(crate::inference::anthropic::THINKING_ENABLED.into(), json!(false));
 
     let total = Duration::from_secs(cfg.limits.helper_timeout_s.max(1));
     let client = build_provider_client(&cfg, ep.local, Some(total))?;
     let mut policy = StreamPolicy::from_config(&cfg, ep.local);
     // Helper calls enforce `helper_timeout_s` across retries, backoff and JSON read.
     policy.idle_timeout = None;
-    let payload = Value::Object(payload);
-    let body = if ep.anthropic { crate::inference::anthropic::to_request(&payload) } else { payload };
+    let mut payload = Value::Object(payload);
+    let body = if ep.anthropic {
+        crate::inference::anthropic::to_request(&payload)
+    } else {
+        crate::inference::anthropic::strip_private(&mut payload);
+        payload
+    };
     let cancel = CancellationToken::new();
     let label = ep.label.clone();
     let data: Value = tokio::time::timeout(total, async {
@@ -99,7 +105,7 @@ pub(crate) async fn non_streaming_llm_helper(
 
 /// Plain transcript for summarizers: `role: text` plus one line per tool
 /// outcome. Never raw JSON, never thinking (spec 05 §10).
-fn transcript(records: &[MessageRecord]) -> String {
+fn transcript(records: &[MessageRecord], strip_thinking: bool) -> String {
     let mut out = Vec::new();
     for r in records {
         match r {
@@ -114,8 +120,16 @@ fn transcript(records: &[MessageRecord]) -> String {
                         let first = c.output.lines().next().unwrap_or("").chars().take(160).collect::<String>();
                         out.push(format!("tool {} ({status}): {first}", c.name));
                     }
-                    if !round.content.trim().is_empty() {
-                        out.push(format!("assistant: {}", round.content.trim()));
+                    if strip_thinking && round.promoted_thinking {
+                        continue;
+                    }
+                    let text = if strip_thinking {
+                        super::history::sanitize_thinking_text(&round.content, "<think>", "</think>")
+                    } else {
+                        round.content.trim().to_string()
+                    };
+                    if !text.is_empty() {
+                        out.push(format!("assistant: {text}"));
                     }
                 }
             }
@@ -132,7 +146,8 @@ async fn summarize_records(
     records: &[MessageRecord],
 ) -> Result<String, String> {
     let mut recap = session.compaction.summary.clone();
-    let chars: Vec<char> = transcript(records).chars().collect();
+    let strip = load_config(paths).map(|c| c.guards.strip_thinking_history).unwrap_or(true);
+    let chars: Vec<char> = transcript(records, strip).chars().collect();
     let chunk_chars = (session.model.ctx.max(4096) as usize).saturating_sub(2048).clamp(512, 8000);
     let template = defaults::text("prompts/compact.md");
     for slice in chars.chunks(chunk_chars) {
@@ -241,7 +256,8 @@ pub async fn auto_title(
         return Ok(None);
     }
     let records = read_messages(paths, session_id).map_err(|e| e.to_string())?;
-    let text: String = transcript(&records).chars().take(2000).collect();
+    let strip = load_config(paths).map(|c| c.guards.strip_thinking_history).unwrap_or(true);
+    let text: String = transcript(&records, strip).chars().take(2000).collect();
     // Nothing to title yet (the first turn failed before saving anything,
     // e.g. its model could not load): don't wake the model for it.
     if text.trim().is_empty() {

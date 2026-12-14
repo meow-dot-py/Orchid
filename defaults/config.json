@@ -20,6 +20,9 @@
   "auto_load_on_startup": false,
   "about_me_default": false,
   "think_animation": "pulse",
+  "effort_fallback": "nearest",
+  "omit_max_tokens_when_auto": true,
+  "anthropic_default_max_output": 16384,
   "thinking_budget_field": "thinking_budget_tokens",
   "reasoning_budget_message": "\nConsidering the limited thinking budget, I will now provide the final answer directly.",
   "local_request_extra": {
@@ -103,6 +106,7 @@
     "loop_repeats": null,
     "repeat_call_block": true,
     "output_cleanup": true,
+    "strip_thinking_history": true,
     "ask_on_installs": true,
     "fetch_github_raw": true
   },

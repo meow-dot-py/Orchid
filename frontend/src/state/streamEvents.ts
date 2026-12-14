@@ -66,7 +66,10 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
         // Thinking time so far carries over; this round starts its own clock.
         think_done_s: m.think_duration_s || 0,
         think_round_start: undefined,
-        round_limits: { max_tokens: Number(d.max_tokens || 0), thinking_budget: d.thinking_budget == null ? null : Number(d.thinking_budget) },
+        round_limits: {
+          max_tokens: d.max_tokens == null ? null : Number(d.max_tokens),
+          thinking_budget: d.thinking_budget == null ? null : Number(d.thinking_budget),
+        },
       };
     case 'turn.prompt_progress': {
       const total = Number(d.total || 0);

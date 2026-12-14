@@ -40,10 +40,24 @@ pub(crate) async fn bootstrap_ep(State(state): State<AppState>) -> ApiResult<Jso
     let engine_st = state.engine.status();
     let sessions = list_sessions(&state.paths);
     let edition = state.paths.edition_info();
+    let families = crate::profile::families::load_families(&state.paths);
+    let generic_levels = families
+        .generic()
+        .and_then(|g| g.effort_levels.clone())
+        .unwrap_or_default();
+    let family_efforts: Vec<Value> = families
+        .families
+        .iter()
+        .map(|f| {
+            let levels = f.effort_levels.clone().unwrap_or_else(|| generic_levels.clone());
+            json!({ "id": f.id, "match": f.match_any, "effort_levels": levels })
+        })
+        .collect();
 
     Ok(Json(json!({
         "config": cfg,
         "models": reg.models,
+        "family_efforts": family_efforts,
         "presets": presets,
         "preset_errors": preset_errors,
         "commands": commands,

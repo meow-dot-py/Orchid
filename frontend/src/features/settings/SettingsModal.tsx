@@ -2,7 +2,7 @@
 // section at a time. Fills the window when it is small.
 import { useEffect, useMemo, useState } from 'react';
 import { Search, Settings, X } from 'lucide-react';
-import type { AppConfig, EditionInfo, EngineStatus, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
+import type { AppConfig, EditionInfo, EngineStatus, FamilyEffort, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
 import { AgentSection } from './AgentSection';
 import { GeneralSection } from './GeneralSection';
 import { ModelsSection } from './ModelsSection';
@@ -16,11 +16,11 @@ export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engi
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'general', label: 'General', keywords: 'home folder sessions models folder llama default model auto title startup offline look animation greetings flavor' },
-  { id: 'models', label: 'Models', keywords: 'gguf scan context experts cpu moe kv cache sampler temperature top p min p thinking vision mmproj' },
+  { id: 'models', label: 'Models', keywords: 'gguf scan context experts cpu moe kv cache sampler temperature top p min p thinking vision mmproj effort max output' },
   { id: 'providers', label: 'Providers', keywords: 'cloud api key gemini openai openrouter groq fetch models offline' },
   { id: 'profile', label: 'Profile', keywords: 'instructions about me system prompt presets commands' },
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
-  { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit' },
+  { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit think history' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
   { id: 'downloads', label: 'Downloads', keywords: 'download hugging face engine llama.cpp build progress resume' },
   { id: 'shortcuts', label: 'Shortcuts', keywords: `keyboard keys ${SHORTCUTS.map(([k, w]) => `${k} ${w}`).join(' ')}` },
@@ -32,6 +32,7 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   config: AppConfig;
   models: ModelProfile[];
+  familyEfforts?: FamilyEffort[];
   providers: ProviderInfo[];
   providerPresets: ProviderPreset[];
   activeSessionId: string | null;
@@ -128,6 +129,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <ModelsSection
                 config={config}
                 models={models}
+                familyEfforts={props.familyEfforts}
                 providers={props.providers}
                 providerPresets={props.providerPresets}
                 loadedModelId={props.engine.model_id}

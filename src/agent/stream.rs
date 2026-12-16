@@ -24,11 +24,13 @@ pub(crate) struct StreamPolicy {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) retry_statuses: Vec<u16>,
     pub(crate) quota_cues: Vec<String>,
+    pub(crate) unclear_cues: Vec<String>,
+    pub(crate) wait_patterns: Vec<String>,
 }
 
 impl StreamPolicy {
-    pub(crate) fn from_config(cfg: &AppConfig, local: bool) -> Self {
-        if local {
+    pub(crate) fn from_config(cfg: &AppConfig, ep: &Endpoint) -> Self {
+        if ep.local {
             return Self {
                 retries: 0,
                 base_delay: Duration::ZERO,
@@ -36,16 +38,20 @@ impl StreamPolicy {
                 idle_timeout: None,
                 retry_statuses: Vec::new(),
                 quota_cues: Vec::new(),
+                unclear_cues: Vec::new(),
+                wait_patterns: Vec::new(),
             };
         }
+        let idle_s = if ep.on_this_pc { cfg.limits.stream_idle_timeout_on_pc_s } else { cfg.limits.stream_idle_timeout_s };
         Self {
             retries: cfg.limits.provider_retries,
             base_delay: Duration::from_secs(cfg.limits.provider_retry_base_s),
             max_wait: Duration::from_secs(cfg.limits.provider_retry_max_wait_s.max(1)),
-            idle_timeout: (cfg.limits.stream_idle_timeout_s > 0)
-                .then(|| Duration::from_secs(cfg.limits.stream_idle_timeout_s)),
+            idle_timeout: (idle_s > 0).then(|| Duration::from_secs(idle_s)),
             retry_statuses: cfg.retry_status_codes.clone(),
             quota_cues: cfg.quota_exhausted_cues.clone(),
+            unclear_cues: cfg.quota_unclear_cues.clone(),
+            wait_patterns: cfg.retry_after_patterns.clone(),
         }
     }
 }
@@ -89,8 +95,17 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<Duration> {
     None
 }
 
-/// True when a 429 body indicates hard quota/billing exhaustion (fail fast
-/// rather than sleeping through retries).
+/// The wait a 429 body names, for providers that don't send `Retry-After`.
+pub(crate) fn wait_in_body(body: &str, patterns: &[String]) -> Option<Duration> {
+    patterns
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .find_map(|re| re.captures(body)?.get(1)?.as_str().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
+/// True when `body` contains one of `cues` (any case).
 pub(crate) fn is_quota_exhausted(body: &str, cues: &[String]) -> bool {
     let low = body.to_ascii_lowercase();
     cues.iter()
@@ -129,9 +144,10 @@ async fn sleep_cancellable(delay: Duration, cancel: &CancellationToken) -> Resul
     }
 }
 
-/// POST `body` to `ep`, retrying transient HTTP statuses (`retry_statuses`),
-/// connection/send failures, and pre-header idle timeouts before any stream
-/// bytes have been emitted.
+/// POST `body` to `ep`, retrying transient HTTP statuses (`retry_statuses`)
+/// and connection failures before any stream bytes have been emitted. A
+/// request that ran out of time is not sent again: it already waited minutes
+/// and may have been billed (05-agent §1 item 12, decision 0043).
 pub(crate) async fn send_with_retry<F, Fut>(
     http: &reqwest::Client,
     ep: &Endpoint,
@@ -151,6 +167,9 @@ where
             format!("{} request failed: {e}", ep.label),
         )
     };
+    // An attempt that itself took longer than the longest wait allowed (a
+    // gateway's 504 after minutes) counts as out of time.
+    let ran_long = |since: Instant| since.elapsed() > policy.max_wait;
     let read_body_timeout = policy.idle_timeout.unwrap_or(Duration::from_secs(15)).min(Duration::from_secs(30));
 
     for attempt in 0..=policy.retries {
@@ -180,20 +199,13 @@ where
         let resp = match sent {
             Ok(resp) => resp,
             Err(Err(idle)) => {
-                if attempt < policy.retries {
-                    let delay = backoff_delay(attempt, policy.base_delay, policy.max_wait);
-                    let reason = format!("timed out after {}s", idle.as_secs());
-                    on_retry(attempt + 1, policy.retries, delay, &reason).await;
-                    sleep_cancellable(delay, cancel).await?;
-                    continue;
-                }
                 return Err(ProviderError::new(
                     "provider",
                     format!("{} timed out after {}s waiting for a response.", ep.label, idle.as_secs()),
                 ));
             }
             Err(Ok(e)) => {
-                if attempt < policy.retries && !e.is_builder() {
+                if attempt < policy.retries && !e.is_builder() && (e.is_connect() || !e.is_timeout()) && !ran_long(attempt_started) {
                     let delay = backoff_delay(attempt, policy.base_delay, policy.max_wait);
                     let reason = if e.is_timeout() {
                         "connection timed out"
@@ -215,7 +227,7 @@ where
         }
 
         let status = resp.status().as_u16();
-        let retry_after = resp
+        let header_wait = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
@@ -228,9 +240,13 @@ where
             },
         };
 
-        let can_retry = attempt < policy.retries
-            && policy.retry_statuses.contains(&status)
-            && !(status == 429 && is_quota_exhausted(&text, &policy.quota_cues));
+        let retry_after = header_wait.or_else(|| (status == 429).then(|| wait_in_body(&text, &policy.wait_patterns)).flatten());
+        // Used-up quota: the sure cues win even over a stated wait (Gemini
+        // gives one with a spent daily quota); the unclear ones decide only
+        // when there is none.
+        let spent = status == 429
+            && (is_quota_exhausted(&text, &policy.quota_cues) || (retry_after.is_none() && is_quota_exhausted(&text, &policy.unclear_cues)));
+        let can_retry = attempt < policy.retries && policy.retry_statuses.contains(&status) && !spent && !ran_long(attempt_started);
 
         if can_retry {
             let delay = match retry_after {
@@ -693,6 +709,7 @@ mod tests {
     fn test_endpoint(url: String) -> Endpoint {
         Endpoint {
             local: false,
+            on_this_pc: false,
             provider_id: "test".into(),
             label: "TestCloud".into(),
             chat_url: url,
@@ -711,7 +728,9 @@ mod tests {
             max_wait: Duration::from_secs(5),
             idle_timeout: Some(Duration::from_secs(5)),
             retry_statuses: vec![408, 429, 502, 503, 504, 529],
-            quota_cues: vec!["insufficient_quota".into(), "quota exceeded".into()],
+            quota_cues: vec!["insufficient_quota".into()],
+            unclear_cues: vec!["quota exceeded".into()],
+            wait_patterns: AppConfig::default().retry_after_patterns,
         }
     }
 
@@ -783,6 +802,59 @@ mod tests {
         assert!(!is_quota_exhausted("Rate limit reached: 10 requests per minute", &cues));
     }
 
+    /// Gemini's 429 bodies: a per-minute limit says "exceeded your current
+    /// quota" too, and a spent daily quota still names a short wait.
+    #[tokio::test]
+    async fn gemini_minute_limit_waits_and_daily_quota_fails() {
+        const MINUTE: &str = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Please retry in 0.05s.","status":"RESOURCE_EXHAUSTED","details":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"retryDelay": "0.05s"}]}}"#;
+        const DAY: &str = r#"{"error":{"code":429,"message":"You exceeded your current quota.","status":"RESOURCE_EXHAUSTED","details":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"},{"retryDelay": "1s"}]}}"#;
+        const NO_WAIT: &str = r#"{"error":{"message":"You exceeded your current quota."}}"#;
+        let cfg = AppConfig::default();
+        let mut policy = StreamPolicy::from_config(&cfg, &test_endpoint(String::new()));
+        policy.base_delay = Duration::ZERO;
+        for (body, want) in [(MINUTE, 2usize), (DAY, 1), (NO_WAIT, 1)] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let srv = hits.clone();
+            let app = Router::new().route("/c", post(move || {
+                let n = srv.fetch_add(1, Ordering::SeqCst);
+                async move { if n == 0 { (StatusCode::TOO_MANY_REQUESTS, body).into_response() } else { ok_sse_response("ok") } }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/c", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let res = stream_llm_once(
+                &reqwest::Client::builder().no_proxy().build().unwrap(), &test_endpoint(url), &json!({}), &policy, &CancellationToken::new(),
+                &make_emit(Arc::new(Mutex::new(Vec::new()))), 0, &mut Round::default(), &mut dummy_guard(),
+            ).await;
+            assert_eq!((hits.load(Ordering::SeqCst), res.is_ok()), (want, want == 2), "{body}");
+        }
+        let p = &cfg.retry_after_patterns;
+        assert_eq!(wait_in_body("Please retry in 45.07s.", p), Some(Duration::from_millis(45070)));
+        assert_eq!(wait_in_body("try again in 6m0s", p), None);
+    }
+
+    /// A gateway error after a long attempt is out of time, not transient.
+    #[tokio::test]
+    async fn slow_gateway_error_is_not_sent_again() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let srv = hits.clone();
+        let app = Router::new().route("/c", post(move || {
+            srv.fetch_add(1, Ordering::SeqCst);
+            async { tokio::time::sleep(Duration::from_millis(250)).await; (StatusCode::GATEWAY_TIMEOUT, "").into_response() }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/c", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut policy = fast_policy();
+        policy.max_wait = Duration::from_millis(100);
+        let res = stream_llm_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(), &test_endpoint(url), &json!({}), &policy, &CancellationToken::new(),
+            &make_emit(Arc::new(Mutex::new(Vec::new()))), 0, &mut Round::default(), &mut dummy_guard(),
+        ).await;
+        assert!(res.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn backoff_respects_max_wait_and_zero_base() {
         let d0 = backoff_delay(0, Duration::from_secs(2), Duration::from_secs(60));
@@ -796,10 +868,15 @@ mod tests {
     #[test]
     fn local_policy_disables_retries_and_idle_timeout() {
         let cfg = AppConfig::default();
-        let local = StreamPolicy::from_config(&cfg, true);
+        let mut ep = test_endpoint(String::new());
+        let remote = StreamPolicy::from_config(&cfg, &ep);
+        ep.on_this_pc = true;
+        let on_pc = StreamPolicy::from_config(&cfg, &ep);
+        assert_eq!((on_pc.idle_timeout, on_pc.retries), (None, cfg.limits.provider_retries), "Ollama may load for minutes");
+        ep.local = true;
+        let local = StreamPolicy::from_config(&cfg, &ep);
         assert_eq!(local.retries, 0);
         assert_eq!(local.idle_timeout, None);
-        let remote = StreamPolicy::from_config(&cfg, false);
         assert_eq!(remote.retries, cfg.limits.provider_retries);
         assert_eq!(remote.idle_timeout, Some(Duration::from_secs(cfg.limits.stream_idle_timeout_s)));
     }
@@ -1042,7 +1119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_header_timeout_retries_and_succeeds() {
+    async fn pre_header_timeout_is_not_sent_again() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = hits.clone();
         let app = Router::new().route(
@@ -1064,7 +1141,7 @@ mod tests {
         let mut policy = fast_policy();
         policy.idle_timeout = Some(Duration::from_millis(120));
         let mut round = Round::default();
-        let res = stream_llm_once(
+        let err = stream_llm_once(
             &reqwest::Client::builder().no_proxy().build().unwrap(),
             &test_endpoint(url),
             &json!({}),
@@ -1076,10 +1153,10 @@ mod tests {
             &mut dummy_guard(),
         )
         .await
-        .expect("second attempt should succeed");
-        assert_eq!(res.end, StreamEnd::Done);
-        assert_eq!(round.content, "After retry");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        .err()
+        .expect("a request out of time ends the round");
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -117,6 +117,13 @@ fn demo_turn(tools_done: usize) -> Response {
 
 /// Streams thinking for ~3 s, then an answer that echoes the user's text, so
 /// tests can act mid-turn and tell turns apart.
+/// The message as typed: without the `[Day YYYY-MM-DD HH:MM ±HH:MM]` line
+/// Orchid puts before each one (decision 0041).
+fn without_stamps(text: &str) -> String {
+    let stamp = regex::Regex::new(r"(?m)^\[\w{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]\n").expect("valid regex");
+    stamp.replace_all(text, "").into_owned()
+}
+
 async fn mock_chat(Json(body): Json<Value>) -> Response {
     if !body["stream"].as_bool().unwrap_or(false) {
         let title = if demo() { "Bakery landing page" } else { "E2E Title" };
@@ -130,8 +137,8 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
         .as_array()
         .and_then(|m| m.iter().rev().find(|x| x["role"] == "user"))
         .and_then(|m| m["content"].as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(without_stamps)
+        .unwrap_or_default();
     // The README demo turn (ORCHID_E2E_DEMO=1).
     if demo() && body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "user" && x["content"].as_str().is_some_and(|c| c.contains("landing page")))) {
         let done = body["messages"].as_array().map(|m| m.iter().filter(|x| x["role"] == "tool").count()).unwrap_or(0);
@@ -146,7 +153,7 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
     }
     // A sub-agent (its own system prompt) answers from its task.
     if body["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent")) {
-        let task = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+        let task = without_stamps(body["messages"][1]["content"].as_str().unwrap_or(""));
         let stream = async_stream::stream! {
             tokio::time::sleep(Duration::from_millis(400)).await;
             yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": format!("Sub answer to: {task}") } }] })));
@@ -247,8 +254,8 @@ async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> 
         .as_array()
         .and_then(|m| m.iter().rev().find(|x| x["role"] == "user"))
         .and_then(|m| m["content"].as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(without_stamps)
+        .unwrap_or_default();
     let text = format!("Cloud answer to: {last_user}");
     // "CLOUDWAIT": a slow first token with no reasoning stream, like many APIs.
     let slow = last_user.contains("CLOUDWAIT");
@@ -381,6 +388,15 @@ async fn main() {
                 label: "PC Box Model".into(),
                 provider: "pcbox".into(),
                 remote_model: Some("m".into()),
+                default_ctx: 32_768,
+                ..ModelProfile::default()
+            }, ModelProfile {
+                // Its family has its own effort levels (04 §4.3).
+                id: "mock-kimi".into(),
+                label: "Kimi K3 Mock".into(),
+                provider: "pcbox".into(),
+                remote_model: Some("kimi-k3".into()),
+                supports_thinking: true,
                 default_ctx: 32_768,
                 ..ModelProfile::default()
             }, ModelProfile {

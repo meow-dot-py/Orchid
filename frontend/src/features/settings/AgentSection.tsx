@@ -72,7 +72,8 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
     rows: [
       { field: 'limits.provider_retries', label: 'Retries on transient errors', hint: 'Retries HTTP 408, 429, 502–504, 529 and connection errors before failing.' },
       { field: 'limits.provider_retry_max_wait_s', label: 'Max retry wait, seconds', hint: 'Longest backoff or Retry-After wait accepted before giving up.' },
-      { field: 'limits.stream_idle_timeout_s', label: 'Stream idle timeout, seconds', hint: 'Stops waiting if a provider sends no data for this long.' },
+      { field: 'limits.stream_idle_timeout_s', label: 'Stream idle timeout, seconds', hint: 'Stops waiting if a provider sends no data for this long. Some stay silent for minutes while writing a long file.' },
+      { field: 'limits.stream_idle_timeout_on_pc_s', label: 'Same, for servers on this PC', hint: 'Ollama, LM Studio and the like can take minutes to load a model.' },
     ],
   },
   {

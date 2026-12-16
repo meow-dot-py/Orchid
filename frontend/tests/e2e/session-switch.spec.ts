@@ -94,6 +94,23 @@ test('while a turn runs: Enter queues (capped), the queue sends itself, Ctrl+Ent
   await expect(page.getByText(/Stream interrupted/)).toHaveCount(0);
 });
 
+test('a message sent while Orchid is still loading goes out once it is ready', async ({ page }) => {
+  let loaded = () => {};
+  const gate = new Promise<void>((r) => (loaded = r));
+  await page.route('**/api/bootstrap', async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('early bird');
+  await composer.press('Enter');
+  await expect(composer).toHaveValue('early bird');
+  loaded();
+  await expect(page.getByText('Answer to: early bird')).toBeVisible({ timeout: 15_000 });
+  await expect(composer).toHaveValue('');
+});
+
 test('a looping answer is stopped, collapsed, and can be retried', async ({ page }) => {
   await page.goto('/');
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
@@ -207,11 +224,21 @@ test('a delegated sub-agent shows as a card with its answer and transcript', asy
   // agents is "ask" by default: the card says it runs on the local engine.
   await expect(page.getByText('Runs on the local engine.').first()).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: 'Run', exact: true }).click();
-  await expect(page.getByText('Sub answer to: List three orchid colors.').first()).toBeVisible({ timeout: 15_000 });
+  // Unfolded while it runs, folded once done; a click opens it again.
+  const card = page.getByRole('button', { name: /Sub-agent/ });
+  await expect(card).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 });
   await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('Sub-agent', { exact: true })).toBeVisible();
+  await expect(card).toHaveAttribute('aria-expanded', 'false');
+  await card.click();
+  await expect(page.getByText('Sub answer to: List three orchid colors.').first()).toBeVisible();
   await page.getByRole('button', { name: 'Transcript' }).click();
   await expect(page.locator('pre').getByText('Sub answer to: List three orchid colors.')).toBeVisible();
+
+  // Opened again later, the finished card is folded.
+  await page.reload();
+  await page.getByText('Delegation chat', { exact: true }).click();
+  await expect(card).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('button', { name: 'Transcript' })).toHaveCount(0);
 });
 
 test('model picker fits a small window and drills down into a searchable list', async ({ page }) => {
@@ -380,7 +407,27 @@ test('context presets follow the model: local 4K–128K, cloud up to its window'
   await expect(panel.getByText('up to 1,048,576 · set by the provider')).toBeVisible();
   await expect(panel.getByRole('button', { name: '1M', exact: true })).toBeVisible();
   await expect(panel.getByRole('button', { name: '512K', exact: true })).toBeVisible();
-  await expect(panel.locator('input[type=number]').first()).toHaveValue('1048576');
+  const ctx = panel.getByLabel('Context window');
+  await expect(ctx).toHaveValue('1048576');
+  // Esc gives back the value from before typing, and keeps the panel open.
+  await ctx.fill('4096');
+  await ctx.press('Escape');
+  await expect(ctx).toHaveValue('1048576');
+  await ctx.fill('8192');
+  await ctx.press('Enter');
+  await expect(ctx).toHaveValue('8192');
+});
+
+test('the effort picker shows only what the model accepts', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /E2E Mock/ }).click();
+  const panel = page.locator('.popover-panel');
+  for (const name of ['Off', 'Low', 'Med', 'High']) await expect(panel.getByRole('button', { name, exact: true })).toBeVisible();
+  await page.getByTitle('Change model').click();
+  await page.getByPlaceholder('Search models').fill('kimi');
+  await page.getByPlaceholder('Search models').press('Enter');
+  for (const name of ['Low', 'High', 'Max']) await expect(panel.getByRole('button', { name, exact: true })).toBeVisible();
+  for (const name of ['Off', 'Med']) await expect(panel.getByRole('button', { name, exact: true })).toHaveCount(0);
 });
 
 test('files: right-click renames in place and moves to the Recycle Bin', async ({ page, request }) => {

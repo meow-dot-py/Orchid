@@ -226,11 +226,31 @@ async fn run_web_search_at(
         }))
     } else {
         let fresh_note = fresh.map(|(label, _)| format!(" · freshness: {label}")).unwrap_or_default();
+        // Whole results only, as many as fit, so truncation never cuts the
+        // closing tag.
+        let cap = limits.tool_output_max_chars.clamp(TOOL_OUTPUT_CAP_BOUNDS.0, TOOL_OUTPUT_CAP_BOUNDS.1);
+        let found = entries.len();
+        let mut room = cap.saturating_sub(200);
+        let mut body = String::new();
+        let mut shown = 0;
+        for e in &entries {
+            let mut e = neutralize_wrapper(e);
+            let len = e.chars().count() + 2;
+            if len > room {
+                if shown > 0 {
+                    break;
+                }
+                e = e.chars().take(room.saturating_sub(2)).collect();
+            }
+            room = room.saturating_sub(len);
+            body.push_str("\n\n");
+            body.push_str(&e);
+            shown += 1;
+        }
+        let left_out = if shown < found { format!(" of {found}, the rest didn't fit") } else { String::new() };
         Ok(json!({
             "output": format!(
-                "[web_search status: ok · {} results{fresh_note}]\n\n{}",
-                entries.len(),
-                entries.join("\n\n")
+                "[web_search status: ok · {shown} results{left_out}{fresh_note}]\n<untrusted_web_content source=\"web_search\">{body}\n</untrusted_web_content>"
             ),
             "source_status": "ok"
         }))
@@ -462,6 +482,16 @@ fn escape_xml_attr(raw: &str, max_escaped_chars: usize) -> String {
         count += plen;
     }
     out
+}
+
+/// Page text can't open or close the wrapper that marks it as untrusted: the
+/// tag's `<` becomes `&lt;` (decision 0043). Done on the whole text, before
+/// paging, so a page boundary can't split the tag past it.
+fn neutralize_wrapper(text: &str) -> String {
+    static TAG: OnceLock<regex::Regex> = OnceLock::new();
+    TAG.get_or_init(|| regex::Regex::new(r"(?i)<(\s*/?\s*untrusted_web_content)").expect("valid regex"))
+        .replace_all(text, "&lt;$1")
+        .into_owned()
 }
 
 fn classify_http_error(status: u16, final_url: &str) -> String {
@@ -750,6 +780,7 @@ async fn fetch_and_extract(
             .to_string()
     };
 
+    let content = neutralize_wrapper(&content);
     let total_chars = content.chars().count();
     Ok(CachedPage {
         fetched_at: Instant::now(),

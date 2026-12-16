@@ -2,6 +2,7 @@
 //! assistant round becomes `assistant{content, tool_calls}` followed by one
 //! `tool` message per call, so multi-round tool turns keep their real order.
 
+use super::think_split::{find_lone_close_tag, find_open_tag};
 use super::mentions::resolve_mentions;
 use super::prompt::build_system_prompt;
 use crate::library::{MessageRecord, SessionMeta};
@@ -47,9 +48,8 @@ impl Default for HistoryOpts {
 }
 
 /// Remove `<think>...</think>` and family `think_open..think_close` blocks
-/// (plus unclosed trailing open tags and stray closing tags) from assistant
-/// text before replaying it on the wire. Uses ASCII-only case folding so
-/// byte indices are always valid UTF-8 boundaries even with multi-byte chars.
+/// (an unclosed one runs to the end) and lone closing tags from assistant text
+/// before replaying it. Tags the answer only mentions stay (`think_split`).
 pub(crate) fn sanitize_thinking_text(text: &str, think_open: &str, think_close: &str) -> String {
     let mut pairs: Vec<(String, String)> = Vec::new();
     let custom_o = think_open.trim();
@@ -67,44 +67,42 @@ pub(crate) fn sanitize_thinking_text(text: &str, think_open: &str, think_close: 
     cur.trim().to_string()
 }
 
-fn strip_tag_pair(input: &str, open_low: &str, close_low: &str) -> String {
-    if open_low.is_empty() || close_low.is_empty() {
-        return input.to_string();
-    }
-    let lower = input.to_ascii_lowercase();
+fn strip_tag_pair(input: &str, open: &str, close: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while pos < input.len() {
-        if let Some(rel_o) = lower[pos..].find(open_low) {
-            let o_start = pos + rel_o;
-            out.push_str(&input[pos..o_start]);
-            let after_open = o_start + open_low.len();
-            if let Some(rel_c) = lower[after_open..].find(close_low) {
-                pos = after_open + rel_c + close_low.len();
-            } else {
-                // Unclosed trailing `<think>...`: drop to end of string.
-                pos = input.len();
+    let mut rest = input;
+    while let Some(o) = find_open_tag(rest, open) {
+        out.push_str(&rest[..o]);
+        let body = &rest[o + open.len()..];
+        // No closing tag: the block runs to the end.
+        rest = body.to_ascii_lowercase().find(close).map_or("", |c| &body[c + close.len()..]);
+    }
+    out.push_str(rest);
+    while let Some(c) = find_lone_close_tag(&out, close) {
+        out.replace_range(c..c + close.len(), "");
+    }
+    out
+}
+
+/// Rough prompt size in tokens (about 3 characters per token), used until the
+/// server reports real counts. An image counts as `per_image`, never by the
+/// length of its base64 data (04-inference §4.3, decision 0043).
+pub(crate) fn estimate_tokens(wire: &[Value], per_image: u32) -> u32 {
+    let (mut chars, mut images) = (0usize, 0u32);
+    for m in wire {
+        match m["content"].as_array() {
+            Some(parts) => {
+                for p in parts {
+                    if p["type"] == "image_url" {
+                        images += 1;
+                    } else {
+                        chars += p.to_string().len();
+                    }
+                }
             }
-        } else {
-            out.push_str(&input[pos..]);
-            break;
+            None => chars += m.to_string().len(),
         }
     }
-    // Strip any stray closing tags left over outside paired blocks.
-    let lower2 = out.to_ascii_lowercase();
-    let mut cleaned = String::with_capacity(out.len());
-    let mut p2 = 0usize;
-    while p2 < out.len() {
-        if let Some(rel_c) = lower2[p2..].find(close_low) {
-            let c_start = p2 + rel_c;
-            cleaned.push_str(&out[p2..c_start]);
-            p2 = c_start + close_low.len();
-        } else {
-            cleaned.push_str(&out[p2..]);
-            break;
-        }
-    }
-    cleaned
+    ((chars / 3) as u32).saturating_add(images.saturating_mul(per_image))
 }
 
 pub(crate) fn history_to_wire(
@@ -177,12 +175,9 @@ pub(crate) fn history_to_wire(
                 let last = a.rounds.len().saturating_sub(1);
                 for (ri, round) in a.rounds.iter().enumerate() {
                     signed.extend(round.signed_thinking.iter().cloned());
-                    let clean_content = if opts.strip_thinking
-                        && round.promoted_thinking
-                        && round.tool_calls.is_empty()
-                    {
-                        String::new()
-                    } else if opts.strip_thinking {
+                    // `promoted_thinking` rounds too: the user saw that text as
+                    // the answer, so the model must remember it (0043).
+                    let clean_content = if opts.strip_thinking {
                         sanitize_thinking_text(&round.content, &opts.think_open, &opts.think_close)
                     } else {
                         round.content.clone()
@@ -452,10 +447,13 @@ mod tests {
         use crate::library::{AssistantMessage, Round, StopReason};
 
         // Multi-byte Unicode (Turkish İ U+0130 expands under Unicode to_lowercase), paired, unclosed, stray.
-        let tricky = "İstanbul <THINK>secret\nmultiline</think> answer </think> <think>unclosed tail";
-        assert_eq!(sanitize_thinking_text(tricky, "<think>\n", "\n</think>\n\n"), "İstanbul  answer");
-        let custom = "before [THOUGHT]internal[/THOUGHT] after";
-        assert_eq!(sanitize_thinking_text(custom, "[THOUGHT]", "[/THOUGHT]"), "before  after");
+        let tricky = "İstanbul\n<THINK>secret\nmultiline</think> answer\n</think>\n<think>unclosed tail";
+        assert_eq!(sanitize_thinking_text(tricky, "<think>\n", "\n</think>\n\n"), "İstanbul\n answer");
+        let custom = "before\n[THOUGHT]internal[/THOUGHT] after";
+        assert_eq!(sanitize_thinking_text(custom, "[THOUGHT]", "[/THOUGHT]"), "before\n after");
+        // Tags an answer only mentions are part of it.
+        let mention = "Wrap it in `<think>` and `</think>`, or write <think> bare.\n```\n<think>\nplan\n</think>\n```";
+        assert_eq!(sanitize_thinking_text(mention, "<think>", "</think>"), mention);
 
         let tmp = TempDir::new().unwrap();
         let paths = RuntimePaths::for_test(tmp.path(), false);
@@ -483,14 +481,14 @@ mod tests {
             })
         };
 
-        // Round 0 carry + Round 1 promoted_thinking: carry + signed_thinking must survive while promoted thinking is omitted.
+        // Round 0 carry + Round 1 promoted_thinking: carry, signed_thinking and the promoted text (the answer the user saw) all survive.
         let records = vec![
             MessageRecord::User(UserMessage { id: "u1".into(), at: "2026-12-14T18:00:00Z".into(), text: "q1".into(), mentions: vec![] }),
             mk_asst(
                 "a1",
                 vec![
                     Round {
-                        content: "kept carry <think>drop me</think>".into(),
+                        content: "kept carry\n<think>drop me</think>".into(),
                         signed_thinking: vec![json!({"type": "thinking", "thinking": "sig", "signature": "abc"})],
                         ..Round::default()
                     },
@@ -508,7 +506,7 @@ mod tests {
         assert_eq!(wire_on[2]["role"], "assistant");
         let a_text = wire_on[2]["content"].as_str().unwrap();
         assert!(a_text.contains("kept carry"), "{a_text}");
-        assert!(!a_text.contains("drop me") && !a_text.contains("promoted reasoning"), "{a_text}");
+        assert!(!a_text.contains("drop me") && a_text.contains("promoted reasoning"), "{a_text}");
         assert_eq!(wire_on[2][SIGNED_THINKING].as_array().unwrap().len(), 1);
 
         // With strip_thinking = false, promoted text and raw <think> tags stay intact.

@@ -677,6 +677,7 @@ export default function App() {
           <Composer
             isEmptyState={isEmptyState}
             isGenerating={streamingActive && turnSession === activeSession?.id}
+            ready={Boolean(config)}
             busyElsewhere={streamingActive && turnSession !== activeSession?.id}
             session={activeSession}
             sessions={sessions}

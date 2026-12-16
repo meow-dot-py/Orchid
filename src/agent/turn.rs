@@ -3,7 +3,8 @@
 //! Generation safety (spec 04 §4): resolved budgets, the thinking-budget
 //! watchdog, the loop guard, the output cap and repeated-tool-call blocking.
 
-use super::history::{history_to_wire, sanitize_thinking_text, HistoryOpts};
+use super::history::{estimate_tokens, history_to_wire, sanitize_thinking_text, HistoryOpts};
+use super::think_split::find_lone_close_tag;
 use super::subagent;
 use super::mentions::resolve_mentions;
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
@@ -129,13 +130,6 @@ fn session_model(paths: &RuntimePaths, meta: &SessionMeta, default_id: &str) -> 
         Ok(None) => Err(format!("Model '{model_id}' not found in models.json.")),
         Err(e) => Err(format!("models.json error: {e}")),
     }
-}
-
-/// Rough prompt size in tokens (≈ 3 chars per token), only to keep
-/// `max_tokens` inside the context window.
-fn estimate_tokens(wire: &[Value]) -> u32 {
-    let chars: usize = wire.iter().map(|m| m.to_string().len()).sum();
-    (chars / 3) as u32
 }
 
 fn resolved_json(r: &Resolved, mode: TurnMode) -> Value {
@@ -318,7 +312,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             if cfg.thinking_budget_field.is_empty() { b } else { b + THINK_WATCHDOG_SLACK.max(b / 4) }
         });
         let http = build_provider_client(&cfg, ep.local, None)?;
-        let stream_policy = StreamPolicy::from_config(&cfg, ep.local);
+        let stream_policy = StreamPolicy::from_config(&cfg, &ep);
         let mut identical_calls: HashMap<String, usize> = HashMap::new();
 
         // 3. Round loop. The final allowed round runs without tools so the
@@ -347,8 +341,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
             // Context per round (05 §1 item 6).
             let used = match ctx_used {
-                Some(u) => u + estimate_tokens(&added_since),
-                None => estimate_tokens(&wire),
+                Some(u) => u.saturating_add(estimate_tokens(&added_since, cfg.limits.image_tokens_estimate)),
+                None => estimate_tokens(&wire, cfg.limits.image_tokens_estimate),
             };
             let room = ctx_len.saturating_sub(used).saturating_sub(256);
             if ctx_used.is_some() && room < cfg.limits.min_answer_tokens {
@@ -399,21 +393,20 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
             // A stray `</think>` in the text (no opening tag this round) means
             // the model reasoned in plain text first: move that part to thinking.
-            if let Some(pos) = round.content.find("</think>") {
-                if !round.content[..pos].contains("<think>") {
-                    let before = round.content[..pos].trim().to_string();
-                    let after = round.content[pos + "</think>".len()..].trim_start().to_string();
-                    if after.trim().is_empty() {
-                        round.content = before;
-                    } else {
-                        if !before.is_empty() {
-                            if !round.thinking.is_empty() {
-                                round.thinking.push_str("\n\n");
-                            }
-                            round.thinking.push_str(&before);
+            // A tag the answer only mentions stays in it (04 §4.3).
+            if let Some(pos) = find_lone_close_tag(&round.content, "</think>") {
+                let before = round.content[..pos].trim().to_string();
+                let after = round.content[pos + "</think>".len()..].trim_start().to_string();
+                if after.trim().is_empty() {
+                    round.content = before;
+                } else {
+                    if !before.is_empty() {
+                        if !round.thinking.is_empty() {
+                            round.thinking.push_str("\n\n");
                         }
-                        round.content = after;
+                        round.thinking.push_str(&before);
                     }
+                    round.content = after;
                 }
             }
             if res.usage.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
@@ -467,9 +460,6 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             let wire_content_for = |r: &Round| -> String {
                 if !cfg.guards.strip_thinking_history {
                     return r.content.clone();
-                }
-                if r.promoted_thinking {
-                    return String::new();
                 }
                 sanitize_thinking_text(&r.content, &resolved.think_open, &resolved.think_close)
             };
@@ -600,7 +590,9 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                 rounds[round_idx].tool_calls.push(rec);
             }
             if !images.is_empty() {
-                wire.push(json!({ "role": "user", "content": images }));
+                let shown = json!({ "role": "user", "content": images });
+                added_since.push(shown.clone());
+                wire.push(shown);
             }
             let only_tasks = rounds[round_idx].tool_calls.iter().all(|c| FREE_ROUND_TOOLS.contains(&c.name.as_str()));
             if only_tasks && !rounds[round_idx].tool_calls.is_empty() && free_rounds < free_cap {

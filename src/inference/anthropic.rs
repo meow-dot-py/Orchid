@@ -30,6 +30,12 @@ pub const SIGNED_THINKING: &str = "_signed_thinking";
 /// request. Stripped by `strip_private` before sending to non-Anthropic APIs.
 pub const THINKING_ENABLED: &str = "_thinking_enabled";
 
+/// Top-level private wire key: what `thinking` must hold for this model to
+/// stop thinking (`thinking_off` in families.json; `{}` leaves the field
+/// out). Missing: the model can't stop, so it gets the lowest effort
+/// (04-inference §1.2, decision 0043).
+pub const THINKING_OFF: &str = "_thinking_off";
+
 /// The shipped `anthropic` preset (request extras and headers).
 fn preset() -> Value {
     crate::inference::providers::presets()["presets"]
@@ -47,6 +53,7 @@ pub fn preset_headers() -> Map<String, Value> {
 pub fn strip_private(payload: &mut Value) {
     if let Some(obj) = payload.as_object_mut() {
         obj.remove(THINKING_ENABLED);
+        obj.remove(THINKING_OFF);
     }
     if let Some(msgs) = payload["messages"].as_array_mut() {
         for m in msgs {
@@ -79,8 +86,10 @@ fn user_blocks(content: &Value) -> Vec<Value> {
     }
 }
 
-fn assistant_blocks(m: &Value) -> Vec<Value> {
-    let mut blocks: Vec<Value> = m[SIGNED_THINKING].as_array().cloned().unwrap_or_default();
+/// `signed`: replay the turn's signed thinking. Only with thinking on, since
+/// the setting that allows an edited history goes with it.
+fn assistant_blocks(m: &Value, signed: bool) -> Vec<Value> {
+    let mut blocks: Vec<Value> = m[SIGNED_THINKING].as_array().filter(|_| signed).cloned().unwrap_or_default();
     if let Some(t) = m["content"].as_str().filter(|t| !t.trim().is_empty()) {
         blocks.push(json!({ "type": "text", "text": t }));
     }
@@ -94,6 +103,10 @@ fn assistant_blocks(m: &Value) -> Vec<Value> {
 
 /// Translate an OpenAI-shape chat payload into a Messages API body.
 pub fn to_request(payload: &Value) -> Value {
+    let wants_off = payload[THINKING_ENABLED].as_bool() == Some(false)
+        || matches!(payload["reasoning_effort"].as_str(), Some("off" | "none"));
+    let off_value = payload[THINKING_OFF].as_object();
+    let thinking_off = wants_off && off_value.is_some();
     let mut system: Vec<String> = Vec::new();
     let mut messages: Vec<(String, Vec<Value>)> = Vec::new();
     for m in payload["messages"].as_array().into_iter().flatten() {
@@ -105,7 +118,7 @@ pub fn to_request(payload: &Value) -> Value {
                 continue;
             }
             Some("user") => ("user", user_blocks(&m["content"])),
-            Some("assistant") => ("assistant", assistant_blocks(m)),
+            Some("assistant") => ("assistant", assistant_blocks(m, !thinking_off)),
             Some("tool") => {
                 let text = match &m["content"] {
                     Value::String(s) => s.clone(),
@@ -136,7 +149,7 @@ pub fn to_request(payload: &Value) -> Value {
     let max_tokens = payload["max_tokens"]
         .as_u64()
         .filter(|&n| n > 0)
-        .unwrap_or(16384);
+        .unwrap_or_else(|| crate::profile::config::AppConfig::default().anthropic_default_max_output.into());
     body.insert("max_tokens".into(), json!(max_tokens));
     if !system.is_empty() {
         body.insert("system".into(), json!([{ "type": "text", "text": system.join("\n\n") }]));
@@ -161,9 +174,9 @@ pub fn to_request(payload: &Value) -> Value {
             .collect();
         body.insert("tools".into(), Value::Array(defs));
     }
-    let thinking_off = payload[THINKING_ENABLED].as_bool() == Some(false)
-        || matches!(payload["reasoning_effort"].as_str(), Some("off" | "none"));
-    if !thinking_off {
+    if wants_off && !thinking_off {
+        body.insert("output_config".into(), json!({ "effort": "low" }));
+    } else if !thinking_off {
         if let Some(effort) = payload["reasoning_effort"].as_str() {
             let mapped = match effort {
                 "med" => "medium",
@@ -176,10 +189,13 @@ pub fn to_request(payload: &Value) -> Value {
         body.insert("stream".into(), json!(true));
     }
     // Thinking (adaptive, summarized, drop-on-mismatch) and caching: data.
-    // When thinking is off, omit only `thinking` while keeping `cache_control`.
+    // When thinking is off, `thinking` holds the model's own off value.
     if let Some(extra) = preset()["request"].as_object() {
         for (k, v) in extra {
             if thinking_off && k == "thinking" {
+                if let Some(v) = off_value.filter(|v| !v.is_empty()) {
+                    body.insert(k.clone(), json!(v));
+                }
                 continue;
             }
             body.insert(k.clone(), v.clone());

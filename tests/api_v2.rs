@@ -117,6 +117,7 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
             .unwrap_or(raw_task)
             .to_string();
         let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
+        let used_tool = body["messages"].as_array().is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
         let stream = async_stream::stream! {
             if task.contains("HANG") {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -131,6 +132,17 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
                         "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt", "start_line": 1, "end_line": 5 }).to_string() } }] } }] })));
                 } else {
                     yield Ok(sse(json!({ "choices": [{ "delta": { "content": "partial summary after limit" } }] })));
+                }
+            } else if task.contains("LOOK_AT_IMAGE") && !used_tool {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_v",
+                    "function": { "name": "view_image", "arguments": json!({ "path": "files/shot.png" }).to_string() } }] } }] })));
+            } else if task.contains("READ_THEN_STALL") {
+                if used_tool {
+                    yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "content": "Half of the summary." } }] })));
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_s",
+                        "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt" }).to_string() } }] } }] })));
                 }
             } else if task.contains("COPY_AND_READ") && !after_tool {
                 yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [
@@ -2196,4 +2208,138 @@ async fn test_phase_7_12_schemas_subagent_provenance_and_max_rounds() {
     }).cloned().expect("override sub-agent request");
     let sub_sys3 = sub_req3["messages"][0]["content"].as_str().unwrap();
     assert!(sub_sys3.contains("custom override rules") && !sub_sys3.contains("paging sequentially"), "{sub_sys3}");
+}
+
+// ---- Phase 7.13 (decision 0043) --------------------------------------------------
+
+impl H {
+    /// Add a native Claude model served by the mock.
+    async fn add_claude(&self, id: &str, remote: &str) -> String {
+        let port = orchid::profile::config::load_config(&self.paths).unwrap().llama_port;
+        self.c.put(self.url("/providers")).json(&json!({ "providers": [{ "id": "anthropic", "kind": "anthropic", "label": "Anthropic", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
+        self.c.put(self.url("/providers/anthropic/key")).json(&json!({ "key": "sk-test" })).send().await.unwrap();
+        self.c.put(self.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+        let mut reg = orchid::profile::config::load_models(&self.paths).unwrap();
+        reg.models.push(ModelProfile { id: id.into(), label: "Claude".into(), provider: "anthropic".into(), remote_model: Some(remote.into()), supports_thinking: true, default_ctx: 200000, ..ModelProfile::default() });
+        save_models(&self.paths, reg).unwrap();
+        let v: Value = self.post("/sessions", json!({ "model_id": id, "patch": {} })).await.json().await.unwrap();
+        v["session"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// A picture whose base64 alone would overflow the context.
+    async fn add_shot(&self, sid: &str) {
+        let mut png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.resize(700_000, 7);
+        let form = multipart::Form::new().part("files", multipart::Part::bytes(png).file_name("shot.png").mime_str("image/png").unwrap());
+        assert_eq!(self.c.post(self.url(&format!("/sessions/{sid}/files"))).multipart(form).send().await.unwrap().status(), 200);
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.mock.seen.lock().unwrap().clone()
+    }
+}
+
+/// Row 1: an image counts as a fixed number of tokens, not by its base64, so
+/// the answer keeps its room: a mention, `view_image` in a sub-agent, Claude.
+#[tokio::test]
+async fn test_images_leave_room_for_the_answer() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "model": { "vision": true }, "permissions": { "agents": "auto" } })).await;
+    h.add_shot(&sid).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("a picture"));
+    let t = h.send(&sid, "what is this?", json!(["shot.png"])).await;
+    h.finished(&t).await;
+    let main = h.requests().into_iter().find(|b| b["stream"] == true).unwrap();
+    assert!(main["messages"].to_string().contains("base64"));
+    assert!(main["max_tokens"].as_u64().unwrap() > 8000, "mention: {}", main["max_tokens"]);
+
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "LOOK_AT_IMAGE" }) },
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "ask a sub-agent", json!([])).await;
+    h.finished(&t).await;
+    let sub = h.requests().into_iter().rfind(|b| b["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent"))).unwrap();
+    assert!(sub["messages"].to_string().contains("base64"), "the sub-agent saw the picture");
+    assert!(sub["max_tokens"].as_u64().unwrap() > 8000, "sub-agent: {}", sub["max_tokens"]);
+
+    let sid = h.add_claude("an-opus", "claude-opus-5-5").await;
+    h.add_shot(&sid).await;
+    let t = h.send(&sid, "what is this?", json!(["shot.png"])).await;
+    h.finished(&t).await;
+    let claude = h.requests().into_iter().find(|b| b["anthropic"]["stream"] == true).unwrap();
+    assert!(claude["anthropic"]["max_tokens"].as_u64().unwrap() > 8000, "Claude: {}", claude["anthropic"]["max_tokens"]);
+}
+
+/// Rows 2 and 3: the model remembers the answer the user saw, and an answer
+/// that mentions think tags is neither cut on screen nor in history.
+#[tokio::test]
+async fn test_promoted_answers_and_quoted_tags_are_remembered() {
+    const OPEN: &str = "Wrap it in the `<think>` tag first. KEEP-A";
+    const CLOSE: &str = "Look for `</think>` to know it ended. KEEP-B";
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().extend([Script::ReasoningOnly("Option 2: use Axum."), Script::Text(OPEN), Script::Text(CLOSE), Script::Text("bye")]);
+    for (q, want) in [("which one?", "Option 2: use Axum."), ("how do I open it?", OPEN), ("and close it?", CLOSE), ("thanks", "bye")] {
+        let t = h.send(&sid, q, json!([])).await;
+        let fin = h.finished(&t).await;
+        assert_eq!(fin["data"]["message"]["rounds"][0]["content"], want, "shown for {q}");
+    }
+    let last = h.requests().into_iter().rfind(|b| b["stream"] == true).unwrap();
+    let said: Vec<&str> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").filter_map(|m| m["content"].as_str()).collect();
+    assert_eq!(said, ["Option 2: use Axum.", OPEN, CLOSE]);
+}
+
+/// Row 7: thinking on, then Off, on Claude: the off value goes out alone and
+/// no signed block follows; a title for a model that can't stop thinking gets
+/// the lowest effort and room to think.
+#[tokio::test]
+async fn test_claude_off_mid_chat_and_title_room() {
+    let h = H::new().await;
+    let sid = h.add_claude("an-sonnet", "claude-sonnet-5-5").await;
+    let t = h.send(&sid, "what is 2+2?", json!([])).await;
+    h.finished(&t).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "model": { "effort": "off" } })).send().await.unwrap();
+    let t = h.send(&sid, "and 3+3?", json!([])).await;
+    h.finished(&t).await;
+    let reqs: Vec<Value> = h.requests().into_iter().filter(|b| b["anthropic"]["stream"] == true).map(|b| b["anthropic"].clone()).collect();
+    assert!(reqs[1].to_string().contains("SIG-abc"), "signed block replayed while thinking is on");
+    let off = &reqs[2];
+    assert_eq!(off["thinking"], json!({ "type": "between_tools" }), "{off}");
+    assert!(off.get("output_config").is_none() && !off.to_string().contains("SIG-abc"), "{off}");
+
+    let h = H::new().await;
+    let sid = h.add_claude("an-opus", "claude-opus-5-5").await;
+    let t = h.send(&sid, "what is 2+2?", json!([])).await;
+    h.finished(&t).await;
+    h.wait("title", |e| e["type"] == "session.updated" && e["data"]["session"]["title_is_provisional"] == false).await;
+    let title = h.requests().into_iter().find(|b| b.get("anthropic").is_some() && b["anthropic"]["stream"] != true).unwrap()["anthropic"].clone();
+    assert_eq!(title["output_config"]["effort"], "low", "{title}");
+    let helper = orchid::profile::config::AppConfig::default().helper;
+    assert_eq!(title["max_tokens"], helper.max_tokens + helper.thinking_room);
+}
+
+/// Row 9: a sub-agent out of time keeps its rounds, files, partial answer and
+/// transcript.
+#[tokio::test]
+async fn test_timed_out_subagent_keeps_its_work() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "agents": "auto" } })).await;
+    orchid::library::write_file_text(&h.paths, &sid, "info.txt", "facts").unwrap();
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "subagent_timeout_s": 10 } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "READ_THEN_STALL" }) },
+        Script::Text("noted"),
+    ]);
+    let t = h.send(&sid, "delegate it", json!([])).await;
+    let fin = h.finished(&t).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    let out = call["output"].as_str().unwrap();
+    assert!(out.contains("Error [timeout]") && out.contains("Half of the summary."), "{out}");
+    assert_eq!((call["status"].as_str(), call["agent_rounds"].as_u64()), (Some("timeout"), Some(2)));
+    let done = h.wait("agent.finished", |e| e["type"] == "agent.finished").await;
+    assert_eq!(done["data"]["files_opened"], json!(["files/info.txt"]), "{done}");
+    let tr = h.get(&format!("/sessions/{sid}/agents/{}", call["agent_id"].as_str().unwrap())).await;
+    assert_eq!(tr["header"]["rounds_used"], 2, "{tr}");
+    assert!(tr.to_string().contains("Half of the summary."), "{tr}");
 }

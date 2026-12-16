@@ -216,9 +216,9 @@ pub struct Round {
     /// replayed unchanged on later requests (04-inference §1.2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signed_thinking: Vec<serde_json::Value>,
-    /// True when empty `content` caused `thinking` to be promoted into
-    /// `content` for UI display; excluded from wire replay when
-    /// `guards.strip_thinking_history` is on (05-agent §3, decision 0042).
+    /// True when the server filed the whole answer as reasoning and it was
+    /// promoted into `content`. Replayed like any answer: the user saw it
+    /// (05-agent §3, decision 0043).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub promoted_thinking: bool,
 }

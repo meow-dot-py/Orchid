@@ -151,7 +151,7 @@ fn test_dynamic_cloud_efforts_and_auto_max_tokens() {
     };
     assert_eq!(
         families.effort_levels_for(&claude),
-        vec!["off", "low", "medium", "high", "xhigh", "max"]
+        vec!["low", "medium", "high", "xhigh", "max"]
     );
     let r_claude_off = resolve(ResolveInput {
         families: &families,
@@ -164,7 +164,9 @@ fn test_dynamic_cloud_efforts_and_auto_max_tokens() {
         anthropic: true,
         policy: GenerationPolicy::default(),
     });
-    assert!(!r_claude_off.thinks);
+    // Opus 5.5 can't stop thinking: a saved "off" becomes its lowest level.
+    assert!(r_claude_off.thinks);
+    assert_eq!(r_claude_off.effective_effort.as_ref().map(Effort::as_str), Some("low"));
     assert_eq!(r_claude_off.max_tokens, Some(32000));
 }
 
@@ -286,7 +288,9 @@ fn test_families_catalog_routing_matrix_and_omit_cloud_samplers() {
         ..Default::default()
     };
 
-    let cases: &[(&str, Option<&str>, bool, &str, &[&str])] = &[
+    // (id, remote model, thinks, family, effort levels)
+    type Case = (&'static str, Option<&'static str>, bool, &'static str, &'static [&'static str]);
+    let cases: &[Case] = &[
         ("nvidia-z-ai-glm-5.3-flash", Some("z-ai/glm-5.3-flash"), true, "glm-5.3", &["low", "high", "max"]),
         ("z-glm-5.4", Some("glm-5.4"), true, "glm-5.3", &["low", "high", "max"]),
         ("z-glm-5.2", Some("glm-5.2"), true, "glm-5.2", &["none", "low", "medium", "high", "max"]),
@@ -295,7 +299,10 @@ fn test_families_catalog_routing_matrix_and_omit_cloud_samplers() {
         ("nv-inkling", Some("thinkingmachines/inkling-2-mini"), true, "inkling", &["none", "minimal", "low", "medium", "high", "xhigh"]),
         ("nv-kimi-k3", Some("moonshotai/kimi-k3.1-pro"), true, "kimi-k3", &["low", "high", "max"]),
         ("nv-kimi-k2", Some("moonshotai/kimi-k2.5"), true, "kimi", &[]),
-        ("anth-opus", Some("claude-opus-5-5"), true, "claude", &["off", "low", "medium", "high", "xhigh", "max"]),
+        ("anth-opus", Some("claude-opus-5-5"), true, "claude-5.5", &["low", "medium", "high", "xhigh", "max"]),
+        ("anth-sonnet", Some("claude-sonnet-5-5"), true, "claude-sonnet-5.5", &["off", "low", "medium", "high", "xhigh", "max"]),
+        ("anth-46", Some("claude-sonnet-4-6"), true, "claude-4.6", &["off", "low", "medium", "high", "max"]),
+        ("anth-new", Some("claude-poem-7"), true, "claude", &["low", "medium", "high"]),
         ("g-neon", Some("gemini-4-neon"), true, "gemini-4-flagship", &["low", "medium", "high", "xhigh"]),
         ("g-carbon", Some("gemini-4-carbon"), true, "gemini-4", &["low", "medium", "high"]),
         ("g-3pro", Some("gemini-3-pro-preview"), true, "gemini-3-pro", &["low", "high"]),
@@ -435,4 +442,46 @@ fn test_families_catalog_routing_matrix_and_omit_cloud_samplers() {
     let mut p_local = Map::new();
     apply_to_payload(&r_local, &mut p_local, true, 32768, "thinking_budget_tokens");
     assert!(p_local.contains_key("temperature") && p_local.contains_key("top_p"));
+}
+
+/// "Off" per Claude family (04-inference §1.2, decision 0043): each model's
+/// own off value, or the lowest effort where thinking can't stop.
+#[test]
+fn test_claude_thinking_off_per_family() {
+    let families = Families::shipped();
+    let body = |remote: &str, effort: &str, thinking: bool| {
+        let model = ModelProfile { id: "c".into(), provider: "anthropic".into(), remote_model: Some(remote.into()), supports_thinking: thinking, ..Default::default() };
+        let r = resolve(ResolveInput {
+            families: &families, model: &model, effort: Effort::new(effort), custom: None, ctx_len: 200000, prompt_tokens_estimate: 0,
+            local: false, anthropic: true, policy: GenerationPolicy::default(),
+        });
+        let mut p = Map::new();
+        p.insert("messages".into(), json!([{ "role": "user", "content": "hi" }]));
+        apply_to_payload(&r, &mut p, false, 200000, "");
+        let b = orchid::inference::anthropic::to_request(&Value::Object(p));
+        (b["thinking"].clone(), b["output_config"]["effort"].clone())
+    };
+    for (remote, thinking, effort) in [
+        ("claude-opus-5-5", json!("adaptive"), json!("low")),
+        ("claude-fable-5-2", json!("adaptive"), json!("low")),
+        ("claude-poem-7", json!("adaptive"), json!("low")),
+        ("claude-sonnet-5-5", json!("between_tools"), Value::Null),
+        ("claude-opus-5", json!("disabled"), Value::Null),
+        ("claude-haiku-5-5", json!("disabled"), Value::Null),
+        ("claude-opus-4-7", json!("disabled"), Value::Null),
+        ("claude-sonnet-4-6", json!("disabled"), Value::Null),
+        ("claude-haiku-4-5", Value::Null, Value::Null),
+    ] {
+        for model_thinks in [true, false] {
+            let (t, e) = body(remote, "off", model_thinks);
+            assert_eq!((&t["type"], &e), (&thinking, &effort), "{remote} off, supports_thinking={model_thinks}");
+            if t["type"] != "adaptive" && !t.is_null() {
+                assert_eq!(t.as_object().unwrap().len(), 1, "nothing else goes with it: {t}");
+            }
+        }
+    }
+    let (t, e) = body("claude-sonnet-5-5", "high", true);
+    assert_eq!((t["type"].as_str(), e.as_str()), (Some("adaptive"), Some("high")));
+    // xhigh never turns into the dearer max.
+    assert_eq!(body("claude-sonnet-4-6", "xhigh", true).1, "high");
 }

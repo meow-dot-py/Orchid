@@ -74,13 +74,22 @@ pub(crate) async fn non_streaming_llm_helper(
             for (k, v) in crate::inference::generation::effort_fields(&wire, ep.local) {
                 payload.insert(k, v);
             }
+            // The model can't stop thinking: leave it room (04 §1.2).
+            if !ep.local && !eff.is_off() {
+                payload.insert("max_tokens".into(), json!(cfg.helper.max_tokens.saturating_add(cfg.helper.thinking_room)));
+            }
         }
     }
-    payload.insert(crate::inference::anthropic::THINKING_ENABLED.into(), json!(false));
+    if let Some(m) = model.as_ref().filter(|_| ep.anthropic) {
+        payload.insert(crate::inference::anthropic::THINKING_ENABLED.into(), json!(false));
+        if let Some(off) = &families.for_model(m).thinking_off {
+            payload.insert(crate::inference::anthropic::THINKING_OFF.into(), json!(off));
+        }
+    }
 
     let total = Duration::from_secs(cfg.limits.helper_timeout_s.max(1));
     let client = build_provider_client(&cfg, ep.local, Some(total))?;
-    let mut policy = StreamPolicy::from_config(&cfg, ep.local);
+    let mut policy = StreamPolicy::from_config(&cfg, &ep);
     // Helper calls enforce `helper_timeout_s` across retries, backoff and JSON read.
     policy.idle_timeout = None;
     let mut payload = Value::Object(payload);
@@ -128,9 +137,6 @@ fn transcript(records: &[MessageRecord], strip_thinking: bool) -> String {
                         };
                         let first = c.output.lines().next().unwrap_or("").chars().take(160).collect::<String>();
                         out.push(format!("tool {} ({status}): {first}", c.name));
-                    }
-                    if strip_thinking && round.promoted_thinking {
-                        continue;
                     }
                     let text = if strip_thinking {
                         super::history::sanitize_thinking_text(&round.content, "<think>", "</think>")

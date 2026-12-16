@@ -8,6 +8,7 @@
 //! sub-agent. Cloud sub-agents run in parallel.
 
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
+use super::history::estimate_tokens;
 use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
@@ -35,6 +36,8 @@ const DEFAULT_TOOLS: &[&str] = &["calc", "files_read"];
 const FILE_MAX_CHARS: usize = 20_000;
 /// Session extra field: providers this session confirmed for delegation.
 const CONFIRMED_KEY: &str = "cloud_confirmed_providers";
+/// How long a timed-out sub-agent gets to stop its tool and save its work.
+const WRAP_UP: Duration = Duration::from_secs(10);
 /// Cap recorded opened files in provenance metadata.
 const MAX_PROVENANCE_FILES: usize = 50;
 
@@ -299,21 +302,22 @@ async fn run_one(ctx: &TurnCtx<'_>, main: &ModelProfile, round_idx: usize, mut r
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let timeout = Duration::from_secs(cfg.limits.subagent_timeout_s.max(10));
     let stop = ctx.stop.child_token();
-    let outcome = tokio::time::timeout(timeout, run_agent(ctx, main, &agent_id, &plan, &stop)).await;
-    let (stop_reason, answer, error, rounds_used, files_opened, timed_out) = match outcome {
-        Ok((sr, ans, err, r, f)) => (sr, ans, err, r, f, false),
+    let mut run = std::pin::pin!(run_agent(ctx, main, &agent_id, &plan, &stop));
+    let (outcome, timed_out) = match tokio::time::timeout(timeout, &mut run).await {
+        Ok(r) => (Some(r), false),
         Err(_) => {
+            // Stop it and let it wrap up, so its rounds, files, partial answer
+            // and transcript survive (05-agent §13, decision 0043).
             stop.cancel();
-            (
-                StopReason::Error,
-                String::new(),
-                Some(format!("timed out after {} s", timeout.as_secs())),
-                0,
-                Vec::new(),
-                true,
-            )
+            (tokio::time::timeout(WRAP_UP, &mut run).await.ok(), true)
         }
     };
+    let (mut stop_reason, answer, mut error, rounds_used, files_opened) =
+        outcome.unwrap_or((StopReason::Error, String::new(), None, 0, Vec::new()));
+    if timed_out {
+        stop_reason = StopReason::Error;
+        error = Some(format!("timed out after {} s", timeout.as_secs()));
+    }
     rec.agent_rounds = Some(rounds_used);
     ctx.send(
         "agent.finished",
@@ -551,7 +555,8 @@ async fn agent_rounds(
         effort: plan.effort.clone(),
         custom: None,
         ctx_len,
-        prompt_tokens_estimate: ((system.len() + wire_user_text.len()) / 3) as u32,
+        // Sized before every round (below).
+        prompt_tokens_estimate: 0,
         local: ep.local,
         anthropic: ep.anthropic,
         policy: GenerationPolicy::from_config(cfg),
@@ -561,7 +566,7 @@ async fn agent_rounds(
         Ok(c) => c,
         Err(e) => return (StopReason::Error, String::new(), Some(e), 0, Vec::new()),
     };
-    let stream_policy = StreamPolicy::from_config(cfg, ep.local);
+    let stream_policy = StreamPolicy::from_config(cfg, ep);
     crate::inference::generation::apply_guards(&mut resolved, &cfg.guards);
     // 0 = no limit (05-agent §14); the sub-agent timeout still applies.
     let max_rounds = if cfg.limits.subagent_max_rounds == 0 { usize::MAX } else { cfg.limits.subagent_max_rounds };
@@ -570,13 +575,19 @@ async fn agent_rounds(
     let mut stop_reason = StopReason::Done;
     let mut error: Option<String> = None;
 
+    // The server's own count of the last round, and how many messages it covers.
+    let mut used: Option<(u32, usize)> = None;
+
     for r in 0..=max_rounds {
         if stop.is_cancelled() {
             stop_reason = StopReason::User;
             break;
         }
         let tools_allowed = r < max_rounds && !schemas.is_empty();
-        let est = (wire.iter().map(|m| m.to_string().len()).sum::<usize>() / 3) as u32;
+        let est = match used {
+            Some((tokens, sent)) => tokens.saturating_add(estimate_tokens(&wire[sent..], cfg.limits.image_tokens_estimate)),
+            None => estimate_tokens(&wire, cfg.limits.image_tokens_estimate),
+        };
         let room = ctx_len.saturating_sub(est).saturating_sub(256);
         resolved.max_tokens = max_tokens_cap.map(|cap| cap.min(room.max(256)).max(1));
         let mut payload = Map::new();
@@ -607,6 +618,10 @@ async fn agent_rounds(
                 break;
             }
         };
+        let count = |k: &str| res.usage["usage"][k].as_u64().unwrap_or(0) as u32;
+        if count("prompt_tokens") > 0 {
+            used = Some((count("prompt_tokens").saturating_add(count("completion_tokens")), wire.len() + 1));
+        }
         match &res.end {
             StreamEnd::Loop { channel, hit } => {
                 round.loop_guard = Some(LoopInfo { channel: channel.to_string(), sample: hit.sample.clone(), repeats: hit.repeats });
@@ -687,7 +702,14 @@ async fn agent_rounds(
     }
 
     let rounds_used = rounds.len();
-    let answer = rounds.last().map(|r| r.content.clone()).unwrap_or_default();
+    // Only the time limit stops a sub-agent whose main turn is still running.
+    if stop.is_cancelled() && !ctx.stop.is_cancelled() {
+        stop_reason = StopReason::Error;
+        error = Some(format!("timed out after {} s", cfg.limits.subagent_timeout_s.max(10)));
+    }
+    // Cut short: the last text it wrote is the partial answer.
+    let cut = matches!(stop_reason, StopReason::Error | StopReason::User);
+    let answer = rounds.iter().rev().map(|r| r.content.clone()).find(|c| !cut || !c.trim().is_empty()).unwrap_or_default();
     save_transcript(ctx, agent_id, plan, &started_at, &user_text, rounds, rounds_used, &files_opened, stop_reason, error.clone());
     (stop_reason, answer, error, rounds_used, files_opened)
 }

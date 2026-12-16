@@ -68,7 +68,7 @@ impl Effort {
         if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(&self.0)) {
             return Some(Effort::new(exact));
         }
-        // 2. Known spelling alias (`off` <-> `none`, `med` <-> `medium`, `max` <-> `xhigh`).
+        // 2. Known spelling alias (`off` <-> `none`, `med` <-> `medium`).
         if let Some(alias) = effort_alias(&self.0) {
             if let Some(hit) = supported.iter().find(|s| s.eq_ignore_ascii_case(alias)) {
                 return Some(Effort::new(hit));
@@ -108,8 +108,6 @@ pub(crate) fn effort_alias(level: &str) -> Option<&'static str> {
         "none" => Some("off"),
         "med" => Some("medium"),
         "medium" => Some("med"),
-        "max" => Some("xhigh"),
-        "xhigh" => Some("max"),
         _ => None,
     }
 }
@@ -121,7 +119,9 @@ pub(crate) fn effort_rank(level: &str) -> Option<i32> {
         "low" => Some(2),
         "med" | "medium" => Some(3),
         "high" => Some(4),
-        "xhigh" | "max" => Some(5),
+        // A tie goes to the lower one, so `xhigh` never turns into `max`.
+        "xhigh" => Some(5),
+        "max" => Some(6),
         _ => None,
     }
 }
@@ -175,6 +175,8 @@ mod tests {
         assert_eq!(Effort::med().resolve_for(&kimi, "nearest").unwrap().as_str(), "low");
         // off (rank 0) -> nearest is low (2).
         assert_eq!(Effort::off().resolve_for(&kimi, "nearest").unwrap().as_str(), "low");
+        // xhigh sits between high and max: the cheaper one.
+        assert_eq!(Effort::new("xhigh").resolve_for(&kimi, "nearest").unwrap().as_str(), "high");
         // default policy picks middle entry ("high").
         assert_eq!(Effort::off().resolve_for(&kimi, "default").unwrap().as_str(), "high");
 

@@ -2,7 +2,7 @@
 // user is clearing or typing intermediate text (e.g. deleting "16384" to type
 // "1048576", or typing "0." before "0.05"). Commits valid values live so Save
 // buttons activate immediately, and normalizes/reverts only on blur or Enter.
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 interface BaseProps {
   className?: string;
@@ -68,6 +68,9 @@ export function NumberInput(props: Props) {
   const formatVal = (v: number | null | undefined) => (v === null || v === undefined || Number.isNaN(v) ? '' : String(v));
   const [text, setText] = useState(() => formatVal(value));
   const [focused, setFocused] = useState(false);
+  // The value when the box got focus: Esc goes back to it.
+  const before = useRef(value);
+  const cancelled = useRef(false);
 
   useEffect(() => {
     if (!focused) {
@@ -135,7 +138,11 @@ export function NumberInput(props: Props) {
     if (e.key === 'Enter') {
       commit(text);
     } else if (e.key === 'Escape') {
-      setText(formatVal(value));
+      cancelled.current = true;
+      e.stopPropagation();
+      setText(formatVal(before.current));
+      if (props.nullable) props.onChange(before.current ?? null);
+      else if (typeof before.current === 'number') props.onChange(before.current);
       e.currentTarget.blur();
     } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && step) {
       e.preventDefault();
@@ -161,11 +168,15 @@ export function NumberInput(props: Props) {
       disabled={disabled}
       className={className}
       value={text}
-      onFocus={() => setFocused(true)}
+      onFocus={() => {
+        before.current = value;
+        cancelled.current = false;
+        setFocused(true);
+      }}
       onChange={(e) => handleChange(e.target.value)}
       onBlur={() => {
         setFocused(false);
-        commit(text);
+        if (!cancelled.current) commit(text);
       }}
       onKeyDown={handleKeyDown}
     />

@@ -35,6 +35,8 @@ interface ComposerProps {
   isEmptyState: boolean;
   isGenerating: boolean;
   busyElsewhere?: boolean;
+  /** False until Orchid's first data arrived: a message waits for it. */
+  ready: boolean;
   session: SessionDetail | null;
   sessions: SessionSummary[];
   files: SessionFileInfo[];
@@ -176,12 +178,18 @@ export function Composer(props: ComposerProps) {
 
   const [queueNote, setQueueNote] = useState<string | null>(null);
 
+  const sendWhenReady = useRef(false);
+
   /** Enter sends (or queues while a turn runs); Ctrl+Enter interrupts
    *  (spec 07-ui §7, decision 0020). */
   const handleSubmit = (interrupt = false) => {
     if (props.busyElsewhere) return;
     const trimmed = text.trim();
     if (!trimmed && props.mentions.length === 0) return;
+    if (!props.ready) {
+      sendWhenReady.current = true;
+      return;
+    }
 
     if (props.isGenerating) {
       const expanded = expandCommand(trimmed);
@@ -227,6 +235,14 @@ export function Composer(props: ComposerProps) {
     setPopover(null);
     props.onSend(trimmed);
   };
+
+  // Enter was pressed while Orchid was still loading: send it now.
+  useEffect(() => {
+    if (!props.ready || !sendWhenReady.current) return;
+    sendWhenReady.current = false;
+    handleSubmit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.ready]);
 
   /** `/name args` of a prompt command becomes its template. */
   const expandCommand = (trimmed: string) => {

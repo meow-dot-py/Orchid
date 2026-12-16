@@ -341,12 +341,9 @@ async fn test_provider_on_this_pc() {
     let fin = h.turn(&sid).await;
     assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
     // (pc_chat answers 400 when a key is sent, so "done" also proves none was.)
-    let seen = h.cloud.seen.lock().unwrap();
-    assert!(!seen.is_empty());
-    let pc_body = &seen[0].1;
+    let pc_body = h.cloud.seen.lock().unwrap().first().expect("a request").1.clone();
     assert!(pc_body.get("max_tokens").is_none(), "Auto max_tokens omitted when model has no max_output: {pc_body}");
     assert!(pc_body.get("_thinking_enabled").is_none(), "private marker stripped on non-Anthropic providers: {pc_body}");
-    drop(seen);
 
     // Unmarked, the same address is treated as a cloud provider again.
     let (st, _) = h.put("/providers", json!({ "providers": [{ "id": "pc", "kind": "openai", "label": "PC Box", "base_url": pc_base }] })).await;
@@ -384,6 +381,7 @@ async fn test_provider_retry_end_to_end_and_config_ranges() {
         "limits.provider_retries",
         "limits.provider_retry_max_wait_s",
         "limits.stream_idle_timeout_s",
+        "limits.stream_idle_timeout_on_pc_s",
     ] {
         assert!(ranges.iter().any(|r| r["field"] == field), "missing range for {field}");
     }

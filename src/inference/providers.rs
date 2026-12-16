@@ -117,6 +117,8 @@ impl From<String> for ProviderError {
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub local: bool,
+    /// A provider that runs on this PC (Ollama, LM Studio; 04 §1.3).
+    pub on_this_pc: bool,
     pub provider_id: String,
     pub label: String,
     /// `.../chat/completions`.
@@ -216,6 +218,7 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
     let anthropic = p.kind == "anthropic";
     Ok(Endpoint {
         local: false,
+        on_this_pc: p.on_this_pc,
         provider_id: p.id.clone(),
         label: p.label.clone(),
         chat_url: if anthropic { format!("{base}/messages") } else { format!("{base}/chat/completions") },
@@ -234,6 +237,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
     if !is_cloud(model) {
         return Ok(Endpoint {
             local: true,
+            on_this_pc: true,
             provider_id: LOCAL.into(),
             label: "llama-server".into(),
             chat_url: format!("http://127.0.0.1:{}/v1/chat/completions", paths.llama_port(cfg.llama_port)),

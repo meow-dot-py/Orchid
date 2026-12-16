@@ -102,6 +102,31 @@ pub(crate) enum SubprocOutcome {
     Cancelled,
 }
 
+type SharedBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Collect a pipe into `buf` up to `cap` bytes. Shared, so what was read is
+/// there even when the process is stopped (05-agent §9).
+async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>, cap: usize, buf: SharedBuf) {
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    let mut len = 0;
+    while len < cap {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let take = (cap - len).min(n);
+                len += take;
+                buf.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..take]);
+            }
+        }
+    }
+}
+
+/// What a process printed, for a result that already starts with an error.
+fn printed_so_far(out: &str) -> String {
+    if out.is_empty() { String::new() } else { format!("\nOutput before it stopped:\n{out}") }
+}
+
 pub(crate) async fn exec_subprocess(
     paths: &RuntimePaths,
     exe: &str,
@@ -147,42 +172,9 @@ pub(crate) async fn exec_subprocess(
         limits.subprocess_stdout_max_bytes,
         limits.subprocess_stderr_max_bytes,
     );
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout {
-            let mut chunk = [0u8; 8192];
-            while buf.len() < stdout_cap {
-                match s.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let take = (stdout_cap - buf.len()).min(n);
-                        buf.extend_from_slice(&chunk[..take]);
-                    }
-                }
-            }
-        }
-        buf
-    });
-
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr {
-            let mut chunk = [0u8; 8192];
-            while buf.len() < stderr_cap {
-                match s.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let take = (stderr_cap - buf.len()).min(n);
-                        buf.extend_from_slice(&chunk[..take]);
-                    }
-                }
-            }
-        }
-        buf
-    });
+    let (out_buf, err_buf) = (SharedBuf::default(), SharedBuf::default());
+    let out_task = tokio::spawn(read_capped(child.stdout.take(), stdout_cap, out_buf.clone()));
+    let err_task = tokio::spawn(read_capped(child.stderr.take(), stderr_cap, err_buf.clone()));
 
     let wait_res = tokio::select! {
         _ = cancel_proc.cancelled() => {
@@ -215,40 +207,38 @@ pub(crate) async fn exec_subprocess(
         .unwrap_or_default();
     let changed = after != before;
 
-    match wait_res {
+    let (out_stop, err_stop) = (out_task.abort_handle(), err_task.abort_handle());
+    let read = async { let _ = tokio::join!(out_task, err_task); };
+    let outcome = match wait_res {
         Err(msg) => {
-            out_task.abort();
-            err_task.abort();
-            Err(msg)
-        }
-        Ok(SubprocOutcome::Cancelled) => {
-            out_task.abort();
-            err_task.abort();
-            Ok((SubprocOutcome::Cancelled, "Cancelled by user.".to_string(), changed))
-        }
-        Ok(SubprocOutcome::TimedOut) => {
-            out_task.abort();
-            err_task.abort();
-            Ok((
-                SubprocOutcome::TimedOut,
-                format!("Timed out after {timeout_s}s and was terminated."),
-                changed,
-            ))
+            out_stop.abort();
+            err_stop.abort();
+            return Err(msg);
         }
         Ok(SubprocOutcome::Exited(rc)) => {
-            let out_bytes = out_task.await.unwrap_or_default();
-            let err_bytes = err_task.await.unwrap_or_default();
-            let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
-            let err_str = String::from_utf8_lossy(&err_bytes);
-            if !err_str.trim().is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(err_str.trim_end());
-            }
-            Ok((SubprocOutcome::Exited(rc), combined.trim().to_string(), changed))
+            read.await;
+            SubprocOutcome::Exited(rc)
         }
+        Ok(stopped) => {
+            // The process is gone; a child it left behind may still hold the
+            // pipe, so don't wait for long.
+            if tokio::time::timeout(Duration::from_millis(500), read).await.is_err() {
+                out_stop.abort();
+                err_stop.abort();
+            }
+            stopped
+        }
+    };
+    let text = |b: &SharedBuf| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    let mut combined = text(&out_buf);
+    let err_str = text(&err_buf);
+    if !err_str.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(err_str.trim_end());
     }
+    Ok((outcome, combined.trim().to_string(), changed))
 }
 
 pub(crate) fn verify_python_candidate(exe: &str, prefix: &[&str]) -> bool {
@@ -334,8 +324,8 @@ pub async fn run_python_tool(
 
     let (outcome, out, changed) = res?;
     let (rc, timed_out, output) = match outcome {
-        SubprocOutcome::TimedOut => (-1, true, format!("Exit code: -1\n{out}")),
-        SubprocOutcome::Cancelled => (-1, false, format!("Exit code: -1\n{out}")),
+        SubprocOutcome::TimedOut => (-1, true, format!("Exit code: -1\nTimed out after {}s and was terminated.{}", limits.run_python_timeout_s, printed_so_far(&out))),
+        SubprocOutcome::Cancelled => (-1, false, format!("Exit code: -1\nCancelled by user.{}", printed_so_far(&out))),
         SubprocOutcome::Exited(rc) => {
             let display_out = if out.is_empty() { "(no output)" } else { &out };
             let hint = prefix_hint(paths, session_id, code, rc);
@@ -383,11 +373,12 @@ pub async fn run_command_tool(
             -1,
             true,
             format!(
-                "Error [timeout]: Timed out after {}s and was terminated. Hint: narrow the command, avoid interactive or non-exiting processes, or raise run_command_timeout_s in Settings → Agent.",
-                limits.run_command_timeout_s
+                "Error [timeout]: Timed out after {}s and was terminated. Hint: narrow the command, avoid interactive or non-exiting processes, or raise run_command_timeout_s in Settings → Agent.{}",
+                limits.run_command_timeout_s,
+                printed_so_far(&out)
             ),
         ),
-        SubprocOutcome::Cancelled => (-1, false, "Error [cancelled]: Cancelled by user.".to_string()),
+        SubprocOutcome::Cancelled => (-1, false, format!("Error [cancelled]: Cancelled by user.{}", printed_so_far(&out))),
         SubprocOutcome::Exited(0) => {
             let display_out = if out.is_empty() { "(no output)" } else { &out };
             (0, false, format!("Exit code: 0\n{display_out}"))

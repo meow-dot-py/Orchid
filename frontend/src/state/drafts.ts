@@ -14,8 +14,6 @@ const EFFORT_ALIASES: Record<string, string> = {
   none: 'off',
   med: 'medium',
   medium: 'med',
-  max: 'xhigh',
-  xhigh: 'max',
 };
 
 const EFFORT_RANKS: Record<string, number> = {
@@ -27,8 +25,9 @@ const EFFORT_RANKS: Record<string, number> = {
   med: 3,
   medium: 3,
   high: 4,
+  // A tie goes to the lower one, so `xhigh` never turns into `max`.
   xhigh: 5,
-  max: 5,
+  max: 6,
 };
 
 const EFFORT_LABELS: Record<string, string> = {

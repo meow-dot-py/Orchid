@@ -75,7 +75,9 @@
     "provider_retry_base_s": 2,
     "provider_retry_max_wait_s": 60,
     "provider_connect_timeout_s": 15,
-    "stream_idle_timeout_s": 120,
+    "stream_idle_timeout_s": 320,
+    "stream_idle_timeout_on_pc_s": 0,
+    "image_tokens_estimate": 1500,
     "web_search_max_results": 10,
     "fetch_max_bytes": 4194304,
     "fetch_max_hops": 4,
@@ -135,16 +137,24 @@
   "retry_status_codes": [408, 429, 502, 503, 504, 529],
   "quota_exhausted_cues": [
     "insufficient_quota",
-    "quota exceeded",
-    "exceeded your current quota",
+    "PerDay",
     "billing_not_active",
     "billing hard limit",
     "billing limit",
     "credit balance",
     "spending limit"
   ],
+  "quota_unclear_cues": [
+    "quota exceeded",
+    "exceeded your current quota"
+  ],
+  "retry_after_patterns": [
+    "\"retryDelay\"\\s*:\\s*\"([0-9.]+)s\"",
+    "(?i)(?:retry|try again) in ([0-9.]+) ?s"
+  ],
   "helper": {
     "temperature": 0.3,
-    "max_tokens": 1024
+    "max_tokens": 1024,
+    "thinking_room": 4096
   }
 }

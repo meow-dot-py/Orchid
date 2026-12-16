@@ -34,6 +34,7 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
     for (file, on) in [
         ("prompts/installs.md", true),
         ("prompts/freshness.md", true),
+        ("prompts/candor.md", true),
         ("prompts/portable.md", paths.portable),
     ] {
         if on {

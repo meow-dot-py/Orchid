@@ -78,6 +78,7 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.provider_retries", 1, 5, Some("off"), false),
     r("limits.provider_retry_max_wait_s", 5, 300, None, false),
     r("limits.stream_idle_timeout_s", 15, 600, Some("off"), false),
+    r("limits.stream_idle_timeout_on_pc_s", 15, 3600, Some("off"), false),
     r("limits.calc_timeout_s", 1, 60, None, false),
     r("limits.tool_output_max_chars", 1000, 50000, None, false),
     r("limits.read_file_max_lines", 20, 5000, None, false),
@@ -156,6 +157,11 @@ pub struct Limits {
     /// Max seconds waiting for response headers or between SSE chunks from a
     /// non-local provider; 0 = off (05-agent §14).
     pub stream_idle_timeout_s: u64,
+    /// The same for servers on this PC (Ollama, LM Studio); 0 = off.
+    pub stream_idle_timeout_on_pc_s: u64,
+    /// Tokens one image counts for until the server reports real counts
+    /// (04-inference §4.3).
+    pub image_tokens_estimate: u32,
     pub web_search_max_results: usize,
     pub fetch_max_bytes: usize,
     pub fetch_max_hops: usize,
@@ -284,6 +290,12 @@ pub struct AppConfig {
     /// Case-insensitive substrings in a 429 response body that indicate hard
     /// quota/billing exhaustion rather than a transient rate limit (fail fast).
     pub quota_exhausted_cues: Vec<String>,
+    /// Substrings that mean a used-up quota only when the answer names no
+    /// wait: Gemini words per-minute limits the same way (decision 0043).
+    pub quota_unclear_cues: Vec<String>,
+    /// Regexes whose first group is the wait in seconds, for a 429 that says
+    /// it in the body instead of `Retry-After`.
+    pub retry_after_patterns: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
 }
@@ -292,6 +304,9 @@ pub struct AppConfig {
 pub struct HelperSettings {
     pub temperature: f64,
     pub max_tokens: u32,
+    /// Added to `max_tokens` when the model can't stop thinking, because
+    /// thinking counts against it (04-inference §1.2).
+    pub thinking_room: u32,
 }
 
 impl Default for AppConfig {
@@ -319,7 +334,7 @@ impl AppConfig {
             self.effort_fallback = "nearest".to_string();
         }
         if self.anthropic_default_max_output == 0 {
-            self.anthropic_default_max_output = 16384;
+            self.anthropic_default_max_output = config_value()["anthropic_default_max_output"].as_u64().unwrap_or(1) as u32;
         }
     }
 }

@@ -515,6 +515,7 @@ export function ModelPopover({
         </div>
         <div className="flex items-center gap-1.5">
           <NumberInput
+            aria-label="Context window"
             integer
             min={1024}
             step={1024}

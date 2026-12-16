@@ -16,7 +16,23 @@
 - **Downloads, only when you ask:** Settings → Engine → *Check for a build* downloads the official llama.cpp build for your GPU (Windows); Settings → Models → *Download* finds a model on Hugging Face, shows whether it fits before downloading, and adds it with its vision projector. A starter list suggests models for your GPU. Downloads resume, are checked against the published SHA-256, run one at a time (Settings → Downloads) and stop when Offline is on.
 - **Installs are visible:** a command or Python code that installs software or downloads from the network shows an *Installs / Network* badge on its approval card, and asks even when commands run automatically (Settings → Agent → *Ask before installs and downloads*). The model is told to check first, prefer project-local installs, use official sources and ask; on a Keiki drive, never to install on the host.
 
+- **Effort levels per model:** the picker shows only what each model accepts (Kimi: Low, High, Max), from a built-in list of 47 model families or from the provider's own list; edit or hide them in Settings → Models. Answer length is *Auto* by default: the model stops when it is done.
+- **The model knows the date:** each message carries when it was sent, and Orchid is told to look up things that change instead of guessing.
+- **Providers that fail for a moment are tried again** (busy, rate limit, lost connection), honouring the wait they ask for. Waits and timeouts are in Settings → Agent, with a separate one for servers on this PC.
+- **Reading the web:** long pages come in parts, GitHub files come as plain text, searches can be limited to the last day, week, month or year, and errors say what went wrong.
+- **Sub-agents** look before they read, say why they stopped, and their cards fold when done and show the rounds used and files opened.
+- **Orchid says when it disagrees** instead of agreeing to please.
+
 **Fixed**
+- With an image in the chat, answers were cut at 256 tokens.
+- An answer the model sent as reasoning (seen with Qwen3.5 after using tools) was shown but forgotten on the next message.
+- An answer that mentions `<think>` was cut at that word.
+- Effort *Off* now turns thinking off on Claude models that allow it; the others no longer offer it.
+- Text in a web page can't pass itself off as instructions by faking the end of the page, and search results are marked as untrusted too.
+- A command or sub-agent that runs out of time keeps what it had done so far.
+- Number boxes no longer jump to 0 or the minimum while typing, and Esc restores the old value.
+- A message sent while Orchid was still loading was lost; now it waits and goes out.
+- The vision badge and the context meter follow the selected model.
 - @-mentioned images didn't reach cloud models unless the chat's Vision switch was on.
 - A first message whose model failed to load no longer wakes the model again for an auto-title.
 

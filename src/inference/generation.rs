@@ -3,7 +3,7 @@
 //! local thinking budgets, and loop-guard thresholds. Every default comes from
 //! data (`families.json`, `models.json`, `config.json`).
 
-use crate::inference::anthropic::THINKING_ENABLED;
+use crate::inference::anthropic::{THINKING_ENABLED, THINKING_OFF};
 use crate::inference::Effort;
 use crate::profile::config::{AppConfig, ModelProfile, SamplerProfile};
 use crate::profile::families::{Families, Family};
@@ -116,6 +116,8 @@ pub struct Resolved {
     /// endpoints (e.g. Moonshot Kimi K3/K2.7, OpenAI o3/o4-mini/GPT-5) and no
     /// explicit user `Custom` sampler override was requested.
     pub omit_cloud_samplers: bool,
+    /// What turns thinking off on the Anthropic wire (`Family.thinking_off`).
+    pub thinking_off: Option<Map<String, Value>>,
 }
 
 /// Field of `fam` (by accessor), else the `generic` family's, else the
@@ -182,7 +184,10 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
     // A thinking model with explicit empty `effort_levels` still thinks
     // (always-on reasoning, no effort knob); only `supports_thinking: false`
     // or an off/none resolved effort turns thinking off.
-    let thinks = model.supports_thinking && !effective_effort.as_ref().is_some_and(Effort::is_off);
+    // A Claude family with `thinking: false` doesn't take adaptive thinking.
+    let thinks = model.supports_thinking
+        && !effective_effort.as_ref().is_some_and(Effort::is_off)
+        && !(anthropic && fam.thinking == Some(false));
 
     let sampler_effort = effective_effort
         .as_ref()
@@ -272,6 +277,7 @@ pub fn resolve(input: ResolveInput<'_>) -> Resolved {
         think_close: pick(families, fam, |f| f.think_close.clone()),
         effort_wire,
         omit_cloud_samplers,
+        thinking_off: fam.thinking_off.clone().filter(|_| anthropic),
     }
 }
 
@@ -322,6 +328,9 @@ pub fn apply_to_payload(
     // Private marker read only by `anthropic::to_request` and stripped by
     // `anthropic::strip_private` before sending to any other provider.
     payload.insert(THINKING_ENABLED.into(), json!(r.thinks));
+    if let Some(off) = &r.thinking_off {
+        payload.insert(THINKING_OFF.into(), json!(off));
+    }
     // Cloud APIs reject fields they don't know or ranges they don't allow
     // (Gemini answers 400, Kimi K3 / OpenAI o3 reject samplers): send only what
     // changes something and is accepted by this family (Phase 7.7, decision 0042).

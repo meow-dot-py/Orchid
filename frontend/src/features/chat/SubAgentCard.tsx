@@ -23,7 +23,9 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
   const answer = step.status === 'done' ? step.output.replace(/^\[Sub-agent[^\]]*\]\n?/, '') : live?.text || '';
   const agentId = live?.id || step.agent_id;
 
-  const [expanded, setExpanded] = useState(Boolean(running));
+  // Unfolded while it runs, folded when done, unless the user chose.
+  const [choice, setChoice] = useState<boolean | null>(null);
+  const expanded = choice ?? Boolean(running);
   const [open, setOpen] = useState(false);
   const [transcript, setTranscript] = useState<string | null>(null);
   const [transcriptMeta, setTranscriptMeta] = useState<{ rounds_used?: number; files_opened?: string[] } | null>(null);
@@ -53,7 +55,7 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
     <div className="rounded-lg border border-violet-400/25 bg-violet-400/[0.04] px-3 py-2 space-y-1.5">
       <button
         type="button"
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => setChoice(!expanded)}
         aria-expanded={expanded}
         className="w-full flex items-center gap-1.5 text-[11.5px] text-left hover:opacity-90"
       >

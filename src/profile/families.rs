@@ -83,6 +83,10 @@ pub struct Family {
     /// K3/K2.7 and OpenAI o3/o4-mini/GPT-5 return HTTP 400 on custom samplers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omit_cloud_samplers: Option<bool>,
+    /// Claude only: the `thinking` value that turns thinking off; `{}` leaves
+    /// the field out; missing means the model can't stop (04-inference §1.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_off: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -354,6 +358,9 @@ impl Families {
                 if uf.omit_cloud_samplers.is_none() {
                     uf.omit_cloud_samplers = sf.omit_cloud_samplers;
                 }
+                if uf.thinking_off.is_none() {
+                    uf.thinking_off = sf.thinking_off;
+                }
                 if uf.think_open.is_none() {
                     uf.think_open = sf.think_open;
                 }
@@ -470,7 +477,7 @@ mod tests {
 
         // New shipped families inserted before trailing generic catch-all.
         assert!(merged.by_id("kimi").is_some());
-        assert!(merged.by_id("claude").is_some());
+        assert!(merged.by_id("claude").is_some() && merged.by_id("claude-5.5").is_some());
         assert!(merged.families.last().unwrap().match_any.is_empty());
 
         // Legacy inkling keeps user's extra_args, gains effort_levels + top-level reasoning_effort + missing levels.
@@ -490,10 +497,10 @@ mod tests {
             supports_thinking: true,
             ..ModelProfile::default()
         };
-        assert_eq!(merged.for_model(&claude_m).id, "claude");
+        assert_eq!(merged.for_model(&claude_m).id, "claude-5.5");
         assert_eq!(
             merged.effort_levels_for(&claude_m),
-            vec!["off", "low", "medium", "high", "xhigh", "max"]
+            vec!["low", "medium", "high", "xhigh", "max"]
         );
     }
 

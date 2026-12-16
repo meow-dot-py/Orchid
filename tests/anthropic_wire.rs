@@ -1,6 +1,6 @@
 //! The Anthropic Messages translation (04-inference §1.2, Phase 7.7): edge
 //! cases the end-to-end test in api_v2 doesn't reach.
-use orchid::inference::anthropic::{response_text, strip_private, to_request, StreamTranslator, SIGNED_THINKING, THINKING_ENABLED};
+use orchid::inference::anthropic::{response_text, strip_private, to_request, StreamTranslator, SIGNED_THINKING, THINKING_ENABLED, THINKING_OFF};
 use serde_json::json;
 
 #[test]
@@ -30,8 +30,8 @@ fn request_shapes_tool_results_images_prefill_and_effort() {
     for gone in ["temperature", "top_p", "presence_penalty", "reasoning_effort"] {
         assert!(b.get(gone).is_none(), "{gone}: {b}");
     }
-    assert!(b.get("thinking").is_none(), "reasoning_effort: none disables thinking on Anthropic: {b}");
-    assert!(b.get("output_config").is_none(), "reasoning_effort: none omits output_config on Anthropic: {b}");
+    assert_eq!(b["thinking"]["type"], "adaptive", "this model can't stop thinking: {b}");
+    assert_eq!(b["output_config"]["effort"], "low", "so `none` is its lowest effort: {b}");
     assert_eq!(b["system"][0]["text"], "You are Orchid.");
     let msgs = b["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 3, "user, assistant, user (prefill dropped): {msgs:?}");
@@ -74,14 +74,21 @@ fn thinking_off_skips_thinking_and_output_config_and_guarantees_max_tokens() {
     // Effort off / non-thinking model: no `thinking`, no `output_config`, keeps `cache_control`,
     // and guarantees a positive integer `max_tokens` even if omitted in the OpenAI-shape payload.
     let off_payload = json!({
-        "model": "claude-opus-5-5",
+        "model": "claude-sonnet-5-5",
         "stream": true,
         "reasoning_effort": "none",
         THINKING_ENABLED: false,
-        "messages": [ { "role": "user", "content": "hi" } ]
+        THINKING_OFF: { "type": "between_tools" },
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": "hello", SIGNED_THINKING: [ { "type": "thinking", "thinking": "t", "signature": "s" } ] },
+            { "role": "user", "content": "again" }
+        ]
     });
     let b = to_request(&off_payload);
-    assert!(b.get("thinking").is_none(), "thinking must be omitted when disabled: {b}");
+    assert_eq!(b["thinking"], json!({ "type": "between_tools" }), "the model's own off value, alone: {b}");
+    assert_eq!(b["messages"][1]["content"], json!([{ "type": "text", "text": "hello" }]), "no signed block without adaptive thinking");
+    assert!(b.get(THINKING_OFF).is_none());
     assert!(b.get("output_config").is_none(), "output_config must be omitted when disabled: {b}");
     assert!(b.get(THINKING_ENABLED).is_none());
     assert!(b.get("cache_control").is_some(), "cache_control stays intact: {b}");
@@ -119,6 +126,13 @@ fn thinking_off_skips_thinking_and_output_config_and_guarantees_max_tokens() {
     });
     let b4 = to_request(&med_payload);
     assert_eq!(b4["output_config"]["effort"], "medium");
+
+    // A model that can't stop thinking gets the lowest effort and keeps its signed blocks.
+    let mut always = off_payload.clone();
+    always.as_object_mut().unwrap().remove(THINKING_OFF);
+    let b5 = to_request(&always);
+    assert_eq!((b5["thinking"]["type"].as_str(), b5["output_config"]["effort"].as_str()), (Some("adaptive"), Some("low")));
+    assert_eq!(b5["messages"][1]["content"][0]["type"], "thinking");
 
     // strip_private removes both top-level _thinking_enabled and per-message _signed_thinking.
     let mut non_anth = json!({

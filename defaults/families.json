@@ -423,13 +423,30 @@
       "effort_wire": {}
     },
     {
-      "id": "claude",
-      "match": ["claude"],
+      "id": "claude-5.5",
+      "match": ["claude-opus-5-5", "claude-opus-5.5", "claude-fable", "claude-mythos"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" },
+        "max": { "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "claude-sonnet-5.5",
+      "match": ["claude-sonnet-5-5", "claude-sonnet-5.5"],
       "thinking": true,
       "cache_reuse": 0,
       "extra_args": [],
       "generation": null,
       "effort_levels": ["off", "low", "medium", "high", "xhigh", "max"],
+      "thinking_off": { "type": "between_tools" },
       "effort_wire": {
         "off": {},
         "low": { "reasoning_effort": "low" },
@@ -437,6 +454,66 @@
         "high": { "reasoning_effort": "high" },
         "xhigh": { "reasoning_effort": "xhigh" },
         "max": { "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "claude-5",
+      "match": ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-opus-4-8", "claude-opus-4.8", "claude-opus-4-7", "claude-opus-4.7"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["off", "low", "medium", "high", "xhigh", "max"],
+      "thinking_off": { "type": "disabled" },
+      "effort_wire": {
+        "off": {},
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "xhigh": { "reasoning_effort": "xhigh" },
+        "max": { "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "claude-4.6",
+      "match": ["claude-opus-4-6", "claude-opus-4.6", "claude-sonnet-4-6", "claude-sonnet-4.6"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["off", "low", "medium", "high", "max"],
+      "thinking_off": { "type": "disabled" },
+      "effort_wire": {
+        "off": {},
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" },
+        "max": { "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "claude-4.5",
+      "match": ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4", "claude-3"],
+      "thinking": false,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": [],
+      "thinking_off": {},
+      "effort_wire": {}
+    },
+    {
+      "id": "claude",
+      "match": ["claude"],
+      "thinking": true,
+      "cache_reuse": 0,
+      "extra_args": [],
+      "generation": null,
+      "effort_levels": ["low", "medium", "high"],
+      "effort_wire": {
+        "low": { "reasoning_effort": "low" },
+        "medium": { "reasoning_effort": "medium" },
+        "high": { "reasoning_effort": "high" }
       }
     },
     {

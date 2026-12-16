@@ -6,7 +6,7 @@ use orchid::profile::config::load_config;
 use orchid::lifecycle::{shutdown_services, ServerHandle};
 use orchid::platform::instance;
 use orchid::platform::paths::{PathOverrides, RuntimePaths};
-use orchid::profile::presets::ensure_defaults_seeded;
+use orchid::profile::presets::{ensure_defaults_seeded, refresh_unedited_copies};
 use orchid::shell::{open_default_browser, run_app_browser_mode, run_webview_or_fallback};
 use orchid::platform::win_job::{
     register_app_id_display_name, set_process_app_id, set_shortcut_app_id,
@@ -237,8 +237,13 @@ fn main() -> std::process::ExitCode {
         }));
     }
 
-    if let Err(e) = ensure_defaults_seeded(&paths) {
-        let msg = format!("[orchid] Warning seeding defaults: {e}");
+    // The profile follows the shipped defaults wherever the user changed
+    // nothing (03-storage §2.1, decision 0044).
+    if let Err(e) = ensure_defaults_seeded(&paths)
+        .and_then(|_| refresh_unedited_copies(&paths))
+        .and_then(|_| orchid::profile::config::tidy_config(&paths))
+    {
+        let msg = format!("[orchid] Warning preparing the profile: {e}");
         if has_console {
             eprintln!("{msg}");
         } else {

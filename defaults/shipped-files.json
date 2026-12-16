@@ -1,0 +1,37 @@
+{
+  "_comment": "SHA-256 (line endings as LF) of every version Orchid has shipped of the files it copies into Profile/, oldest first. A copy matching one was never edited, so it follows the shipped file (03-storage §2.1, decision 0044). When one of these files changes, add its new hash; tests/defaults.rs prints it.",
+  "instructions.md": [
+    "be7cb480c2bd53dbb645cd036215b77d1e981b950572ff51537296110c6f2406"
+  ],
+  "about-me.md": [
+    "a38a55b7dda5bf80fa3009ed2a9f0ea3bb794fdc658491de0ce762e56e49c7c8"
+  ],
+  "flavor.json": [
+    "fff42612e91c3a47768636b50afe5339759d0a335484d013da93eafee678dbb7"
+  ],
+  "families.json": [
+    "17c7b85646cb8201c58ee713112135cc3abc86fd5420dc38444b6a760cd04da1",
+    "a2da45ae4f5c58df14e892f768f34f233b0046c4f4272f61fe68fe6af4b67f0a",
+    "f21d8ee8245e74cfa5a539855bde7c6bd68a267a5634c9e4c55bab68ed1bad69",
+    "99da6b08509c9a72968f6531c5582e9c1164f951a98bf9a9689806d10a6afb2b",
+    "7edbb061337d6bc66681832c8bca1d5901c099a8bcbc497ce41850302885dc35",
+    "9547fb6849a26fb62ced7dbe754c8f28e9854b76aee7e8a582c95f8b3892a0b6",
+    "d53482ce49582776c9298b488de6cd1fe854283b93de498697ea896e6762c577",
+    "3f7a3627aab9b6f808a6595cb83a86d41c6e0a69106664b157c9f053cb9ee1d4"
+  ],
+  "commands/critique.md": [
+    "c68160b308f9dacf775d39725b143354638cb9077e773d51e717873e4c25dde4"
+  ],
+  "commands/summarize.md": [
+    "00efd746944ea377c7e54d2677d583f82d0f8e0ce61442ad7af058883666decd"
+  ],
+  "presets/code.md": [
+    "6b37ce562149959ac4ec68b6d9934e31dace0e4dbe633f8b0b391eeaa1f43552"
+  ],
+  "presets/general.md": [
+    "50d7669d206ba64b2e41765776c8557955c2a91a12bee759224846ca815e15a1"
+  ],
+  "presets/pivot.md": [
+    "715b6b7e9fc950bb66270d02db81f9dfe8e118b5f467300c2011ef9cf0a699ee"
+  ]
+}

@@ -106,3 +106,16 @@ fn test_no_personal_strings_in_code_or_defaults() {
     }
     assert!(hits.is_empty(), "personal strings found:\n{}", hits.join("\n"));
 }
+
+/// Decision 0044: an unedited copy in a Profile is recognized by its hash, so
+/// every shipped version of those files must be listed.
+#[test]
+fn test_shipped_files_are_listed_by_hash() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = orchid::platform::paths::RuntimePaths::for_test(tmp.path(), false);
+    let files = orchid::profile::presets::shipped_file_hashes(&paths);
+    assert!(files.len() >= 4);
+    for (rel, now, known) in files {
+        assert!(known.contains(&now), "defaults/{rel} changed: add \"{now}\" to it in defaults/shipped-files.json");
+    }
+}

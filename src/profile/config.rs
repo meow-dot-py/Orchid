@@ -13,6 +13,7 @@ use crate::platform::paths::{read_json_file, write_json_atomic, RuntimePaths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
+use std::sync::OnceLock;
 
 /// Guards of the turn loop the user can turn off or tune (05-agent §14,
 /// decision 0029). Each ships on.
@@ -339,21 +340,103 @@ impl AppConfig {
     }
 }
 
+/// `config.json` holds only the settings that differ from the shipped ones,
+/// marked with this (03-storage §2.1, decision 0044).
+const FORMAT_KEY: &str = "format";
+const FORMAT: u64 = 2;
+
+/// A file from before decision 0044: it holds every setting, chosen or not.
+fn is_complete_file(raw: &Value) -> bool {
+    raw.get(FORMAT_KEY).and_then(Value::as_u64) != Some(FORMAT)
+}
+
+/// Drop from an old complete file the values an earlier build shipped: nobody
+/// chose them, so they follow today's defaults.
+pub(crate) fn drop_past_defaults(raw: &mut Value) {
+    static PAST: OnceLock<Value> = OnceLock::new();
+    let past = PAST.get_or_init(|| serde_json::from_str(&super::defaults::text("config-past.json")).expect("defaults/config-past.json is valid JSON"));
+    for (field, values) in past.as_object().into_iter().flatten() {
+        let Some(values) = values.as_array() else { continue };
+        let (parents, key) = field.rsplit_once('.').unwrap_or(("", field));
+        let slot = parents.split('.').filter(|p| !p.is_empty()).try_fold(&mut *raw, |v, p| v.get_mut(p));
+        if let Some(o) = slot.and_then(Value::as_object_mut) {
+            if o.get(key).is_some_and(|v| values.contains(v)) {
+                o.remove(key);
+            }
+        }
+    }
+}
+
+/// What `value` has that `base` doesn't, or has differently. Objects compare
+/// key by key; anything else, lists included, is whole.
+fn differences(value: &Value, base: &Value) -> Option<Value> {
+    match (value, base) {
+        (Value::Object(v), Value::Object(b)) => {
+            let out: serde_json::Map<String, Value> = v
+                .iter()
+                .filter_map(|(k, x)| match b.get(k) {
+                    Some(y) => differences(x, y).map(|d| (k.clone(), d)),
+                    None => Some((k.clone(), x.clone())),
+                })
+                .collect();
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        _ => (value != base).then(|| value.clone()),
+    }
+}
+
+/// Settings in `raw` this build doesn't know (an older or newer Orchid's).
+fn unknown_settings(raw: &Value, known: &Value) -> Option<Value> {
+    let (Value::Object(r), Value::Object(k)) = (raw, known) else { return None };
+    let out: serde_json::Map<String, Value> = r
+        .iter()
+        .filter_map(|(key, v)| match k.get(key) {
+            Some(x) => unknown_settings(v, x).map(|d| (key.clone(), d)),
+            None => Some((key.clone(), v.clone())),
+        })
+        .collect();
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 pub fn load_config(paths: &RuntimePaths) -> io::Result<AppConfig> {
     let target = paths.config_path();
     if !target.exists() {
-        let cfg = AppConfig::default();
-        if !paths.portable {
-            let _ = write_json_atomic(&target, &cfg);
-        }
-        return Ok(cfg);
+        return Ok(AppConfig::default());
     }
-    let raw: Value = read_json_file(&target)?;
+    let mut raw: Value = read_json_file(&target)?;
+    if is_complete_file(&raw) {
+        drop_past_defaults(&mut raw);
+    }
     AppConfig::from_partial(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Write the settings that differ from the shipped ones. With none, a file
+/// that isn't there stays that way.
 pub fn save_config(paths: &RuntimePaths, mut cfg: AppConfig) -> io::Result<AppConfig> {
     cfg.normalize();
-    write_json_atomic(&paths.config_path(), &cfg)?;
+    let target = paths.config_path();
+    let json = |c: &AppConfig| serde_json::to_value(c).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    let full = json(&cfg)?;
+    let mut doc = differences(&full, &json(&AppConfig::default())?).unwrap_or_else(|| Value::Object(Default::default()));
+    if let Some(unknown) = read_json_file::<Value>(&target).ok().and_then(|raw| unknown_settings(&raw, &full)) {
+        merge_json(&mut doc, unknown);
+    }
+    let changed = doc.as_object().is_some_and(|o| o.keys().any(|k| k != FORMAT_KEY));
+    if changed || target.exists() {
+        doc[FORMAT_KEY] = FORMAT.into();
+        write_json_atomic(&target, &doc)?;
+    }
     Ok(cfg)
+}
+
+/// At startup: rewrite an old complete `config.json` in the new form, once,
+/// keeping the old one as `config.json.bak`.
+pub fn tidy_config(paths: &RuntimePaths) -> io::Result<()> {
+    let target = paths.config_path();
+    if paths.portable || !target.exists() || !is_complete_file(&read_json_file(&target)?) {
+        return Ok(());
+    }
+    let cfg = load_config(paths)?;
+    std::fs::copy(&target, target.with_extension("json.bak"))?;
+    save_config(paths, cfg).map(|_| ())
 }

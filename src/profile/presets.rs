@@ -116,6 +116,42 @@ pub fn ensure_defaults_seeded(paths: &RuntimePaths) -> io::Result<()> {
     Ok(())
 }
 
+/// SHA-256 with line endings as LF, as listed in `shipped-files.json`.
+fn text_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.replace("\r\n", "\n").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The files copied into the profile, with the hash of today's version and
+/// every version ever shipped.
+pub fn shipped_file_hashes(paths: &RuntimePaths) -> Vec<(String, String, Vec<String>)> {
+    let known: serde_json::Value = serde_json::from_str(&defaults::text("shipped-files.json")).expect("defaults/shipped-files.json is valid JSON");
+    seed_targets(paths)
+        .into_iter()
+        .map(|(rel, _)| {
+            let now = text_hash(&defaults::text(&rel));
+            let past = known[&rel].as_array().into_iter().flatten().filter_map(|h| h.as_str().map(str::to_string)).collect();
+            (rel, now, past)
+        })
+        .collect()
+}
+
+/// At startup: a copy nobody edited follows the shipped file; an edited one
+/// is never touched (03-storage §2.1, decision 0044).
+pub fn refresh_unedited_copies(paths: &RuntimePaths) -> io::Result<()> {
+    if paths.portable {
+        return Ok(());
+    }
+    for ((rel, target), (_, now, past)) in seed_targets(paths).into_iter().zip(shipped_file_hashes(paths)) {
+        let Ok(text) = fs::read_to_string(&target) else { continue };
+        let hash = text_hash(&text);
+        if hash != now && past.contains(&hash) {
+            write_text_atomic(&target, &defaults::text(&rel))?;
+        }
+    }
+    Ok(())
+}
+
 fn stem_of(rel: &str) -> String {
     std::path::Path::new(rel)
         .file_stem()

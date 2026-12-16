@@ -13,7 +13,7 @@ use super::store::{scan, RECAP_FILE, SESSION_FILE};
 use crate::inference::Effort;
 use crate::permissions::{PermissionLevel, PermissionMap};
 use crate::platform::paths::{read_json_file, write_json_atomic, write_text_atomic, RuntimePaths};
-use crate::profile::config::SamplerProfile;
+use crate::profile::config::{save_config, AppConfig, SamplerProfile};
 use crate::profile::defaults::{self, merge_json};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -97,9 +97,11 @@ fn import_config(paths: &RuntimePaths, old_app: &Path, report: &mut MigrationRep
             }
         }
         let target = paths.config_path();
-        let mut merged = read_json_file::<Value>(&target).unwrap_or_else(|_| defaults::config_value().clone());
+        crate::profile::config::drop_past_defaults(&mut old_cfg);
+        let mut merged = read_json_file::<Value>(&target).unwrap_or_else(|_| serde_json::json!({}));
         merge_json(&mut merged, old_cfg);
-        write_json_atomic(&target, &merged)?;
+        let cfg = AppConfig::from_partial(merged).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        save_config(paths, cfg)?;
         report.profile_files.push("config.json (merged; bin/llama -> engine/llama)".into());
     }
     let old_models = old_app.join("models.json");

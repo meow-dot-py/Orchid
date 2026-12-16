@@ -1,0 +1,18 @@
+{
+  "_comment": "Values earlier builds shipped for settings whose default changed since. Files from before decision 0044 hold every setting, so one of these in such a file was not the user's choice (03-storage §2.1). Closed: newer builds save only what the user changed, so this list never grows.",
+  "limits.stream_idle_timeout_s": [
+    120
+  ],
+  "quota_exhausted_cues": [
+    [
+      "insufficient_quota",
+      "quota exceeded",
+      "exceeded your current quota",
+      "billing_not_active",
+      "billing hard limit",
+      "billing limit",
+      "credit balance",
+      "spending limit"
+    ]
+  ]
+}

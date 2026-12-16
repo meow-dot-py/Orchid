@@ -23,6 +23,8 @@
 - **Sub-agents** look before they read, say why they stopped, and their cards fold when done and show the rounds used and files opened.
 - **Orchid says when it disagrees** instead of agreeing to please.
 
+- **Your settings file holds only what you changed.** `config.json` used to copy every default, so later improvements to them never reached you. Orchid cleans up the old file once (kept as `config.json.bak`). Instructions, presets, commands, greetings and model families you never edited follow Orchid's too; edited ones are never touched.
+
 **Fixed**
 - With an image in the chat, answers were cut at 256 tokens.
 - An answer the model sent as reasoning (seen with Qwen3.5 after using tools) was shown but forgotten on the next message.

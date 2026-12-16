@@ -497,9 +497,9 @@ async fn test_phase_7_12_run_command_typed_errors_and_fetch_arg_validation() {
 
     // Timeout emits Error [timeout] + Hint and sets timed_out: true.
     let mut cfg = orchid::profile::config::load_config(&paths).unwrap();
-    cfg.limits.run_command_timeout_s = 3;
+    cfg.limits.run_command_timeout_s = 6;
     orchid::profile::config::save_config(&paths, cfg).unwrap();
-    let slow = run_command_tool(&paths, &sid, "echo early-line; Start-Sleep -Seconds 5", &ctrl).await.unwrap();
+    let slow = run_command_tool(&paths, &sid, "echo early-line; sleep 20", &ctrl).await.unwrap();
     assert_eq!(slow["timed_out"], true, "{slow}");
     let sout = slow["output"].as_str().unwrap();
     assert!(sout.starts_with("Error [timeout]:") && sout.contains("Hint:"), "{sout}");

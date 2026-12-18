@@ -92,14 +92,50 @@ const toPayload = (p: SessionPayloadWire): SessionPayload => ({
   recap: p.recap,
 });
 
+/** A settings change: top-level keys, objects with only the keys that
+ *  changed, lists whole. */
+export type ConfigPatch = {
+  [K in keyof AppConfig]?: NonNullable<AppConfig[K]> extends unknown[]
+    ? AppConfig[K]
+    : NonNullable<AppConfig[K]> extends object
+      ? Partial<NonNullable<AppConfig[K]>>
+      : AppConfig[K];
+};
+/** Settings that hold a list. */
+export type ConfigListKey = { [K in keyof AppConfig]-?: NonNullable<AppConfig[K]> extends unknown[] ? K : never }[keyof AppConfig];
+
+/** The top-level settings in `next` that differ from `base`. */
+export function changedSettings(base: AppConfig, next: AppConfig): Partial<AppConfig> {
+  const keys = Object.keys(next) as Array<keyof AppConfig>;
+  return Object.fromEntries(keys.filter((k) => JSON.stringify(next[k]) !== JSON.stringify(base[k])).map((k) => [k, next[k]]));
+}
+
+// Settings saves run one at a time, in the order they were made, so a
+// list change always starts from the result of the save before it.
+let configQueue: Promise<unknown> = Promise.resolve();
+function queuedConfig<T>(job: () => Promise<T>): Promise<T> {
+  const run = configQueue.then(job, job);
+  configQueue = run.catch(() => undefined);
+  return run;
+}
+
 export const api = {
   bootstrap: () => req<BootstrapPayload>('/api/bootstrap'),
 
   getConfig: () => req<AppConfig>('/api/config'),
-  saveConfig: (cfg: Partial<AppConfig>) => req<AppConfig>('/api/config', put(cfg)),
+  /** Save only the settings that changed: the server merges them into the
+   *  saved config (objects key by key, lists whole) and returns the result.
+   *  Never send the whole config: a stale copy would undo other changes. */
+  saveConfig: (patch: ConfigPatch) => queuedConfig(() => req<AppConfig>('/api/config', put(patch))),
+  /** Change one list setting. A list is saved whole, so the change starts
+   *  from the saved list, not from a copy the page may hold from earlier. */
+  updateConfigList: <K extends ConfigListKey>(key: K, change: (list: NonNullable<AppConfig[K]>) => NonNullable<AppConfig[K]>) =>
+    queuedConfig(async () => {
+      const saved = await req<AppConfig>('/api/config');
+      const list = (saved[key] ?? []) as NonNullable<AppConfig[K]>;
+      return req<AppConfig>('/api/config', put({ [key]: change(list) }));
+    }),
   getAgentConfig: () => req<AgentConfigInfo>('/api/config/agent'),
-  /** A partial update merged on the server (agent fields are range-checked). */
-  patchConfig: (patch: Record<string, unknown>) => req<AppConfig>('/api/config', put(patch)),
 
   getModels: () => req<{ models: ModelProfile[] }>('/api/models'),
   saveModels: (models: ModelProfile[]) => req<{ models: ModelProfile[] }>('/api/models', put({ models })),

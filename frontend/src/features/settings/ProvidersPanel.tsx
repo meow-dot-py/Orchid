@@ -331,7 +331,7 @@ export function ProvidersPanel({ config, providers, presets, models, onConfigSav
           checked={config.offline}
           onChange={async (e) => {
             try {
-              onConfigSaved(await api.saveConfig({ ...config, offline: e.target.checked }));
+              onConfigSaved(await api.saveConfig({ offline: e.target.checked }));
             } catch (err) {
               onToast(String(err));
             }

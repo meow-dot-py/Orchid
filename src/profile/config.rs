@@ -416,6 +416,15 @@ fn unknown_settings(raw: &Value, known: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+/// Held by every load → change → save of `config.json`, so two writes at
+/// the same moment (two Settings saves, or one and an Always allow from an
+/// approval card) can't each drop the other's change. Hold it only in sync
+/// code: never across an `.await`.
+pub fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn load_config(paths: &RuntimePaths) -> io::Result<AppConfig> {
     let target = paths.config_path();
     if !target.exists() {

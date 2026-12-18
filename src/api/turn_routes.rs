@@ -180,6 +180,7 @@ fn save_always_allowed(state: &AppState, session_id: &str, command: &str, entry:
     if allowed_by(Some(paths), std::slice::from_ref(&item), &folder, command).is_none() {
         return Err(refuse("This command doesn't start with that entry, or holds something that always asks.".to_string()));
     }
+    let _write = crate::profile::config::config_write_lock();
     let mut cfg = load_config(paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !cfg.always_allowed_commands.contains(&item) {
         cfg.always_allowed_commands.push(item);

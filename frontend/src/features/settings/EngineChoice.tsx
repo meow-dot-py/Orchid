@@ -37,7 +37,7 @@ export function EngineChoice({ config, onConfigSaved, onToast }: { config: AppCo
 
   const save = async (patch: Partial<AppConfig>) => {
     try {
-      onConfigSaved(await api.saveConfig({ ...config, ...patch }));
+      onConfigSaved(await api.saveConfig(patch));
       setInfo(await api.getEngines());
     } catch (e) {
       onToast(String(e));

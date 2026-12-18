@@ -1478,6 +1478,43 @@ async fn test_agent_settings_phase_7_6() {
     assert_eq!(last["resolved"]["output_cleanup"], false, "{last}");
 }
 
+/// Settings saves send only what changed; saves made at the same moment
+/// all persist (none writes back a stale copy of another's field).
+#[tokio::test]
+async fn test_config_saves_at_once_all_persist() {
+    let h = H::new().await;
+    let shipped: Value = serde_json::from_str(include_str!("../defaults/config.json")).unwrap();
+    let other = |lvl: &Value| if lvl == "off" { "ask" } else { "off" };
+    let mut bodies: Vec<Value> = shipped["permission_defaults"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(g, lvl)| json!({ "permission_defaults": { g: other(lvl) } }))
+        .collect();
+    bodies.push(json!({ "limits": { "max_tool_rounds": 30 } }));
+    bodies.push(json!({ "guards": { "loop_guard": false } }));
+    bodies.push(json!({ "notifications": !shipped["notifications"].as_bool().unwrap() }));
+    for _ in 0..3 {
+        let puts = bodies.iter().map(|b| {
+            let req = h.c.put(h.url("/config")).json(b);
+            async move { req.send().await.unwrap().status() }
+        });
+        for status in futures_util::future::join_all(puts).await {
+            assert!(status.is_success(), "{status}");
+        }
+        let cfg = h.get("/config").await;
+        for (g, lvl) in shipped["permission_defaults"].as_object().unwrap() {
+            assert_eq!(cfg["permission_defaults"][g], other(lvl), "{g} was lost: {cfg}");
+        }
+        assert_eq!(cfg["limits"]["max_tool_rounds"], 30, "{cfg}");
+        assert_eq!(cfg["guards"]["loop_guard"], false, "{cfg}");
+        assert_eq!(cfg["notifications"], !shipped["notifications"].as_bool().unwrap(), "{cfg}");
+        // Back to the shipped values for the next pass.
+        let reset = json!({ "permission_defaults": shipped["permission_defaults"], "limits": shipped["limits"], "guards": shipped["guards"], "notifications": shipped["notifications"] });
+        assert!(h.c.put(h.url("/config")).json(&reset).send().await.unwrap().status().is_success());
+    }
+}
+
 /// Phase 7.7: task-list-only rounds don't use up the round limit, but a
 /// model that only updates its list is still stopped.
 #[tokio::test]

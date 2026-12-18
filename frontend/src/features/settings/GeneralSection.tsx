@@ -1,7 +1,7 @@
 // Settings → General (07-ui §6): folders, defaults, startup and look.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, changedSettings } from '../../api/client';
 import { isDesktopWindow } from '../../ui/desktop';
 import type { AppConfig, EditionInfo, ModelProfile } from '../../api/types';
 import { btnCls, Field, inputCls, primaryBtnCls, SectionTitle, Toggle } from './parts';
@@ -24,7 +24,7 @@ function NotificationsToggle({ config, onConfigSaved, onToast }: { config: AppCo
         return;
       }
     }
-    onConfigSaved(await api.saveConfig({ ...config, notifications: on }));
+    onConfigSaved(await api.saveConfig({ notifications: on }));
   };
   const test = async () => {
     const body = 'Notifications work. You will see one when an answer is ready.';
@@ -76,7 +76,14 @@ export function GeneralSection({
   onToast: (m: string) => void;
 }) {
   const [draft, setDraft] = useState(config);
-  useEffect(() => setDraft(config), [config]);
+  // A save elsewhere (the notifications switch, another section) updates
+  // `config`; the fields edited here and not saved yet stay as typed.
+  const shown = useRef(config);
+  useEffect(() => {
+    const before = shown.current;
+    shown.current = config;
+    setDraft((d) => ({ ...config, ...changedSettings(before, d) }));
+  }, [config]);
   const set = <K extends keyof AppConfig>(k: K, v: AppConfig[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const errors = {
     models: draft.models_dir.trim() ? null : 'Needed to scan for GGUF files',
@@ -86,7 +93,7 @@ export function GeneralSection({
   const save = async () => {
     if (errors.models) return;
     try {
-      onConfigSaved(await api.saveConfig(draft));
+      onConfigSaved(await api.saveConfig(changedSettings(config, draft)));
       onToast('Saved');
     } catch (e) {
       onToast(String(e));

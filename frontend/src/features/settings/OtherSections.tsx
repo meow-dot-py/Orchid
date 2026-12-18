@@ -51,7 +51,7 @@ export function ProfileSection({ config, onConfigSaved, onToast }: { config: App
       {which === 'about' && (
         <Toggle
           checked={config.about_me_default}
-          onChange={async (v) => onConfigSaved(await api.saveConfig({ ...config, about_me_default: v }))}
+          onChange={async (v) => onConfigSaved(await api.saveConfig({ about_me_default: v }))}
           label="Turn on About me in new chats"
         />
       )}
@@ -195,7 +195,7 @@ const GROUPS: Array<[string, string]> = [
 export function PermissionsSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
   const set = async (group: string, level: PermissionLevel) => {
     try {
-      onConfigSaved(await api.saveConfig({ ...config, permission_defaults: { ...config.permission_defaults, [group]: level } }));
+      onConfigSaved(await api.saveConfig({ permission_defaults: { [group]: level } }));
     } catch (e) {
       onToast(String(e));
     }
@@ -232,6 +232,8 @@ export function PermissionsSection({ config, onConfigSaved, onToast }: { config:
   );
 }
 
+const same = (a: AllowedCommand, b: AllowedCommand) => a.command === b.command && a.folder === b.folder;
+
 /** Settings → Permissions → Always-allowed commands (05 §5, decision 0046). */
 function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void }) {
   const list = config.always_allowed_commands || [];
@@ -244,11 +246,12 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
   useEffect(() => {
     api.alwaysAllowedInfo().then(setInfo).catch(() => {});
   }, []);
-  const save = async (next: AllowedCommand[]) => {
+  // Changes apply to the saved list (an approval card may have added to it).
+  const save = async (change: (saved: AllowedCommand[]) => AllowedCommand[]) => {
     if (busy) return false;
     setBusy(true);
     try {
-      onConfigSaved(await api.saveConfig({ ...config, always_allowed_commands: next }));
+      onConfigSaved(await api.updateConfigList('always_allowed_commands', change));
       setError('');
       return true;
     } catch (e) {
@@ -262,7 +265,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
     const c = command.trim().split(/\s+/).join(' ');
     if (!c) return;
     if (list.some((e) => e.command === c && e.folder === where)) return;
-    if (await save([...list, { command: c, folder: where }])) setDraft('');
+    if (await save((saved) => (saved.some((e) => e.command === c && e.folder === where) ? saved : [...saved, { command: c, folder: where }]))) setDraft('');
   };
   const folders = Array.from(new Set([...info.folders, ...list.map((e) => e.folder).filter((f) => f && f !== '*')]));
   const options: Array<[string, string]> = [['*', 'Everywhere'], ['', 'Chats without a linked folder'], ...folders.map((f): [string, string] => [f, f])];
@@ -275,14 +278,14 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
       />
       <div className="space-y-1">
         {list.length === 0 && <div className="px-2 text-[11px] text-obsidian-muted">None yet.</div>}
-        {list.map((e, i) => (
+        {list.map((e) => (
           <div key={`${e.command}|${e.folder}`} className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-obsidian-elevated/40">
             <code className="flex-1 min-w-0 truncate font-mono text-[11.5px] text-obsidian-text">{e.command}</code>
             <select
               aria-label={`Where ${e.command} applies`}
               value={e.folder}
               disabled={busy}
-              onChange={(ev) => save(list.map((x, j) => (j === i ? { ...x, folder: ev.target.value } : x)))}
+              onChange={(ev) => save((saved) => saved.map((x) => (same(x, e) ? { ...x, folder: ev.target.value } : x)))}
               className={selectCls}
               title={folderLabel(e.folder)}
             >
@@ -290,7 +293,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
                 <option key={v || 'none'} value={v}>{label}</option>
               ))}
             </select>
-            <button type="button" disabled={busy} onClick={() => save(list.filter((_, j) => j !== i))} className="disabled:opacity-50 text-[11px] text-obsidian-muted hover:text-orchid-crimson">
+            <button type="button" disabled={busy} onClick={() => save((saved) => saved.filter((x) => !same(x, e)))} className="disabled:opacity-50 text-[11px] text-obsidian-muted hover:text-orchid-crimson">
               Remove
             </button>
           </div>

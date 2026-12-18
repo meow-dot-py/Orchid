@@ -137,7 +137,14 @@ pub(crate) async fn engine_fix_ep(State(state): State<AppState>, Json(body): Jso
         return Err(api_code(StatusCode::CONFLICT, "engine_busy", "A chat turn is using the engine"));
     }
     let io = |e: std::io::Error| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let mut cfg = crate::profile::config::load_config(&state.paths).map_err(io)?;
+    // Settings changes reload the config under the write lock, which can't
+    // be held across the session lock's `.await` below.
+    let update_config = |change: &dyn Fn(&mut crate::profile::config::AppConfig)| -> ApiResult<()> {
+        let _write = crate::profile::config::config_write_lock();
+        let mut cfg = crate::profile::config::load_config(&state.paths).map_err(io)?;
+        change(&mut cfg);
+        save_config(&state.paths, cfg).map_err(io).map(|_| ())
+    };
     let mut reg = load_models(&state.paths).map_err(io)?;
     let Some(model) = reg.models.iter_mut().find(|m| m.id == body.model_id) else {
         return Err(api_code(StatusCode::NOT_FOUND, "not_found", format!("No model '{}'", body.model_id)));
@@ -146,10 +153,9 @@ pub(crate) async fn engine_fix_ep(State(state): State<AppState>, Json(body): Jso
         "fit" => {
             model.gpu_layers = None;
             model.default_cpu_moe = None;
-            cfg.engine_fit = true;
             let label = model.label.clone();
             save_models(&state.paths, reg).map_err(io)?;
-            save_config(&state.paths, cfg).map_err(io)?;
+            update_config(&|cfg| cfg.engine_fit = true)?;
             format!("{label} now loads with llama.cpp's fit: its own layer settings were cleared.")
         }
         "lower_context" => {
@@ -172,8 +178,7 @@ pub(crate) async fn engine_fix_ep(State(state): State<AppState>, Json(body): Jso
             format!("{label} now uses a {}K context.", ctx / 1024)
         }
         "cpu" => {
-            cfg.engine_device = crate::inference::engines::CPU.to_string();
-            save_config(&state.paths, cfg).map_err(io)?;
+            update_config(&|cfg| cfg.engine_device = crate::inference::engines::CPU.to_string())?;
             "Models now run on the CPU (Settings → Engine changes it back).".to_string()
         }
         other => return Err(api_code(StatusCode::BAD_REQUEST, "invalid", format!("Unknown fix '{other}'"))),

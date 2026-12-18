@@ -99,6 +99,7 @@ pub(crate) async fn put_cfg_ep(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<AppConfig>> {
+    let _write = crate::profile::config::config_write_lock();
     let current = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let saved_list = current.always_allowed_commands.clone();

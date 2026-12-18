@@ -3,7 +3,7 @@
 // no number is written here; this file only names and explains the rows.
 import { useEffect, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, type ConfigPatch } from '../../api/client';
 import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
@@ -133,9 +133,9 @@ function check(text: string, r: AgentRange): { value: number | null } | { error:
   return { error: `Out of range: ${rangeText(r)}` };
 }
 
-function patchFor(field: string, value: unknown): Record<string, unknown> {
+function patchFor(field: string, value: unknown): ConfigPatch {
   const [group, key] = field.split('.');
-  return { [group]: { [key]: value } };
+  return { [group]: { [key]: value } } as ConfigPatch;
 }
 
 export function AgentSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
@@ -157,7 +157,7 @@ export function AgentSection({ config, onConfigSaved, onToast }: { config: AppCo
   const flip = async (key: GuardFlag, value: boolean) => {
     setFlipped((f) => ({ ...f, [key]: value }));
     try {
-      onConfigSaved(await api.patchConfig(patchFor(`guards.${key}`, value)));
+      onConfigSaved(await api.saveConfig(patchFor(`guards.${key}`, value)));
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     } finally {
@@ -167,7 +167,7 @@ export function AgentSection({ config, onConfigSaved, onToast }: { config: AppCo
 
   const save = async (field: string, value: unknown) => {
     try {
-      onConfigSaved(await api.patchConfig(patchFor(field, value)));
+      onConfigSaved(await api.saveConfig(patchFor(field, value)));
       setErrors((e) => ({ ...e, [field]: '' }));
       setDraft((d) => {
         const { [field]: _, ...rest } = d;

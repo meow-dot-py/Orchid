@@ -472,7 +472,7 @@ export function ModelsSection({
           type="button"
           onClick={async () => {
             if (current && config.default_model_id !== current.id && (await confirmDialog({ title: `Make ${current.label} the default for new chats?`, confirmLabel: 'Make default' }))) {
-              onConfigSaved(await api.saveConfig({ ...config, default_model_id: current.id }));
+              onConfigSaved(await api.saveConfig({ default_model_id: current.id }));
             }
           }}
           disabled={!current || config.default_model_id === current?.id}

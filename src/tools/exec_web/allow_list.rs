@@ -34,7 +34,12 @@ pub fn de_allowed<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AllowedCommand>
         .into_iter()
         .filter_map(|v| match v {
             Value::String(s) => Some(AllowedCommand { command: s, folder: everywhere() }),
-            other => serde_json::from_value(other).ok(),
+            // A missing or null folder means everywhere.
+            Value::Object(o) => o.get("command").and_then(|c| c.as_str()).map(|c| AllowedCommand {
+                command: c.to_string(),
+                folder: o.get("folder").and_then(|f| f.as_str()).map(str::to_string).unwrap_or_else(everywhere),
+            }),
+            _ => None,
         })
         .collect())
 }
@@ -43,7 +48,9 @@ pub fn de_allowed<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AllowedCommand>
 pub struct Rules {
     plain: Option<Regex>,
     blockers: Vec<Regex>,
-    interpreters: Vec<String>,
+    blocked_options: Vec<String>,
+    interpreters: Vec<Regex>,
+    extensions: Vec<String>,
     runners: Vec<Vec<String>>,
     needs_subcommand: Vec<String>,
     pub suggestions: Vec<String>,
@@ -73,13 +80,19 @@ fn ci_regex(p: &str) -> Option<Regex> {
 
 pub fn rules(paths: Option<&RuntimePaths>) -> Rules {
     let plain = doc_key(paths, "plain").as_str().filter(|s| !s.is_empty()).and_then(|s| Regex::new(s).ok());
+    let regexes = |key: &str| -> Vec<Regex> {
+        doc_key(paths, key).as_array().map(|a| a.iter().filter_map(|s| s.as_str()).filter_map(ci_regex).collect()).unwrap_or_default()
+    };
+    let mut blockers = regexes("always_allow_blockers");
+    if !cfg!(windows) {
+        blockers.extend(regexes("always_allow_blockers_unix"));
+    }
     Rules {
         plain,
-        blockers: doc_key(paths, "always_allow_blockers")
-            .as_array()
-            .map(|a| a.iter().filter_map(|s| s.as_str()).filter_map(ci_regex).collect())
-            .unwrap_or_default(),
-        interpreters: strings(&doc_key(paths, "interpreters")),
+        blockers,
+        blocked_options: strings(&doc_key(paths, "always_allow_blocked_options")),
+        interpreters: strings(&doc_key(paths, "interpreters")).iter().filter_map(|p| Regex::new(&format!("^(?:{p})$")).ok()).collect(),
+        extensions: strings(&doc_key(paths, "program_extensions")),
         runners: strings(&doc_key(paths, "runners")).iter().map(|r| words(r).iter().map(|w| w.to_string()).collect()).collect(),
         needs_subcommand: strings(&doc_key(paths, "needs_subcommand")),
         suggestions: doc_key(paths, "suggestions")
@@ -94,18 +107,22 @@ fn words(s: &str) -> Vec<&str> {
     s.split([' ', '\t']).filter(|w| !w.is_empty()).collect()
 }
 
-/// A program word as the shell would find it: no folder, no `.exe`.
-fn program(w: &str) -> String {
-    let base = w.rsplit(['\\', '/']).next().unwrap_or(w).to_ascii_lowercase();
-    for ext in [".exe", ".cmd", ".bat", ".com"] {
-        if let Some(stem) = base.strip_suffix(ext) {
-            return stem.to_string();
-        }
-    }
-    base
-}
-
 impl Rules {
+    /// A program word as the shell would find it: no folder, no extension.
+    fn program(&self, w: &str) -> String {
+        let base = w.rsplit(['\\', '/']).next().unwrap_or(w).to_ascii_lowercase();
+        for ext in &self.extensions {
+            if let Some(stem) = base.strip_suffix(ext.as_str()) {
+                return stem.to_string();
+            }
+        }
+        base
+    }
+
+    fn is_interpreter(&self, program: &str) -> bool {
+        self.interpreters.iter().any(|re| re.is_match(program))
+    }
+
     /// The first character `text` may not hold, if any. No `plain` rule
     /// means nothing is plain (always ask).
     fn not_plain(&self, text: &str) -> Option<char> {
@@ -118,8 +135,17 @@ impl Rules {
         text.chars().find(|c| !re.is_match(&c.to_string())).or(Some(' '))
     }
 
+    /// A blocked regex match, or a long option that abbreviates or extends
+    /// a blocked one (`--out=x` is git's `--output`).
     fn blocker(&self, text: &str) -> Option<String> {
-        self.blockers.iter().find_map(|re| re.find(text)).map(|m| m.as_str().trim().to_string())
+        if let Some(m) = self.blockers.iter().find_map(|re| re.find(text)) {
+            return Some(m.as_str().trim().to_string());
+        }
+        words(text).into_iter().find(|w| {
+            let Some(name) = w.strip_prefix("--") else { return false };
+            let name = name.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !name.is_empty() && self.blocked_options.iter().any(|o| o.starts_with(&name) || name.starts_with(o.as_str()))
+        }).map(str::to_string)
     }
 
     /// Why `entry` can't be on the list, if it can't.
@@ -137,9 +163,9 @@ impl Rules {
         if let Some(b) = self.blocker(entry) {
             return Some(format!("`{b}` always asks: it can write files, run programs or reach outside the workspace."));
         }
-        let first = program(w[0]);
+        let first = self.program(w[0]);
         let module_form = w.len() == 3 && w[1] == "-m" && !w[2].starts_with(['-', '/']);
-        if self.interpreters.contains(&first) && !module_form {
+        if self.is_interpreter(&first) && !module_form {
             return Some(format!("`{}` would allow anything after it. `{} -m <module>` is fine.", w[0], w[0]));
         }
         if w.len() > 1 && w[1].starts_with(['-', '/']) && !module_form {
@@ -170,8 +196,8 @@ impl Rules {
             return None;
         }
         let w = words(command);
-        let first = program(w.first()?);
-        let take = if self.interpreters.contains(&first) && w.get(1) == Some(&"-m") && w.len() >= 3 {
+        let first = self.program(w.first()?);
+        let take = if self.is_interpreter(&first) && w.get(1) == Some(&"-m") && w.len() >= 3 {
             3
         } else if self.needs_subcommand.contains(&first) {
             2
@@ -295,10 +321,33 @@ mod tests {
             "git log ~/x",
             "git log /etc/passwd",
             "git log ..\\x",
+            "git log ..",
+            "git log -1 \"--output=x\"",
+            "git log -1 '--output=x'",
+            "git log --out'put'=x",
+            "git log -\"\"-output=x",
+            "git log --out=x",
+            "git log --outp=x",
+            "git diff --stat \\Users\\x\\secret.txt out.txt",
+            "git diff \\/server/share",
+            "git diff --stat --% %TEMP%\\secret.txt out.txt",
+            "git log env:SECRET",
+            "git log variable:x",
+            "pytest --basetemp=src",
+            "pytest --basete=src",
+            "pytest --junitxml=src/app.py",
+            "pytest --junit-xml=x",
+            "cargo test --config=x",
         ] {
             assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
         }
         assert_eq!(allowed_by(None, &list, "", "git log -1 --format=%h:%s HEAD~1").as_deref(), Some("git log"));
+        for ok in ["git log --oneline -5", "git log -- src/main.rs", "git log main..HEAD", "git status --short"] {
+            assert!(allowed_by(None, &list, "", ok).is_some(), "{ok:?} should run");
+        }
+        // sh reads `\` and `*` itself, so off Windows they ask.
+        assert_eq!(allowed_by(None, &list, "", "git log --stat src\\x.rs").is_some(), cfg!(windows));
+        assert_eq!(allowed_by(None, &list, "", "git log *.rs").is_some(), cfg!(windows));
     }
 
     #[test]
@@ -327,7 +376,8 @@ mod tests {
         for e in [
             "winget install", "curl", "git status; rm", "python", "python -c", "pwsh", "powershell -NoProfile", "node -e",
             "cmd /c", "git", "git -C", "git -c", "npm run", "uv run", "python.exe -c", "C:\\Python\\python.exe", ". ./x.ps1",
-            "iex", "git status (x)", "",
+            "iex", "git status (x)", "", "python3.12", "python3.12 -c", "pythonw3.11", "nodejs", "pwsh-preview", "busybox",
+            "npm run-script", "npm rum", "npm create", "cargo r", "bun x", "Python3.EXE -c", "py.exe -c",
         ] {
             assert!(r.entry_problem(None, e).is_some(), "{e:?} should be refused");
         }
@@ -365,7 +415,7 @@ mod tests {
             #[serde(deserialize_with = "de_allowed")]
             l: Vec<AllowedCommand>,
         }
-        let w: W = serde_json::from_str(r#"{"l": ["git status", {"command": "cargo test", "folder": "C:/a"}, 5, {"x": 1}, {"command": "pytest"}]}"#).unwrap();
-        assert_eq!(w.l, vec![entry("git status", "*"), entry("cargo test", "C:/a"), entry("pytest", "*")]);
+        let w: W = serde_json::from_str(r#"{"l": ["git status", {"command": "cargo test", "folder": "C:/a"}, 5, {"x": 1}, {"command": "pytest"}, {"command": "npm test", "folder": null}]}"#).unwrap();
+        assert_eq!(w.l, vec![entry("git status", "*"), entry("cargo test", "C:/a"), entry("pytest", "*"), entry("npm test", "*")]);
     }
 }

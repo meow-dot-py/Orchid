@@ -239,10 +239,14 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
   const [draft, setDraft] = useState('');
   const [folder, setFolder] = useState('*');
   const [error, setError] = useState('');
+  // One save at a time: each builds on the list the last one returned.
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     api.alwaysAllowedInfo().then(setInfo).catch(() => {});
   }, []);
   const save = async (next: AllowedCommand[]) => {
+    if (busy) return false;
+    setBusy(true);
     try {
       onConfigSaved(await api.saveConfig({ ...config, always_allowed_commands: next }));
       setError('');
@@ -250,6 +254,8 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return false;
+    } finally {
+      setBusy(false);
     }
   };
   const add = async (command: string, where = folder) => {
@@ -265,7 +271,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
     <div className="mt-5" data-testid="always-allowed">
       <SectionTitle
         title="Always-allowed commands"
-        hint="Commands that start with one of these run without asking while PowerShell is on ask. Anything chained, flagged, or with characters beyond plain text still asks."
+        hint="Commands that start with one of these run without asking while PowerShell is on ask. Anything chained, flagged, quoted, pointing outside the workspace, or with characters beyond plain text still asks."
       />
       <div className="space-y-1">
         {list.length === 0 && <div className="px-2 text-[11px] text-obsidian-muted">None yet.</div>}
@@ -275,6 +281,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
             <select
               aria-label={`Where ${e.command} applies`}
               value={e.folder}
+              disabled={busy}
               onChange={(ev) => save(list.map((x, j) => (j === i ? { ...x, folder: ev.target.value } : x)))}
               className={selectCls}
               title={folderLabel(e.folder)}
@@ -283,7 +290,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
                 <option key={v || 'none'} value={v}>{label}</option>
               ))}
             </select>
-            <button type="button" onClick={() => save(list.filter((_, j) => j !== i))} className="text-[11px] text-obsidian-muted hover:text-orchid-crimson">
+            <button type="button" disabled={busy} onClick={() => save(list.filter((_, j) => j !== i))} className="disabled:opacity-50 text-[11px] text-obsidian-muted hover:text-orchid-crimson">
               Remove
             </button>
           </div>
@@ -308,7 +315,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
             <option key={v || 'none'} value={v}>{label}</option>
           ))}
         </select>
-        <button type="button" onClick={() => void add(draft)} className={btnCls}>
+        <button type="button" disabled={busy} onClick={() => void add(draft)} className={btnCls}>
           Add
         </button>
       </div>
@@ -322,6 +329,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
               <button
                 key={s}
                 type="button"
+                disabled={busy}
                 onClick={() => void add(s)}
                 className="px-1.5 py-0.5 rounded border border-obsidian-border font-mono text-[10.5px] text-obsidian-muted hover:text-obsidian-text hover:bg-obsidian-elevated/50"
               >

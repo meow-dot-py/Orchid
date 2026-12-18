@@ -2609,4 +2609,35 @@ async fn test_always_allowed_commands_phase_8_2() {
     let t = h.send(&sid, "plan", json!([])).await;
     let c = calls_of(&h.finished(&t).await)[0].clone();
     assert_eq!(c["status"], "blocked", "{c}");
+
+    // `shell` off still blocks a listed command.
+    let off = h.new_session(json!({ "permissions": { "shell": "off" } })).await;
+    h.mock.script.lock().unwrap().extend([run("echo off"), Script::Text("ok")]);
+    let t = h.send(&off, "off", json!([])).await;
+    assert_eq!(calls_of(&h.finished(&t).await)[0]["status"], "blocked");
+
+    // A listed program still asks when the command installs; run_python
+    // never uses the list, and Always allow is refused on its card.
+    let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
+    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "winget".into(), folder: "*".into() });
+    save_config(&h.paths, cfg).unwrap();
+    let other = h.new_session(json!({ "permissions": { "shell": "ask", "run_python": "ask" } })).await;
+    h.mock.script.lock().unwrap().extend([
+        run("winget install Example.Tool"),
+        Script::ToolCall { name: "run_python", args: json!({ "code": "echo" }) },
+        Script::Text("ok"),
+    ]);
+    let t = h.send(&other, "install", json!([])).await;
+    let ap = h.approval(&t).await;
+    assert_eq!(ap["data"]["args"]["command"], "winget install Example.Tool");
+    assert_eq!(ap["data"]["preview"]["always_allow"], Value::Null);
+    h.post(&format!("/turns/{t}/approvals/{}", ap["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+    let tid = t.clone();
+    let py = h.wait("python approval", move |e| e["type"] == "turn.approval_required" && e["turn_id"] == tid.as_str() && e["data"]["name"] == "run_python").await;
+    let pid = py["data"]["approval_id"].as_str().unwrap();
+    let r = h.post(&format!("/turns/{t}/approvals/{pid}"), json!({ "approved": true, "always_allow": "echo" })).await;
+    assert_eq!(r.status(), 400, "Always allow is only for run_command");
+    h.post(&format!("/turns/{t}/approvals/{pid}"), json!({ "approved": false })).await;
+    let calls = calls_of(&h.finished(&t).await);
+    assert!(calls.iter().all(|c| c["status"] == "declined" && c.get("allowed_by").is_none()), "{calls:?}");
 }

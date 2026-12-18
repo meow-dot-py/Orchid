@@ -146,7 +146,10 @@ pub(crate) async fn approve_ep(
 ) -> ApiResult<Json<Value>> {
     if let Some(entry) = body.always_allow.as_deref().filter(|_| body.approved) {
         let Some((sid, command)) = state.controller.pending_approval_command(&turn_id, &approval_id) else {
-            return Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending command approval with that id for this turn"));
+            return Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending approval with that id for this turn"));
+        };
+        let Some(command) = command else {
+            return Err(api_code(StatusCode::BAD_REQUEST, "bad_request", "Always allow is only for run_command approvals"));
         };
         save_always_allowed(&state, &sid, &command, entry)?;
     }

@@ -409,10 +409,11 @@ export function useChatTurn({
     await api.answerQuestion(turnId, questionId, answer);
   };
 
-  const approve = async (approvalId: string, approved: boolean) => {
+  /** With `alwaysAllow`, saves that entry first (05 §5); a refusal throws. */
+  const approve = async (approvalId: string, approved: boolean, alwaysAllow?: string) => {
     const turnId = liveRef.current?.turnId;
     if (!turnId) return;
-    await api.approveTool(turnId, approvalId, approved);
+    await api.approveTool(turnId, approvalId, approved, alwaysAllow);
   };
 
   /** Send the turn whose model failed to load again (after a fix). */

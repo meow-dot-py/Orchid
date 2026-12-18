@@ -773,6 +773,7 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
         artifacts_changed: false,
         agent_id: None,
         agent_rounds: None,
+        allowed_by: None,
     };
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
     rec
@@ -907,6 +908,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         artifacts_changed: false,
         agent_id: None,
         agent_rounds: None,
+        allowed_by: None,
     };
 
     // Arguments that aren't JSON: say why, so the model can fix the call.
@@ -935,8 +937,22 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
     };
 
+    // Always-allowed commands (05 §5, decision 0046): only on `ask`, only
+    // for the command that would run, and never when something else asks.
+    if level == PermissionLevel::Ask && !force_ask && name == "run_command" {
+        let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let folder = crate::tools::exec_web::allow_list::chat_folder(ctx.paths, ctx.session_id);
+        if let Some(entry) = crate::tools::exec_web::allow_list::allowed_by(Some(ctx.paths), &cfg.always_allowed_commands, &folder, command) {
+            rec.allowed_by = Some(entry);
+            return Authorized::Ready(rec, def);
+        }
+    }
+
     if level == PermissionLevel::Ask || force_ask {
         let handle = ctx.ctrl.create_approval(ctx.session_id, group);
+        if name == "run_command" {
+            ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
+        }
         let approval_id = handle.approval_id.clone();
         ctx.send(
             "turn.approval_required",
@@ -1003,7 +1019,11 @@ async fn ask_user(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, round_idx: usize, 
 pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def: crate::tools::ToolDef, round_idx: usize, stop: &CancellationToken) -> ToolCallRecord {
     let (name, args) = (rec.name.clone(), rec.args.clone());
     if def.is_subprocess {
-        ctx.send("turn.tool_running", json!({ "round": round_idx, "call_id": rec.call_id, "name": name, "args": args, "started_at": utc_now_iso() })).await;
+        let mut ev = json!({ "round": round_idx, "call_id": rec.call_id, "name": name, "args": args, "started_at": utc_now_iso() });
+        if let Some(entry) = &rec.allowed_by {
+            ev["allowed_by"] = json!(entry);
+        }
+        ctx.send("turn.tool_running", ev).await;
     }
     // Re-check after the approval wait: Plan mode or a revoked group wins.
     let result = if stop.is_cancelled() || group_level(ctx, def.group) == PermissionLevel::Off {

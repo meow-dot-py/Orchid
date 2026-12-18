@@ -101,15 +101,42 @@ pub(crate) async fn put_cfg_ep(
 ) -> ApiResult<Json<AppConfig>> {
     let current = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let saved_list = current.always_allowed_commands.clone();
     let mut merged = serde_json::to_value(current)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     merge_json(&mut merged, body);
     crate::profile::config::check_agent_ranges(&merged).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    check_new_allowed(&state, &saved_list, &merged)?;
     let cfg = AppConfig::from_partial(merged)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid config: {e}")))?;
     save_config(&state.paths, cfg)
         .map(Json)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// New always-allowed entries must pass 05 §5's rules; ones already saved
+/// are left alone (a bad one is skipped when matching), so it can't block
+/// every later save.
+fn check_new_allowed(state: &AppState, saved: &[crate::tools::exec_web::allow_list::AllowedCommand], merged: &Value) -> ApiResult<()> {
+    use crate::tools::exec_web::allow_list::{de_allowed, rules};
+    let Some(list) = merged.get("always_allowed_commands") else { return Ok(()) };
+    let list = de_allowed(list.clone()).map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("always_allowed_commands: {e}")))?;
+    let r = rules(Some(&state.paths));
+    for item in list.iter().filter(|i| !saved.contains(i)) {
+        if let Some(reason) = r.entry_problem(Some(&state.paths), &item.command) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "code": "always_allow_refused", "message": format!("{}: {reason}", item.command) }, "field": "always_allowed_commands", "entry": item.command, "reason": reason })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Suggestions and known linked folders for the always-allowed list.
+pub(crate) async fn get_always_allowed_ep(State(state): State<AppState>) -> Json<Value> {
+    use crate::tools::exec_web::allow_list::{known_folders, rules};
+    Json(json!({ "suggestions": rules(Some(&state.paths)).suggestions, "folders": known_folders(&state.paths) }))
 }
 
 /// Shipped agent limits and guards, and each field's range (05-agent §14).

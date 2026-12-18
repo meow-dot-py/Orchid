@@ -307,6 +307,10 @@ pub struct AppConfig {
     pub skills_in_linked_folder: bool,
     /// Skills the user switched off, by name.
     pub skills_off: Vec<String>,
+    /// Command starts `run_command` runs without asking on `ask`, each for a
+    /// folder (05 §5, decision 0046).
+    #[serde(deserialize_with = "crate::tools::exec_web::allow_list::de_allowed")]
+    pub always_allowed_commands: Vec<crate::tools::exec_web::allow_list::AllowedCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

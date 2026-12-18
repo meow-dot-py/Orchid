@@ -302,11 +302,12 @@ export const api = {
   saveSkill: (name: string, content?: string) => req<{ skill: SkillInfo }>(`/api/skills/${encodeURIComponent(name)}`, put({ content })),
   deleteSkill: (name: string) => req<{ removed: string }>(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   openSkillFolder: (name: string) => req<{ opened: string }>(`/api/skills/${encodeURIComponent(name)}/open-folder`, post()),
-  approveTool: (turnId: string, approvalId: string, approved: boolean) =>
+  approveTool: (turnId: string, approvalId: string, approved: boolean, alwaysAllow?: string) =>
     req<{ resolved: boolean }>(
       `/api/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}`,
-      post({ approved })
+      post(alwaysAllow ? { approved, always_allow: alwaysAllow } : { approved })
     ),
+  alwaysAllowedInfo: () => req<{ suggestions: string[]; folders: string[] }>('/api/config/always-allowed'),
 };
 
 /** The saved assistant message carried by `turn.finished`. */

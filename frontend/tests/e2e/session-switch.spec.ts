@@ -806,6 +806,51 @@ test('an install command is flagged on its approval card', async ({ page, reques
   await page.getByRole('button', { name: 'Reject' }).first().click();
 });
 
+// Phase 8.2 gate (05-agent §5, decision 0046): Always allow on a card saves
+// the entry (a refused edit says why and the card waits), the next matching
+// command runs without a card, and Settings lists, refuses, suggests, moves
+// and removes entries.
+test('always-allowed commands: from the card and in Settings', async ({ page, request }) => {
+  await request.post('/api/sessions', { data: { title: 'Allow chat', patch: { permissions: { shell: 'ask' } } } });
+  await page.goto('/');
+  await page.getByText('Allow chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('ALLOWME one');
+  await composer.press('Enter');
+  const row = page.getByTestId('always-allow');
+  await expect(row).toBeVisible({ timeout: 20_000 });
+  const box = row.getByLabel('Command start to always allow');
+  await expect(box).toHaveValue('git version');
+  await box.fill('git');
+  await row.getByRole('button', { name: 'Always allow' }).click();
+  await expect(row.getByRole('alert')).toContainText('alone would allow');
+  await box.fill('git version');
+  await row.getByRole('button', { name: 'Always allow' }).click();
+  await expect(page.getByText('Tool step finished.').last()).toBeVisible({ timeout: 20_000 });
+
+  await composer.fill('ALLOWME two');
+  await composer.press('Enter');
+  await expect(page.getByTestId('allowed-by').last()).toContainText('git version', { timeout: 20_000 });
+  await expect(page.getByTestId('always-allow')).toHaveCount(0);
+
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.locator('nav').getByRole('button', { name: 'Permissions', exact: true }).click();
+  const list = page.getByTestId('always-allowed');
+  await expect(list.getByText('git version', { exact: true })).toBeVisible();
+  await expect(list.getByLabel('Where git version applies')).toHaveValue('');
+  await expect(list.getByText(/Test and build commands run the project's own code/)).toBeVisible();
+  await list.getByLabel('Command start to add').fill('python');
+  await list.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(list.getByRole('alert')).toContainText('would allow anything');
+  await list.getByRole('button', { name: '+ git status' }).click();
+  await expect(list.getByText('git status', { exact: true })).toBeVisible();
+  await expect(list.getByRole('alert')).toHaveCount(0);
+  await list.getByLabel('Where git status applies').selectOption('');
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).always_allowed_commands).toContainEqual({ command: 'git status', folder: '' });
+  await list.getByText('git version', { exact: true }).locator('..').getByRole('button', { name: 'Remove' }).click();
+  await expect(list.getByText('git version', { exact: true })).toHaveCount(0);
+});
+
 // Phase 7.11 gate (04-inference §2.5, decisions 0037–0039): the catalog
 // looks a model up, its header and fit show before downloading, Download
 // adds it; Offline turns the buttons off; on Windows, a build downloads.

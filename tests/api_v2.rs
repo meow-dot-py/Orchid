@@ -149,6 +149,9 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
                     { "index": 0, "id": "sub_r1", "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt" }).to_string() } },
                     { "index": 1, "id": "sub_c1", "function": { "name": "copy_file", "arguments": json!({ "from": "files/info.txt", "to": "files/info_copy.txt" }).to_string() } }
                 ] } }] })));
+            } else if task.contains("RUN_ECHO") && !after_tool {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_e",
+                    "function": { "name": "run_command", "arguments": json!({ "command": "echo sub" }).to_string() } }] } }] })));
             } else if task.contains("WRITE") && !after_tool {
                 yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_w",
                     "function": { "name": "write_file", "arguments": json!({ "path": "sub.txt", "content": "x" }).to_string() } }] } }] })));
@@ -2474,4 +2477,136 @@ async fn test_question_cards() {
     let fin = h.finished(&t).await;
     assert_eq!(fin["data"]["stop_reason"], "user");
     assert_eq!(fin["data"]["message"]["rounds"][0]["tool_calls"][0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn test_always_allowed_commands_phase_8_2() {
+    let h = H::new().await;
+    let put = |body: Value| {
+        let (c, url) = (h.c.clone(), h.url("/config"));
+        async move { c.put(url).json(&body).send().await.unwrap() }
+    };
+    let calls_of = |fin: &Value| -> Vec<Value> {
+        fin["data"]["message"]["rounds"].as_array().unwrap().iter().flat_map(|r| r["tool_calls"].as_array().unwrap().clone()).collect()
+    };
+    let run = |cmd: &'static str| Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) };
+
+    // Saving: entries that would allow anything are refused with the reason.
+    for bad in ["winget install", "git status; rm", "python", "python -c", "pwsh", "node -e", "git", "git -C", "npm run", "uv run", "git status (x)"] {
+        let r = put(json!({ "always_allowed_commands": [{ "command": bad, "folder": "*" }] })).await;
+        assert_eq!(r.status(), 400, "{bad} should be refused");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["entry"], bad);
+        assert_eq!(v["field"], "always_allowed_commands");
+        assert!(!v["reason"].as_str().unwrap().is_empty());
+    }
+    let ok = put(json!({ "always_allowed_commands": [
+        { "command": "python -m pytest", "folder": "*" }, { "command": "cargo test", "folder": "*" }, { "command": "echo", "folder": "" }
+    ] })).await;
+    assert_eq!(ok.status(), 200);
+    let sugg = h.get("/config/always-allowed").await;
+    assert!(sugg["suggestions"].as_array().unwrap().contains(&json!("git status")), "{sugg}");
+
+    // A bad entry already in the file doesn't block other saves, and is
+    // skipped when matching.
+    let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
+    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "python".into(), folder: "*".into() });
+    save_config(&h.paths, cfg.clone()).unwrap();
+    let full = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(put(full).await.status(), 200, "Settings sends the whole config back");
+
+    // On `ask`, a listed command runs without a card and says why; a chained
+    // or code-carrying one still asks, with no Always allow.
+    let sid = h.new_session(json!({ "permissions": { "shell": "ask", "agents": "auto" } })).await;
+    h.mock.script.lock().unwrap().extend([run("echo hi there"), run("echo hi; echo x"), Script::Text("ok")]);
+    let t = h.send(&sid, "run it", json!([])).await;
+    let ap = h.approval(&t).await;
+    assert_eq!(ap["data"]["args"]["command"], "echo hi; echo x", "the first call ran without asking");
+    assert_eq!(ap["data"]["preview"]["always_allow"], Value::Null);
+    h.post(&format!("/turns/{t}/approvals/{}", ap["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+    let fin = h.finished(&t).await;
+    let calls = calls_of(&fin);
+    assert_eq!(calls[0]["status"], "done", "{}", calls[0]);
+    assert_eq!(calls[0]["allowed_by"], "echo");
+    assert_eq!(calls[1]["status"], "declined");
+    assert!(calls[1].get("allowed_by").is_none());
+    let tid = t.clone();
+    let running = h.wait("tool_running", move |e| e["type"] == "turn.tool_running" && e["turn_id"] == tid.as_str()).await;
+    assert_eq!(running["data"]["allowed_by"], "echo");
+
+    // Always allow from the card: the box offers `git version`; an entry that
+    // doesn't match this command is refused and the card keeps waiting.
+    h.mock.script.lock().unwrap().extend([run("git version"), Script::Text("ok")]);
+    let t = h.send(&sid, "version", json!([])).await;
+    let ap = h.approval(&t).await;
+    assert_eq!(ap["data"]["preview"]["always_allow"], json!({ "entry": "git version", "folder": "" }));
+    let aid = ap["data"]["approval_id"].as_str().unwrap().to_string();
+    let r = h.post(&format!("/turns/{t}/approvals/{aid}"), json!({ "approved": true, "always_allow": "git status" })).await;
+    assert_eq!(r.status(), 400);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["entry"], "git status");
+    let r = h.post(&format!("/turns/{t}/approvals/{aid}"), json!({ "approved": true, "always_allow": "git" })).await;
+    assert_eq!(r.status(), 400, "still the saving rules");
+    let r = h.post(&format!("/turns/{t}/approvals/{aid}"), json!({ "approved": true, "always_allow": "git  version" })).await;
+    assert_eq!(r.status(), 200);
+    let fin = h.finished(&t).await;
+    assert_eq!(calls_of(&fin)[0]["status"], "done");
+    let saved = orchid::profile::config::load_config(&h.paths).unwrap().always_allowed_commands;
+    assert!(saved.iter().any(|e| e.command == "git version" && e.folder.is_empty()), "{saved:?}");
+
+    // A sub-agent asks through the same check.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "RUN_ECHO", "tools": ["shell"] }) },
+        Script::Text("main done"),
+    ]);
+    let t = h.send(&sid, "delegate", json!([])).await;
+    let fin = h.finished(&t).await;
+    let agent_id = calls_of(&fin)[0]["agent_id"].as_str().unwrap().to_string();
+    let tr = h.get(&format!("/sessions/{sid}/agents/{agent_id}")).await;
+    let sub_call = &tr["messages"][1]["rounds"][0]["tool_calls"][0];
+    assert_eq!(sub_call["status"], "done", "{tr}");
+    assert_eq!(sub_call["allowed_by"], "echo");
+
+    // A Profile copy of command-flags.json from before 8.2 (flags only)
+    // takes the new keys from the shipped file.
+    let shipped: Value = serde_json::from_str(&orchid::profile::defaults::text("command-flags.json")).unwrap();
+    std::fs::write(h.paths.profile_dir().join("command-flags.json"), json!({ "flags": shipped["flags"] }).to_string()).unwrap();
+    h.mock.script.lock().unwrap().extend([run("echo again"), run("echo (Get-Date)"), Script::Text("ok")]);
+    let t = h.send(&sid, "again", json!([])).await;
+    let ap = h.approval(&t).await;
+    assert_eq!(ap["data"]["args"]["command"], "echo (Get-Date)");
+    h.post(&format!("/turns/{t}/approvals/{}", ap["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+    assert_eq!(calls_of(&h.finished(&t).await)[0]["allowed_by"], "echo");
+
+    // Entries belong to a folder: `echo` is for chats without one, so a
+    // linked chat asks until an entry names its folder.
+    let repo = tempfile::TempDir::new().unwrap();
+    let linked = h.new_session(json!({ "permissions": { "shell": "ask" } })).await;
+    let lf = repo.path().to_string_lossy().to_string();
+    h.c.patch(h.url(&format!("/sessions/{linked}"))).json(&json!({ "workspace": { "linked_folder": lf } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([run("echo linked"), Script::Text("ok")]);
+    let t = h.send(&linked, "run", json!([])).await;
+    let ap = h.approval(&t).await;
+    let folder = ap["data"]["preview"]["always_allow"]["folder"].as_str().unwrap().to_string();
+    assert!(!folder.is_empty(), "the box saves for the linked folder");
+    h.post(&format!("/turns/{t}/approvals/{}", ap["data"]["approval_id"].as_str().unwrap()), json!({ "approved": true, "always_allow": "echo" })).await;
+    h.finished(&t).await;
+    let known = h.get("/config/always-allowed").await;
+    assert_eq!(known["folders"].as_array().unwrap().len(), 1, "{known}");
+    h.mock.script.lock().unwrap().extend([run("echo linked again"), Script::Text("ok")]);
+    let t = h.send(&linked, "run", json!([])).await;
+    assert_eq!(calls_of(&h.finished(&t).await)[0]["allowed_by"], "echo");
+
+    // On `auto` nothing carries allowed_by; in Plan mode nothing runs.
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "shell": "auto" } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([run("echo auto"), Script::Text("ok")]);
+    let t = h.send(&sid, "auto", json!([])).await;
+    let c = calls_of(&h.finished(&t).await)[0].clone();
+    assert_eq!(c["status"], "done");
+    assert!(c.get("allowed_by").is_none(), "{c}");
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "shell": "ask" }, "plan_mode": true })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([run("echo plan"), Script::Text("ok")]);
+    let t = h.send(&sid, "plan", json!([])).await;
+    let c = calls_of(&h.finished(&t).await)[0].clone();
+    assert_eq!(c["status"], "blocked", "{c}");
 }

@@ -146,6 +146,8 @@ pub struct ApprovalHandle {
 struct ApprovalEntry {
     session_id: String,
     group: String,
+    /// The command a `run_command` approval would run (for Always allow).
+    command: Option<String>,
     tx: Option<oneshot::Sender<bool>>,
 }
 
@@ -325,6 +327,7 @@ impl ExecutionController {
             ApprovalEntry {
                 session_id: session_id.to_string(),
                 group: group.to_string(),
+                command: None,
                 tx: Some(tx),
             },
         );
@@ -332,6 +335,21 @@ impl ExecutionController {
             approval_id: aid,
             rx,
         }
+    }
+
+    pub fn set_approval_command(&self, approval_id: &str, command: &str) {
+        if let Some(e) = self.inner.lock().unwrap().approvals.get_mut(approval_id) {
+            e.command = Some(command.to_string());
+        }
+    }
+
+    /// The session and command of a `run_command` approval still waiting in
+    /// `turn_id`'s session.
+    pub fn pending_approval_command(&self, turn_id: &str, approval_id: &str) -> Option<(String, String)> {
+        let sid = self.session_of_turn(turn_id)?;
+        let guard = self.inner.lock().unwrap();
+        let e = guard.approvals.get(approval_id).filter(|e| e.session_id == sid && e.tx.is_some())?;
+        Some((sid.clone(), e.command.clone()?))
     }
 
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {

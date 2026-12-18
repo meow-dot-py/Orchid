@@ -1,30 +1,187 @@
 {
   "_comment": "Flags on the approval card of run_command and run_python (05-agent §5, decision 0038). Patterns are case-insensitive regexes over the command or code. kind `install` marks installs and downloads: an amber Installs / Network badge, and with guards.ask_on_installs the call asks even on auto. Word matching is a cue, not a parser: a match never blocks by itself. A copy in Profile/ wins.",
   "flags": [
-    { "label": "Installs software", "kind": "install", "patterns": [
-      "\\b(winget|choco|scoop)\\s+(install|upgrade|update)\\b",
-      "\\b(pip3?|py\\s+-m\\s+pip|python3?\\s+-m\\s+pip)\\s+install\\b",
-      "\\buv\\s+(pip\\s+install|add|tool\\s+install)\\b",
-      "\\b(npm|pnpm)\\s+(install|i|add|update)\\b",
-      "\\byarn\\s+(add|install|global\\s+add)\\b",
-      "\\bbun\\s+(install|add|i)\\b",
-      "\\b(npx|bunx|pnpx)\\b",
-      "\\bcargo\\s+install\\b",
-      "\\brustup\\b",
-      "\\bmsiexec\\b",
-      "\\b(install-module|install-package|install-script|add-appxpackage)\\b",
-      "\\b(apt|apt-get|dnf|yum|pacman|brew)\\s+install\\b"
-    ] },
-    { "label": "Downloads from the network", "kind": "install", "patterns": [
-      "\\b(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer)\\b",
-      "\\bnet\\.webclient\\b",
-      "\\burllib\\.request\\b",
-      "\\brequests\\.(get|post)\\b",
-      "\\bgit\\s+clone\\b"
-    ] },
-    { "label": "Recursive delete", "kind": "danger", "patterns": ["\\b(remove-item|rm\\s+-rf|del\\s+/s|rmdir\\s+/s|shutil\\.rmtree)\\b"] },
-    { "label": "Disk formatting", "kind": "danger", "patterns": ["\\b(format-volume|diskpart|clear-disk)\\b"] },
-    { "label": "System / process control", "kind": "danger", "patterns": ["\\b(start-process|reg\\s+(add|delete)|shutdown|stop-computer|restart-computer)\\b"] },
-    { "label": "Path outside the workspace", "kind": "danger", "patterns": ["(\\.\\.[\\\\/]|c:\\\\windows|hklm:|hkcu:)"] }
+    {
+      "label": "Installs software",
+      "kind": "install",
+      "patterns": [
+        "\\b(winget|choco|scoop)\\s+(install|upgrade|update)\\b",
+        "\\b(pip3?|py\\s+-m\\s+pip|python3?\\s+-m\\s+pip)\\s+install\\b",
+        "\\buv\\s+(pip\\s+install|add|tool\\s+install)\\b",
+        "\\b(npm|pnpm)\\s+(install|i|add|update)\\b",
+        "\\byarn\\s+(add|install|global\\s+add)\\b",
+        "\\bbun\\s+(install|add|i)\\b",
+        "\\b(npx|bunx|pnpx)\\b",
+        "\\bcargo\\s+install\\b",
+        "\\brustup\\b",
+        "\\bmsiexec\\b",
+        "\\b(install-module|install-package|install-script|add-appxpackage)\\b",
+        "\\b(apt|apt-get|dnf|yum|pacman|brew)\\s+install\\b"
+      ]
+    },
+    {
+      "label": "Downloads from the network",
+      "kind": "install",
+      "patterns": [
+        "\\b(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer)\\b",
+        "\\bnet\\.webclient\\b",
+        "\\burllib\\.request\\b",
+        "\\brequests\\.(get|post)\\b",
+        "\\bgit\\s+clone\\b"
+      ]
+    },
+    {
+      "label": "Recursive delete",
+      "kind": "danger",
+      "patterns": [
+        "\\b(remove-item|rm\\s+-rf|del\\s+/s|rmdir\\s+/s|shutil\\.rmtree)\\b"
+      ]
+    },
+    {
+      "label": "Disk formatting",
+      "kind": "danger",
+      "patterns": [
+        "\\b(format-volume|diskpart|clear-disk)\\b"
+      ]
+    },
+    {
+      "label": "System / process control",
+      "kind": "danger",
+      "patterns": [
+        "\\b(start-process|reg\\s+(add|delete)|shutdown|stop-computer|restart-computer)\\b"
+      ]
+    },
+    {
+      "label": "Path outside the workspace",
+      "kind": "danger",
+      "patterns": [
+        "(\\.\\.[\\\\/]|c:\\\\windows|hklm:|hkcu:)"
+      ]
+    }
+  ],
+  "_comment_always_allowed": "Always-allowed commands (05-agent §5, decision 0046). `plain`: the only characters a command may hold to run from the list (a list of what is allowed; empty = always ask). `always_allow_blockers`: regexes (case-insensitive unless they start with (?-i)) that make a listed command ask anyway, and refuse an entry. `interpreters`: a first word that can't start an entry (except `<interpreter> -m <module>`). `runners`: starts that run any script. `needs_subcommand`: programs that can't be listed alone, and whose subcommand the card's box takes. `suggestions`: offered in Settings. A Profile copy without one of these keys takes it from here.",
+  "plain": "^[A-Za-z0-9 \\t._,:=+\\-/\\\\'\"%~*^]*$",
+  "always_allow_blockers": [
+    "(^|\\s)--output\\b",
+    "(^|\\s)--ext-diff\\b",
+    "(^|\\s)--open-files-in-pager\\b",
+    "(?-i)(^|\\s)-O",
+    "(?-i)(^|\\s)-c(\\s|=|$)",
+    "(?-i)(^|\\s)-C",
+    "(^|\\s)--config\\b",
+    "(^|\\s)--git-dir\\b",
+    "(^|\\s)--work-tree\\b",
+    "(^|\\s)--exec\\b",
+    "(^|\\s)--upload-pack\\b",
+    "(^|\\s)--receive-pack\\b",
+    "(^|\\s)--no-index\\b",
+    "(^|[\\s='\"])[a-z]:",
+    "(^|[\\s='\"])\\\\\\\\",
+    "(^|[\\s='\"])/",
+    "(^|[\\s='\"])~",
+    "(^|[\\s='\"])\\.\\.(\\s|$|['\"])"
+  ],
+  "interpreters": [
+    "powershell",
+    "pwsh",
+    "cmd",
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "wsl",
+    "python",
+    "python3",
+    "pythonw",
+    "py",
+    "pyw",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "java",
+    "cscript",
+    "wscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "iex",
+    "invoke-expression",
+    "invoke-command",
+    "icm",
+    "invoke-item",
+    "ii",
+    "start",
+    "start-job",
+    "saps",
+    "env",
+    "sudo",
+    "runas",
+    "call",
+    "xargs",
+    "nohup",
+    "ssh",
+    "schtasks",
+    ".",
+    "&"
+  ],
+  "runners": [
+    "npm run",
+    "npm exec",
+    "npm x",
+    "pnpm run",
+    "pnpm exec",
+    "pnpm dlx",
+    "yarn run",
+    "yarn exec",
+    "yarn dlx",
+    "bun run",
+    "bunx",
+    "npx",
+    "uv run",
+    "uvx",
+    "uv tool run",
+    "poetry run",
+    "pipenv run",
+    "conda run",
+    "cargo run",
+    "go run",
+    "dotnet run",
+    "deno run"
+  ],
+  "needs_subcommand": [
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uv",
+    "pip",
+    "pip3",
+    "dotnet",
+    "go",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "gh",
+    "az",
+    "aws",
+    "gcloud",
+    "conda",
+    "poetry"
+  ],
+  "suggestions": [
+    "git status",
+    "git diff",
+    "git log",
+    "cargo check",
+    "cargo test",
+    "npm test",
+    "pytest"
   ]
 }

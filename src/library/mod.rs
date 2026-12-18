@@ -31,7 +31,7 @@ pub use schema::{
 };
 pub use store::{
     create_session, damaged_folders, delete_session, get_meta, list_sessions, locate,
-    reload_about_me, rename_folder_for_title, retry_pending_renames, save_meta, update_meta,
+    reload_about_me, rename_folder_for_title, retry_pending_renames, save_meta, scan, update_meta,
     NewSession,
 };
 

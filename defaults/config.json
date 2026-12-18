@@ -162,6 +162,7 @@
   ],
   "skills_in_linked_folder": false,
   "skills_off": [],
+  "always_allowed_commands": [],
   "helper": {
     "temperature": 0.3,
     "max_tokens": 1024,

@@ -195,6 +195,9 @@ pub struct ToolCallRecord {
     /// Set on `delegate` calls: how many rounds the sub-agent executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_rounds: Option<usize>,
+    /// The always-allowed entry that let this run without asking (05 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_by: Option<String>,
 }
 
 /// One model call inside a turn: optional thinking and text, then the tool

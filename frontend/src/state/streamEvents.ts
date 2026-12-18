@@ -137,6 +137,7 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           status: 'running',
           output: '',
           started_at: Date.now(),
+          ...(d.allowed_by ? { allowed_by: String(d.allowed_by) } : {}),
         }),
       }));
     // Sub-agent progress (05 §13), attached to its delegate call.

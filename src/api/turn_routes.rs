@@ -3,7 +3,7 @@
 //! everything it does arrives on `GET /events`. Closing a client never
 //! cancels a turn; only `POST /turns/{turn_id}/cancel` does.
 
-use super::{api_code, api_err, ApiResult, AppState};
+use super::{api_code, api_err, ApiError, ApiResult, AppState};
 use crate::agent::{auto_title, stream_chat_turn, EmitFn, TurnCtx, TurnMode};
 use crate::events::Event as BusEvent;
 use crate::library::ids::new_ulid;
@@ -34,6 +34,9 @@ pub(crate) struct TurnReq {
 #[derive(Deserialize)]
 pub(crate) struct ApproveReq {
     approved: bool,
+    /// Always allow (05 §5): the entry to save before running.
+    #[serde(default)]
+    always_allow: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +144,12 @@ pub(crate) async fn approve_ep(
     AxumPath((turn_id, approval_id)): AxumPath<(String, String)>,
     Json(body): Json<ApproveReq>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(entry) = body.always_allow.as_deref().filter(|_| body.approved) {
+        let Some((sid, command)) = state.controller.pending_approval_command(&turn_id, &approval_id) else {
+            return Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending command approval with that id for this turn"));
+        };
+        save_always_allowed(&state, &sid, &command, entry)?;
+    }
     if state
         .controller
         .resolve_turn_approval(&turn_id, &approval_id, body.approved)
@@ -149,6 +158,31 @@ pub(crate) async fn approve_ep(
     } else {
         Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending approval with that id for this turn"))
     }
+}
+
+/// Check an Always allow entry against this command and save it for the
+/// chat's folder (05 §5). A refusal is `400 { error, entry, reason }`.
+fn save_always_allowed(state: &AppState, session_id: &str, command: &str, entry: &str) -> ApiResult<()> {
+    use crate::tools::exec_web::allow_list::{allowed_by, chat_folder, rules, AllowedCommand};
+    let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+    let refuse = |reason: String| -> ApiError {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": { "code": "always_allow_refused", "message": reason }, "entry": entry, "reason": reason })))
+    };
+    let paths = &state.paths;
+    if let Some(reason) = rules(Some(paths)).entry_problem(Some(paths), &entry) {
+        return Err(refuse(reason));
+    }
+    let folder = chat_folder(paths, session_id);
+    let item = AllowedCommand { command: entry.clone(), folder: folder.clone() };
+    if allowed_by(Some(paths), std::slice::from_ref(&item), &folder, command).is_none() {
+        return Err(refuse("This command doesn't start with that entry, or holds something that always asks.".to_string()));
+    }
+    let mut cfg = load_config(paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !cfg.always_allowed_commands.contains(&item) {
+        cfg.always_allowed_commands.push(item);
+        crate::profile::config::save_config(paths, cfg).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Answer a question card (05-agent §16): `{answers: [{selected, other?}]}`

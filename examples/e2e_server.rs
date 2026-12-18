@@ -177,6 +177,10 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
         // A command the card flags as an install (05-agent §5); declined in the test.
         Some(json!({ "index": 0, "id": "c_install", "function": { "name": "run_command",
             "arguments": json!({ "command": "winget install Example.Tool" }).to_string() } }))
+    } else if last_user.contains("ALLOWME") {
+        // A plain command for Always allow (05-agent §5, Phase 8.2).
+        Some(json!({ "index": 0, "id": "c_allow", "function": { "name": "run_command",
+            "arguments": json!({ "command": "git version" }).to_string() } }))
     } else if last_user.contains("ASKME") {
         // A question card (05-agent §16).
         Some(json!({ "index": 0, "id": "c_ask", "function": { "name": "ask_user",

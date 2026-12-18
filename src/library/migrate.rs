@@ -215,6 +215,7 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
                     artifacts_changed: st["artifacts_changed"].as_bool().unwrap_or(false),
                     agent_id: None,
                     agent_rounds: None,
+                    allowed_by: None,
             })
                 .collect()
         })

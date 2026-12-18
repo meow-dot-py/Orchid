@@ -57,6 +57,7 @@ export interface ToolCallWire {
   artifacts_changed?: boolean;
   agent_id?: string;
   agent_rounds?: number;
+  allowed_by?: string;
 }
 
 export interface RoundWire {

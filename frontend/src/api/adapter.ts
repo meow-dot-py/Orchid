@@ -14,6 +14,7 @@ export function toolStep(c: ToolCallWire): ToolStep {
     artifacts_changed: c.artifacts_changed,
     agent_id: c.agent_id,
     agent_rounds: c.agent_rounds,
+    allowed_by: c.allowed_by,
   };
 }
 

@@ -2,7 +2,8 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
-import type { AppConfig, EditionInfo, EngineStatus, PermissionLevel } from '../../api/types';
+import type { AllowedCommand, AppConfig, EditionInfo, EngineStatus, PermissionLevel } from '../../api/types';
+import { folderLabel } from '../chat/folderLabel';
 import { EngineChoice } from './EngineChoice';
 import { EngineDiagnosisCard } from '../chat/EngineDiagnosisCard';
 import { LastRequests } from './LastRequests';
@@ -226,6 +227,112 @@ export function PermissionsSection({ config, onConfigSaved, onToast }: { config:
           </div>
         ))}
       </div>
+      <AlwaysAllowedList config={config} onConfigSaved={onConfigSaved} />
+    </div>
+  );
+}
+
+/** Settings → Permissions → Always-allowed commands (05 §5, decision 0046). */
+function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void }) {
+  const list = config.always_allowed_commands || [];
+  const [info, setInfo] = useState<{ suggestions: string[]; folders: string[] }>({ suggestions: [], folders: [] });
+  const [draft, setDraft] = useState('');
+  const [folder, setFolder] = useState('*');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    api.alwaysAllowedInfo().then(setInfo).catch(() => {});
+  }, []);
+  const save = async (next: AllowedCommand[]) => {
+    try {
+      onConfigSaved(await api.saveConfig({ ...config, always_allowed_commands: next }));
+      setError('');
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  };
+  const add = async (command: string, where = folder) => {
+    const c = command.trim().split(/\s+/).join(' ');
+    if (!c) return;
+    if (list.some((e) => e.command === c && e.folder === where)) return;
+    if (await save([...list, { command: c, folder: where }])) setDraft('');
+  };
+  const folders = Array.from(new Set([...info.folders, ...list.map((e) => e.folder).filter((f) => f && f !== '*')]));
+  const options: Array<[string, string]> = [['*', 'Everywhere'], ['', 'Chats without a linked folder'], ...folders.map((f): [string, string] => [f, f])];
+  const selectCls = 'px-1.5 py-1 rounded-md bg-obsidian-bg border border-obsidian-border text-[11px] text-obsidian-text max-w-[14rem]';
+  return (
+    <div className="mt-5" data-testid="always-allowed">
+      <SectionTitle
+        title="Always-allowed commands"
+        hint="Commands that start with one of these run without asking while PowerShell is on ask. Anything chained, flagged, or with characters beyond plain text still asks."
+      />
+      <div className="space-y-1">
+        {list.length === 0 && <div className="px-2 text-[11px] text-obsidian-muted">None yet.</div>}
+        {list.map((e, i) => (
+          <div key={`${e.command}|${e.folder}`} className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-obsidian-elevated/40">
+            <code className="flex-1 min-w-0 truncate font-mono text-[11.5px] text-obsidian-text">{e.command}</code>
+            <select
+              aria-label={`Where ${e.command} applies`}
+              value={e.folder}
+              onChange={(ev) => save(list.map((x, j) => (j === i ? { ...x, folder: ev.target.value } : x)))}
+              className={selectCls}
+              title={folderLabel(e.folder)}
+            >
+              {options.map(([v, label]) => (
+                <option key={v || 'none'} value={v}>{label}</option>
+              ))}
+            </select>
+            <button type="button" onClick={() => save(list.filter((_, j) => j !== i))} className="text-[11px] text-obsidian-muted hover:text-orchid-crimson">
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 flex items-center gap-2">
+        <input
+          aria-label="Command start to add"
+          placeholder="git status"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              void add(draft);
+            }
+          }}
+          className="flex-1 min-w-0 px-2 py-1 rounded-md bg-obsidian-bg border border-obsidian-border font-mono text-[11.5px] text-obsidian-text focus:outline-none focus:border-orchid-blue/60"
+        />
+        <select aria-label="Where the new command applies" value={folder} onChange={(e) => setFolder(e.target.value)} className={selectCls}>
+          {options.map(([v, label]) => (
+            <option key={v || 'none'} value={v}>{label}</option>
+          ))}
+        </select>
+        <button type="button" onClick={() => void add(draft)} className={btnCls}>
+          Add
+        </button>
+      </div>
+      {error && <div className="mt-1 px-2 text-[11px] text-orchid-crimson" role="alert">{error}</div>}
+      {info.suggestions.some((s) => !list.some((e) => e.command === s)) && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 px-2">
+          <span className="text-[11px] text-obsidian-muted">Suggestions:</span>
+          {info.suggestions
+            .filter((s) => !list.some((e) => e.command === s))
+            .map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => void add(s)}
+                className="px-1.5 py-0.5 rounded border border-obsidian-border font-mono text-[10.5px] text-obsidian-muted hover:text-obsidian-text hover:bg-obsidian-elevated/50"
+              >
+                + {s}
+              </button>
+            ))}
+        </div>
+      )}
+      <p className="mt-2 px-2 text-[11px] text-obsidian-muted">
+        Allowing a command allows all its options. Test and build commands run the project's own code, including files the agent wrote.
+      </p>
     </div>
   );
 }

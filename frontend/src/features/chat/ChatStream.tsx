@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { folderLabel } from './folderLabel';
 import {
   AlertTriangle,
   ArrowDown,
@@ -65,7 +66,7 @@ interface ChatStreamProps {
   statusMessage: string | null;
   flavor: FlavorData;
   thinkAnimation: 'pulse' | 'spin';
-  onApproveTool: (approvalId: string, approved: boolean) => void;
+  onApproveTool: (approvalId: string, approved: boolean, alwaysAllow?: string) => void | Promise<void>;
   /** Answer a question card (05 §16). */
   onAnswerQuestion: (questionId: string, answer: QuestionAnswer) => void;
   onCancelRun: () => void;
@@ -192,7 +193,7 @@ function ToolStepCard({
   onCancel,
 }: {
   step: ToolStep;
-  onApprove: (id: string, ok: boolean) => void;
+  onApprove: (id: string, ok: boolean, alwaysAllow?: string) => void | Promise<void>;
   onCancel: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -316,6 +317,14 @@ function ToolStepCard({
           )}
         </div>
 
+        {isAwaiting && step.approval_id && step.preview.always_allow && (
+          <AlwaysAllowRow
+            key={step.approval_id}
+            suggestion={step.preview.always_allow}
+            onAllow={(entry) => onApprove(step.approval_id!, true, entry)}
+          />
+        )}
+
         {step.output && !isAwaiting && !isRunning && (
           <div className="px-3 py-2 border-t border-obsidian-border bg-obsidian-bg/60 font-mono text-[11px] text-obsidian-muted max-h-40 overflow-y-auto whitespace-pre-wrap">
             {step.output}
@@ -398,6 +407,15 @@ function ToolStepCard({
             <>
               <span className="text-obsidian-text shrink-0">{step.name}</span>
               <span className="text-obsidian-muted truncate">({argsPreview})</span>
+              {step.allowed_by && (
+                <span
+                  data-testid="allowed-by"
+                  title="Ran without asking because it starts with an entry of Settings → Permissions → Always-allowed commands."
+                  className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-orchid-emerald/15 text-orchid-emerald border border-orchid-emerald/30"
+                >
+                  Allowed by your list: <code>{step.allowed_by}</code>
+                </span>
+              )}
             </>
           )}
         </span>
@@ -412,6 +430,56 @@ function ToolStepCard({
           {step.output || '(no output)'}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Always allow on a run_command card: an editable entry, saved for the
+ * chat's folder before the command runs. A refusal shows under the box and
+ * the card keeps waiting (05 §5). */
+function AlwaysAllowRow({ suggestion, onAllow }: { suggestion: { entry: string; folder: string }; onAllow: (entry: string) => void | Promise<void> }) {
+  const [entry, setEntry] = useState(suggestion.entry);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const allow = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await onAllow(entry.trim());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="px-3.5 py-2 border-t border-obsidian-border bg-obsidian-surface/60 text-[11px]" data-testid="always-allow">
+      <div className="flex items-center gap-2">
+        <input
+          aria-label="Command start to always allow"
+          value={entry}
+          onChange={(e) => setEntry(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              void allow();
+            }
+          }}
+          className="flex-1 min-w-0 px-2 py-1 rounded-md bg-obsidian-bg border border-obsidian-border font-mono text-[11px] text-obsidian-text focus:outline-none focus:border-orchid-blue/60"
+        />
+        <button
+          type="button"
+          disabled={busy || !entry.trim()}
+          onClick={() => void allow()}
+          className="px-3 py-1 rounded-md bg-obsidian-elevated hover:bg-obsidian-border text-xs text-obsidian-text disabled:opacity-50 transition shrink-0"
+        >
+          Always allow
+        </button>
+      </div>
+      <div className="mt-1 text-obsidian-muted">
+        Runs this and later commands that start with it, without asking, in {folderLabel(suggestion.folder)}.
+      </div>
+      {error && <div className="mt-1 text-orchid-crimson" role="alert">{error}</div>}
     </div>
   );
 }

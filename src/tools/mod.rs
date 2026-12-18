@@ -408,6 +408,14 @@ pub fn build_approval_preview(
             let of = |install: bool| flags.iter().filter(|f| (f.kind == "install") == install).map(|f| f.label.clone()).collect::<Vec<_>>();
             let mut v = json!({ "kind": kind, "risky": of(false), "installs": of(true) });
             v[key] = json!(text);
+            if name == "run_command" {
+                // The entry Always allow would save, if it can (05 §5).
+                let r = exec_web::allow_list::rules(Some(paths));
+                v["always_allow"] = match r.suggest_entry(Some(paths), text) {
+                    Some(entry) => json!({ "entry": entry, "folder": exec_web::allow_list::chat_folder(paths, session_id) }),
+                    None => Value::Null,
+                };
+            }
             v
         }
         "delegate" => {

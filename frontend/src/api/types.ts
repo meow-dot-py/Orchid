@@ -28,6 +28,8 @@ export interface AppConfig {
   skills_from?: { path: string; on: boolean }[];
   skills_in_linked_folder?: boolean;
   skills_off?: string[];
+  /** Command starts run without asking on `ask`, each for a folder (05 §5). */
+  always_allowed_commands?: AllowedCommand[];
   omit_max_tokens_when_auto?: boolean;
   anthropic_default_max_output?: number;
   local_request_extra: Record<string, unknown>;
@@ -294,6 +296,12 @@ export interface SamplersConfig {
   max_tokens?: number | null;
 }
 
+/** `folder`: a linked folder's path, `*` (everywhere) or `` (chats without one). */
+export interface AllowedCommand {
+  command: string;
+  folder: string;
+}
+
 export interface ToolStep {
   type: 'tool';
   call_id: string;
@@ -315,12 +323,16 @@ export interface ToolStep {
     risky?: string[];
     /** Install and download flags (05-agent §5). */
     installs?: string[];
+    /** run_command: the entry Always allow would save, or null (05 §5). */
+    always_allow?: { entry: string; folder: string } | null;
     /** Generic previews (e.g. delegate): one line on what happens. */
     note?: string;
     args?: Record<string, unknown>;
   };
   is_subprocess?: boolean;
   started_at?: number;
+  /** The always-allowed entry that let it run without asking (05 §5). */
+  allowed_by?: string;
   /** delegate calls: the sub-agent run (saved id, rounds, and live state while it runs). */
   agent_id?: string;
   agent_rounds?: number;

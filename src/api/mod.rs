@@ -25,7 +25,7 @@ use file_routes::{
 };
 use profile_routes::{
     bootstrap_ep, get_about_me_ep, get_cfg_ep, get_flavor_ep, get_instructions_ep, get_models_ep,
-    get_agent_cfg_ep, get_preset_ep, migrate_ep, put_about_me_ep, put_cfg_ep, put_instructions_ep, put_models_ep,
+    get_agent_cfg_ep, get_always_allowed_ep, get_preset_ep, migrate_ep, put_about_me_ep, put_cfg_ep, put_instructions_ep, put_models_ep,
     put_preset_ep, scan_models_ep, system_hardware_ep,
 };
 use session_routes::{
@@ -172,6 +172,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/migrate", post(migrate_ep))
         .route("/config", get(get_cfg_ep).put(put_cfg_ep))
         .route("/config/agent", get(get_agent_cfg_ep))
+        .route("/config/always-allowed", get(get_always_allowed_ep))
         .route("/models", get(get_models_ep).put(put_models_ep))
         .route("/models/scan", post(scan_models_ep))
         .route("/models/fit", get(fit_routes::models_fit_ep))

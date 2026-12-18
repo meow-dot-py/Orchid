@@ -59,8 +59,8 @@
       ]
     }
   ],
-  "_comment_always_allowed": "Always-allowed commands (05-agent §5, decision 0046). `plain`: the only characters a command may hold to run from the list (a list of what is allowed; no quotes, which would hide options; empty = always ask). `always_allow_blockers`: regexes (case-insensitive unless they start with (?-i)) that make a listed command ask anyway and refuse an entry; `always_allow_blockers_unix` adds to them off Windows, where sh reads \\ and * itself. `always_allow_blocked_options`: long options (without --) that write files, run programs or read elsewhere; a word that abbreviates or extends one asks too, since git and pytest accept abbreviations. `interpreters`: patterns (whole program name, case-insensitive) that can't start an entry, except `<interpreter> -m <module>`. `program_extensions`: dropped from a program's name before comparing. `runners`: starts that run any script. `needs_subcommand`: programs that can't be listed alone, and whose subcommand the card's box takes. `suggestions`: offered in Settings. A Profile copy without one of these keys takes it from here.",
-  "plain": "^[A-Za-z0-9 \\t._,:=+\\-/\\\\%~*^]*$",
+  "_comment_always_allowed": "Always-allowed commands (05-agent §5, decision 0046). `plain`: the only characters a command may hold to run from the list (a list of what is allowed; no quotes or commas, which PowerShell strips and would hide options; empty = always ask). `always_allow_blockers`: regexes (case-insensitive unless they start with (?-i)) that make a listed command ask anyway and refuse an entry; `always_allow_blockers_unix` adds to them off Windows, where sh reads \\ and * itself. `always_allow_blocked_options`: long options (without --) that write files, run programs or read elsewhere; a word that abbreviates or extends one asks too (with -- or, for names of two letters or more, a single -), since git and pytest accept abbreviations and Go takes -exec. `interpreters`: patterns (whole program name, case-insensitive) that can't start an entry, except `<interpreter> -m <module>`. `program_extensions`: dropped from a program's name before comparing. `runners`: starts that run any script. `needs_subcommand`: programs that can't be listed alone, and whose subcommand the card's box takes. `suggestions`: offered in Settings. A Profile copy without one of these keys takes it from here.",
+  "plain": "^[A-Za-z0-9 \\t._:=+\\-/\\\\%~*^]*$",
   "always_allow_blockers": [
     "(?-i)(^|\\s)-O",
     "(?-i)(^|\\s)-c(\\s|=|$)",
@@ -70,7 +70,9 @@
     "(^|[\\s=])[\\\\/]",
     "(^|[\\s=])~",
     "(^|[\\s=])\\.\\.(\\s|$)",
-    "(^|[\\s=])(env|variable|function|alias|cert|wsman|hklm|hkcu|temp):"
+    "(^|[\\s=])(env|variable|function|alias|cert|wsman|hklm|hkcu|temp):",
+    "(?-i)(^|\\s)-o",
+    "(?-i)(^|\\s)-Z"
   ],
   "always_allow_blockers_unix": [
     "\\\\",
@@ -94,7 +96,16 @@
     "result-log",
     "report-log",
     "rootdir",
-    "confcutdir"
+    "confcutdir",
+    "log-file",
+    "debug",
+    "override-ini",
+    "pastebin",
+    "logfile",
+    "toolexec",
+    "cov-report",
+    "script-shell",
+    "node-options"
   ],
   "interpreters": [
     "powershell",
@@ -143,7 +154,12 @@
     "schtasks",
     "busybox",
     "\\.",
-    "&"
+    "&",
+    "ipython[0-9.]*",
+    "rscript",
+    "julia",
+    "tclsh.*",
+    "wish.*"
   ],
   "program_extensions": [
     ".exe",
@@ -183,7 +199,8 @@
     "cargo r",
     "go run",
     "dotnet run",
-    "deno run"
+    "deno run",
+    "yarn node"
   ],
   "needs_subcommand": [
     "git",

@@ -121,8 +121,12 @@ fn check_new_allowed(state: &AppState, saved: &[crate::tools::exec_web::allow_li
     use crate::tools::exec_web::allow_list::{de_allowed, rules};
     let Some(list) = merged.get("always_allowed_commands") else { return Ok(()) };
     let list = de_allowed(list.clone()).map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("always_allowed_commands: {e}")))?;
+    let new: Vec<_> = list.iter().filter(|i| !saved.contains(i)).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
     let r = rules(Some(&state.paths));
-    for item in list.iter().filter(|i| !saved.contains(i)) {
+    for item in new {
         if let Some(reason) = r.entry_problem(Some(&state.paths), &item.command) {
             return Err((
                 StatusCode::BAD_REQUEST,

@@ -91,7 +91,12 @@ pub fn rules(paths: Option<&RuntimePaths>) -> Rules {
         plain,
         blockers,
         blocked_options: strings(&doc_key(paths, "always_allow_blocked_options")),
-        interpreters: strings(&doc_key(paths, "interpreters")).iter().filter_map(|p| Regex::new(&format!("^(?:{p})$")).ok()).collect(),
+        // Patterns as written (not lowercased: `\S` must stay `\S`), matched
+        // without case against the lowercased program name.
+        interpreters: doc_key(paths, "interpreters")
+            .as_array()
+            .map(|a| a.iter().filter_map(|s| s.as_str()).filter_map(|p| Regex::new(&format!("(?i)^(?:{p})$")).ok()).collect())
+            .unwrap_or_default(),
         extensions: strings(&doc_key(paths, "program_extensions")),
         runners: strings(&doc_key(paths, "runners")).iter().map(|r| words(r).iter().map(|w| w.to_string()).collect()).collect(),
         needs_subcommand: strings(&doc_key(paths, "needs_subcommand")),
@@ -135,16 +140,23 @@ impl Rules {
         text.chars().find(|c| !re.is_match(&c.to_string())).or(Some(' '))
     }
 
-    /// A blocked regex match, or a long option that abbreviates or extends
-    /// a blocked one (`--out=x` is git's `--output`).
+    /// A blocked regex match, or an option that abbreviates or extends a
+    /// blocked one: `--out=x` is git's `--output`, and Go reads `-exec` like
+    /// `--exec` (single-dash names of two letters or more).
     fn blocker(&self, text: &str) -> Option<String> {
         if let Some(m) = self.blockers.iter().find_map(|re| re.find(text)) {
             return Some(m.as_str().trim().to_string());
         }
         words(text).into_iter().find(|w| {
-            let Some(name) = w.strip_prefix("--") else { return false };
+            let (name, min) = match w.strip_prefix("--") {
+                Some(n) => (n, 1),
+                None => match w.strip_prefix('-') {
+                    Some(n) => (n, 2),
+                    None => return false,
+                },
+            };
             let name = name.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !name.is_empty() && self.blocked_options.iter().any(|o| o.starts_with(&name) || name.starts_with(o.as_str()))
+            name.len() >= min && self.blocked_options.iter().any(|o| o.starts_with(&name) || name.starts_with(o.as_str()))
         }).map(str::to_string)
     }
 
@@ -338,16 +350,37 @@ mod tests {
             "pytest --junitxml=src/app.py",
             "pytest --junit-xml=x",
             "cargo test --config=x",
+            "git log -1 ,--output=.git/hooks/post-commit",
+            "git diff --stat ,\\Users\\x\\secret.txt in.txt",
+            "git diff --stat ,C:\\x\\secret.txt in.txt",
+            "pytest --log-file=src/app.py",
+            "pytest --debug=src/app.py",
+            "pytest -olog_file=src/app.py",
+            "pytest --pastebin=all",
+            "cargo test -- --logfile=src/main.rs",
+            "cargo test -Zunstable-options",
+            "npm test --script-shell=calc",
         ] {
             assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
         }
         assert_eq!(allowed_by(None, &list, "", "git log -1 --format=%h:%s HEAD~1").as_deref(), Some("git log"));
-        for ok in ["git log --oneline -5", "git log -- src/main.rs", "git log main..HEAD", "git status --short"] {
+        for ok in ["git log --oneline -5", "git log -- src/main.rs", "git log main..HEAD", "git status --short", "git log -p -1", "git log -1 --stat"] {
             assert!(allowed_by(None, &list, "", ok).is_some(), "{ok:?} should run");
         }
         // sh reads `\` and `*` itself, so off Windows they ask.
         assert_eq!(allowed_by(None, &list, "", "git log --stat src\\x.rs").is_some(), cfg!(windows));
         assert_eq!(allowed_by(None, &list, "", "git log *.rs").is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn single_dash_long_options() {
+        let list = [entry("go test", "*"), entry("cargo test", "*")];
+        for c in ["go test -exec=calc", "go test -toolexec=calc", "go test -exec calc"] {
+            assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
+        }
+        for c in ["go test -v ./...", "cargo test --release", "cargo test -q"] {
+            assert!(allowed_by(None, &list, "", c).is_some(), "{c:?} should run");
+        }
     }
 
     #[test]
@@ -377,7 +410,8 @@ mod tests {
             "winget install", "curl", "git status; rm", "python", "python -c", "pwsh", "powershell -NoProfile", "node -e",
             "cmd /c", "git", "git -C", "git -c", "npm run", "uv run", "python.exe -c", "C:\\Python\\python.exe", ". ./x.ps1",
             "iex", "git status (x)", "", "python3.12", "python3.12 -c", "pythonw3.11", "nodejs", "pwsh-preview", "busybox",
-            "npm run-script", "npm rum", "npm create", "cargo r", "bun x", "Python3.EXE -c", "py.exe -c",
+            "npm run-script", "npm rum", "npm create", "cargo r", "bun x", "Python3.EXE -c", "py.exe -c", "ipython", "Rscript", "julia",
+            "yarn node",
         ] {
             assert!(r.entry_problem(None, e).is_some(), "{e:?} should be refused");
         }

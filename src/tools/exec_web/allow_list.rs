@@ -49,6 +49,7 @@ pub struct Rules {
     plain: Option<Regex>,
     blockers: Vec<Regex>,
     blocked_options: Vec<String>,
+    exact_options: Vec<String>,
     interpreters: Vec<Regex>,
     extensions: Vec<String>,
     runners: Vec<Vec<String>>,
@@ -91,6 +92,7 @@ pub fn rules(paths: Option<&RuntimePaths>) -> Rules {
         plain,
         blockers,
         blocked_options: strings(&doc_key(paths, "always_allow_blocked_options")),
+        exact_options: strings(&doc_key(paths, "always_allow_exact_options")),
         // Patterns as written (not lowercased: `\S` must stay `\S`), matched
         // without case against the lowercased program name.
         interpreters: doc_key(paths, "interpreters")
@@ -156,7 +158,13 @@ impl Rules {
                 },
             };
             let name = name.split('=').next().unwrap_or("").to_ascii_lowercase();
-            name.len() >= min && self.blocked_options.iter().any(|o| o.starts_with(&name) || name.starts_with(o.as_str()))
+            name.len() >= min
+                && !self.exact_options.contains(&name)
+                && self.blocked_options.iter().any(|o| match o.strip_prefix('-') {
+                    // A program without abbreviations (Go): whole or extended only.
+                    Some(whole) => name.starts_with(whole),
+                    None => o.starts_with(&name) || name.starts_with(o.as_str()),
+                })
         }).map(str::to_string)
     }
 
@@ -364,6 +372,8 @@ mod tests {
             assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
         }
         assert_eq!(allowed_by(None, &list, "", "git log -1 --format=%h:%s HEAD~1").as_deref(), Some("git log"));
+        let py = [entry("pytest", "*")];
+        assert!(allowed_by(None, &py, "", "pytest --cov=src -q").is_some(), "pytest --cov should run");
         for ok in ["git log --oneline -5", "git log -- src/main.rs", "git log main..HEAD", "git status --short", "git log -p -1", "git log -1 --stat"] {
             assert!(allowed_by(None, &list, "", ok).is_some(), "{ok:?} should run");
         }
@@ -375,10 +385,10 @@ mod tests {
     #[test]
     fn single_dash_long_options() {
         let list = [entry("go test", "*"), entry("cargo test", "*")];
-        for c in ["go test -exec=calc", "go test -toolexec=calc", "go test -exec calc"] {
+        for c in ["go test -exec=calc", "go test -toolexec=calc", "go test -exec calc", "go test -coverprofile=src/main.go", "go test -trace=x", "go test -memprofile=x"] {
             assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
         }
-        for c in ["go test -v ./...", "cargo test --release", "cargo test -q"] {
+        for c in ["go test -v ./...", "go test -cover -race", "go test -tr", "cargo test --release", "cargo test -q"] {
             assert!(allowed_by(None, &list, "", c).is_some(), "{c:?} should run");
         }
     }

@@ -17,6 +17,8 @@ pub const PERM_GROUPS: &[&str] = &[
     "shell",
     "web_search",
     "fetch_url",
+    "skills",
+    "questions",
 ];
 
 pub const PLAN_LOCKED_GROUPS: &[&str] = &["files_write", "run_python", "shell"];
@@ -147,6 +149,18 @@ struct ApprovalEntry {
     tx: Option<oneshot::Sender<bool>>,
 }
 
+/// A question card waiting for its answers (05-agent §16).
+pub struct QuestionHandle {
+    pub question_id: String,
+    pub rx: oneshot::Receiver<String>,
+}
+
+struct QuestionEntry {
+    session_id: String,
+    questions: serde_json::Value,
+    tx: Option<oneshot::Sender<String>>,
+}
+
 struct ActiveProcess {
     job: Option<WindowsJobObject>,
     cancel: CancellationToken,
@@ -160,6 +174,7 @@ struct ControllerState {
     /// Sessions whose running turn uses the local engine (one at a time).
     engine_sessions: std::collections::HashSet<String>,
     approvals: HashMap<String, ApprovalEntry>,
+    questions: HashMap<String, QuestionEntry>,
     processes: HashMap<String, ActiveProcess>,
 }
 
@@ -233,8 +248,36 @@ impl ExecutionController {
         belongs && self.resolve_approval(approval_id, approved)
     }
 
+    /// A card's questions, if `question_id` waits in `turn_id`'s session.
+    pub fn pending_question(&self, turn_id: &str, question_id: &str) -> Option<serde_json::Value> {
+        let sid = self.session_of_turn(turn_id)?;
+        let guard = self.inner.lock().unwrap();
+        guard.questions.get(question_id).filter(|e| e.session_id == sid && e.tx.is_some()).map(|e| e.questions.clone())
+    }
+
+    pub fn create_question(&self, session_id: &str, questions: serde_json::Value) -> QuestionHandle {
+        let qid = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let (tx, rx) = oneshot::channel();
+        self.inner.lock().unwrap().questions.insert(qid.clone(), QuestionEntry { session_id: session_id.to_string(), questions, tx: Some(tx) });
+        QuestionHandle { question_id: qid, rx }
+    }
+
+    /// Give a card its answer (the text the model gets).
+    pub fn answer_question(&self, question_id: &str, text: String) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        match guard.questions.get_mut(question_id).and_then(|e| e.tx.take()) {
+            Some(tx) => tx.send(text).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn pop_question(&self, question_id: &str) {
+        self.inner.lock().unwrap().questions.remove(question_id);
+    }
+
     pub fn end_turn(&self, session_id: &str) {
         let mut guard = self.inner.lock().unwrap();
+        guard.questions.retain(|_, e| e.session_id != session_id);
         guard.cancel_tokens.remove(session_id);
         guard.engine_sessions.remove(session_id);
         guard.turns.retain(|_, sid| sid != session_id);

@@ -4,3 +4,4 @@ pub mod config;
 pub mod defaults;
 pub mod families;
 pub mod presets;
+pub mod skills;

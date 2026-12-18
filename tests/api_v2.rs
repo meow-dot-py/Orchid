@@ -2343,3 +2343,135 @@ async fn test_timed_out_subagent_keeps_its_work() {
     assert_eq!(tr["header"]["rounds_used"], 2, "{tr}");
     assert!(tr.to_string().contains("Half of the summary."), "{tr}");
 }
+
+// ---- Phase 8.1: skills and question cards (decision 0045) -------------------------
+
+fn write_skill(paths: &RuntimePaths, name: &str, description: &str, body: &str) {
+    let dir = paths.skills_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")).unwrap();
+}
+
+fn streamed(h: &H) -> Vec<Value> {
+    h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).cloned().collect()
+}
+
+/// The catalog goes in the system prompt only when there are skills; the
+/// model loads one, a second load says so, `/name` inlines it, a sub-agent
+/// gets skills only with the group, and compaction names what was loaded.
+#[tokio::test]
+async fn test_skills_in_a_turn() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({ "permissions": { "agents": "auto" } })).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("no skills yet"));
+    let t = h.send(&sid, "hello", json!([])).await;
+    h.finished(&t).await;
+    assert!(!streamed(&h)[0]["messages"][0]["content"].as_str().unwrap().contains("available_skills"), "no skills, no catalog");
+
+    write_skill(&h.paths, "advisor", "Get a second opinion. Ask the user first.", "STEP-ONE: run the status check.");
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCall { name: "load_skill", args: json!({ "name": "advisor" }) },
+        Script::ToolCall { name: "load_skill", args: json!({ "name": "advisor" }) },
+        Script::Text("loaded"),
+    ]);
+    let t = h.send(&sid, "get a second opinion", json!([])).await;
+    let fin = h.finished(&t).await;
+    let rounds = fin["data"]["message"]["rounds"].as_array().unwrap();
+    assert!(rounds[0]["tool_calls"][0]["output"].as_str().unwrap().contains("STEP-ONE"), "{fin}");
+    assert!(rounds[1]["tool_calls"][0]["output"].as_str().unwrap().starts_with("Already loaded"), "{fin}");
+    let sys = streamed(&h).last().unwrap()["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(sys.contains("<available_skills>\n- advisor: Get a second opinion."), "{sys}");
+
+    // `/advisor …` from the composer: the skill rides along as a mention.
+    let sid2 = h.new_session(json!({})).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid2, "review this", json!(["skill:advisor"])).await;
+    h.finished(&t).await;
+    let user = streamed(&h).last().unwrap()["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap().to_string();
+    assert!(user.contains("STEP-ONE") && user.contains("review this"), "{user}");
+
+    // Sub-agents: no skills without the group, the catalog with it.
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCalls(vec![
+            ("delegate", json!({ "model_id": "m", "task": "plain one" })),
+            ("delegate", json!({ "model_id": "m", "task": "with skills", "tools": ["skills", "questions"] })),
+        ]),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "delegate both", json!([])).await;
+    h.finished(&t).await;
+    let subs: Vec<Value> = streamed(&h).into_iter().filter(|b| b["messages"][0]["content"].as_str().is_some_and(|s| s.starts_with("You are a sub-agent"))).collect();
+    let by_task = |t: &str| subs.iter().find(|b| b["messages"][1]["content"].as_str().unwrap().ends_with(t)).unwrap().clone();
+    let tools = |b: &Value| b["tools"].as_array().map(|a| a.iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let (plain, skilled) = (by_task("plain one"), by_task("with skills"));
+    assert!(!plain["messages"][0]["content"].as_str().unwrap().contains("available_skills") && !tools(&plain).contains(&"load_skill".to_string()));
+    assert!(skilled["messages"][0]["content"].as_str().unwrap().contains("available_skills"));
+    assert!(tools(&skilled).contains(&"load_skill".to_string()) && !tools(&skilled).contains(&"ask_user".to_string()), "never a question card: {:?}", tools(&skilled));
+
+    // Compaction keeps the names of the loaded skills.
+    for i in 0..5 {
+        h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+        let t = h.send(&sid, &format!("more {i}"), json!([])).await;
+        h.finished(&t).await;
+    }
+    let res: Value = h.post(&format!("/sessions/{sid}/compact"), json!({})).await.json().await.unwrap();
+    assert!(res["session"]["compaction"]["summary"].as_str().unwrap().ends_with("Skills in use: advisor."), "{res}");
+}
+
+/// The turn waits on a question card and resumes with the answers; Other,
+/// Skip, wrong answers, bad arguments and Stop.
+#[tokio::test]
+async fn test_question_cards() {
+    let h = H::new().await;
+    let sid = h.new_session(json!({})).await;
+    let ask = json!({ "questions": [
+        { "question": "Which framework?", "header": "Framework", "options": [{ "label": "Axum" }, { "label": "Actix" }] },
+        { "question": "Which extras?", "header": "Extras", "options": [{ "label": "Auth" }, { "label": "Logs" }, { "label": "Metrics" }], "multi_select": true }
+    ] });
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "ask_user", args: ask.clone() }, Script::Text("thanks")]);
+    let t = h.send(&sid, "plan it", json!([])).await;
+    let tt = t.clone();
+    let q = h.wait("question", move |e| e["type"] == "turn.question" && e["turn_id"] == tt.as_str()).await;
+    let qid = q["data"]["question_id"].as_str().unwrap().to_string();
+    assert_eq!(q["data"]["questions"][1]["multi_select"], true);
+    let url = format!("/turns/{t}/questions/{qid}");
+    for bad in [json!({ "answers": [{ "selected": ["Rocket"] }, { "selected": ["Auth"] }] }), json!({ "answers": [{ "selected": ["Axum", "Actix"] }, { "selected": ["Auth"] }] }), json!({ "answers": [{ "selected": [] }, { "selected": ["Auth"] }] })] {
+        assert_eq!(h.post(&url, bad.clone()).await.status(), 400, "{bad}");
+    }
+    let ok = h.post(&url, json!({ "answers": [{ "selected": ["Axum"] }, { "selected": ["Auth", "Logs"], "other": "and tracing" }] })).await;
+    assert_eq!(ok.status(), 200);
+    let fin = h.finished(&t).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "done");
+    assert_eq!(call["output"], "The user answered:\nFramework: Axum\nExtras: Auth; Logs; (in their own words) and tracing");
+    assert_eq!(h.post(&url, json!({ "skipped": true })).await.status(), 404, "answered once");
+    let replay = streamed(&h).last().unwrap()["messages"].to_string();
+    assert!(replay.contains("Framework: Axum"), "the answer is in history");
+
+    // Skip.
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "ask_user", args: ask.clone() }, Script::Text("ok")]);
+    let t = h.send(&sid, "again", json!([])).await;
+    let tt = t.clone();
+    let q = h.wait("question 2", move |e| e["type"] == "turn.question" && e["turn_id"] == tt.as_str()).await;
+    h.post(&format!("/turns/{t}/questions/{}", q["data"]["question_id"].as_str().unwrap()), json!({ "skipped": true })).await;
+    let fin = h.finished(&t).await;
+    assert!(fin["data"]["message"]["rounds"][0]["tool_calls"][0]["output"].as_str().unwrap().starts_with("The user skipped"), "{fin}");
+
+    // Bad arguments are refused with the reason, before any card.
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "ask_user", args: json!({ "questions": [{ "question": "One option?", "header": "x", "options": [{ "label": "only" }] }] }) }, Script::Text("ok")]);
+    let t = h.send(&sid, "bad", json!([])).await;
+    let fin = h.finished(&t).await;
+    let call = &fin["data"]["message"]["rounds"][0]["tool_calls"][0];
+    assert_eq!(call["status"], "error");
+    assert!(call["output"].as_str().unwrap().contains("2 to 6 options"), "{call}");
+
+    // Stop while it waits.
+    h.mock.script.lock().unwrap().push_back(Script::ToolCall { name: "ask_user", args: ask });
+    let t = h.send(&sid, "then stop", json!([])).await;
+    let tt = t.clone();
+    h.wait("question 3", move |e| e["type"] == "turn.question" && e["turn_id"] == tt.as_str()).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "user");
+    assert_eq!(fin["data"]["message"]["rounds"][0]["tool_calls"][0]["status"], "cancelled");
+}

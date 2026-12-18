@@ -111,6 +111,65 @@ test('a message sent while Orchid is still loading goes out once it is ready', a
   await expect(composer).toHaveValue('');
 });
 
+test('a question card is answered with the keyboard and the mouse, or skipped', async ({ page }) => {
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('ASKME please');
+  await composer.press('Enter');
+  const card = page.getByRole('group', { name: 'Questions from the model' });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  const send = card.getByRole('button', { name: 'Send' });
+  await expect(send).toBeDisabled();
+  // Keys pick the option of the question with the focus.
+  await card.getByRole('radio', { name: /Axum/ }).focus();
+  await page.keyboard.press('2');
+  await expect(card.getByRole('radio', { name: /FastAPI/ })).toBeChecked();
+  await card.getByRole('checkbox', { name: 'Logs' }).click();
+  await card.getByLabel('Other answer for Extras').fill('tracing');
+  await send.click();
+  await expect(page.getByText('Noted. The user answered: | Framework: FastAPI | Extras: Logs; (in their own words) tracing')).toBeVisible({ timeout: 15_000 });
+  await expect(card).toHaveCount(0);
+  await expect(page.getByText('Questions · answered')).toBeVisible();
+
+  await composer.fill('ASKME again');
+  await composer.press('Enter');
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.getByRole('button', { name: 'Skip' }).click();
+  await expect(page.getByText(/^Noted\. The user skipped/)).toBeVisible({ timeout: 15_000 });
+});
+
+test('skills: Settings lists, switches off and makes one; /name loads it', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.getByRole('button', { name: 'Skills', exact: true }).click();
+  await expect(page.getByText('Answers in the demo way.')).toBeVisible();
+  await page.getByLabel('New skill name').fill('my-notes');
+  await page.getByRole('button', { name: 'New skill' }).click();
+  const editor = page.getByLabel('SKILL.md');
+  await expect(editor).toHaveValue(/name: my-notes/);
+  await editor.fill('---\nname: my-notes\n---\nNo description.');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('description');
+  await page.getByRole('button', { name: 'Back' }).click();
+  await page.getByLabel('Use my-notes').uncheck();
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).skills_off).toEqual(['my-notes']);
+  await page.keyboard.press('Escape');
+
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('/demo');
+  await expect(page.getByText('Answers in the demo way.')).toBeVisible();
+  await expect(page.getByRole('button', { name: /^\/my-notes/ })).toHaveCount(0);
+  await composer.fill('/demo-skill tell me something');
+  await composer.press('Enter');
+  // The model got the skill's text before the message.
+  await expect(page.getByText(/SAY-DEMO when used/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('/demo-skill', { exact: true })).toBeVisible();
+  const sent = await (await request.get('/api/sessions')).json();
+  const id = sent.sessions[0].id;
+  const detail = await (await request.get(`/api/sessions/${id}`)).json();
+  expect(detail.messages[0].mentions).toContain('skill:demo-skill');
+});
+
 test('a looping answer is stopped, collapsed, and can be retried', async ({ page }) => {
   await page.goto('/');
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');

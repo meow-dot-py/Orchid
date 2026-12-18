@@ -402,6 +402,13 @@ export function useChatTurn({
     showToast('Cancelling...');
   };
 
+  /** Answer a question card (05 §16). */
+  const answerQuestion = async (questionId: string, answer: unknown) => {
+    const turnId = liveRef.current?.turnId;
+    if (!turnId) return;
+    await api.answerQuestion(turnId, questionId, answer);
+  };
+
   const approve = async (approvalId: string, approved: boolean) => {
     const turnId = liveRef.current?.turnId;
     if (!turnId) return;
@@ -447,6 +454,7 @@ export function useChatTurn({
     handleCancelRun,
     handleTurnAction,
     approve,
+    answerQuestion,
     queued: activeSession ? queues[activeSession.id] || [] : [],
     queueCap,
     enqueue,

@@ -186,6 +186,8 @@ const GROUPS: Array<[string, string]> = [
   ['fetch_url', 'Fetch web pages'],
   ['recaps', 'Read other chats’ recaps'],
   ['agents', 'Sub-agents (delegate)'],
+  ['skills', 'Load skills'],
+  ['questions', 'Ask you questions (cards)'],
 ];
 
 /** Settings → Permissions: defaults for new chats (05 §5). */

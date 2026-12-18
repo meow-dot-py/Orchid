@@ -151,6 +151,24 @@ pub(crate) async fn approve_ep(
     }
 }
 
+/// Answer a question card (05-agent §16): `{answers: [{selected, other?}]}`
+/// or `{skipped: true}`.
+pub(crate) async fn answer_question_ep(
+    State(state): State<AppState>,
+    AxumPath((turn_id, question_id)): AxumPath<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let Some(questions) = state.controller.pending_question(&turn_id, &question_id) else {
+        return Err(api_code(StatusCode::NOT_FOUND, "question_not_found", "No pending question with that id for this turn"));
+    };
+    let text = crate::agent::questions::answer_text(&questions, &body).map_err(|e| api_code(StatusCode::BAD_REQUEST, "bad_answer", e))?;
+    if state.controller.answer_question(&question_id, text) {
+        Ok(Json(json!({ "resolved": true })))
+    } else {
+        Err(api_code(StatusCode::NOT_FOUND, "question_not_found", "No pending question with that id for this turn"))
+    }
+}
+
 fn sse_event(ev: &BusEvent) -> Event {
     Event::default()
         .id(ev.seq.to_string())

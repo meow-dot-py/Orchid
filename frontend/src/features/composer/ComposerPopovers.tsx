@@ -4,6 +4,7 @@ import { NumberInput } from '../../ui/NumberInput';
 import { ChevronDown, ChevronRight, FilePenLine, Minimize2 } from 'lucide-react';
 import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
+  SkillInfo,
   CommandData,
   EffortLevel,
   FamilyEffort,
@@ -61,11 +62,14 @@ const PERM_GROUPS: Array<{ key: string; label: string }> = [
   { key: 'fetch_url', label: 'Fetch web pages' },
   { key: 'recaps', label: 'Read other chats’ recaps' },
   { key: 'agents', label: 'Sub-agents (delegate)' },
+  { key: 'skills', label: 'Load skills' },
+  { key: 'questions', label: 'Ask you questions (cards)' },
 ];
 
 const PLAN_LOCKED = new Set(['files_write', 'run_python', 'shell']);
 
-export function getSlashItems(commands: CommandData[], filter: string) {
+/** Slash menu: system commands, prompt templates, then skills (05 §15). */
+export function getSlashItems(commands: CommandData[], filter: string, skills: SkillInfo[] = []) {
   const q = filter.toLowerCase();
   const sys = [
     { cmd: '/plan', desc: 'Toggle read-only Plan Mode', cls: 'text-orchid-amber', isPrompt: false },
@@ -82,9 +86,16 @@ export function getSlashItems(commands: CommandData[], filter: string) {
       desc: c.description,
       cls: 'text-obsidian-text',
       isPrompt: true,
+      isSkill: false,
     }));
 
-  return [...sys, ...promptCmds];
+  // A command with the same name wins.
+  const taken = new Set([...sys, ...promptCmds].map((c) => c.cmd));
+  const skillCmds = skills
+    .filter((s) => s.on && !taken.has(`/${s.name}`) && `/${s.name}`.includes(q))
+    .map((s) => ({ cmd: `/${s.name}`, desc: s.description, cls: 'text-obsidian-text', isPrompt: true, isSkill: true }));
+
+  return [...sys.map((c) => ({ ...c, isSkill: false })), ...promptCmds, ...skillCmds];
 }
 
 export function getMentionItems(
@@ -125,18 +136,21 @@ export function getMentionItems(
 
 export function SlashPopover({
   commands,
+  skills = [],
   filter,
   activeIndex,
   onSelect,
 }: {
   commands: CommandData[];
+  skills?: SkillInfo[];
   filter: string;
   activeIndex: number;
   onSelect: (cmd: string) => void;
 }) {
-  const items = getSlashItems(commands, filter);
+  const items = getSlashItems(commands, filter, skills);
   const sysItems = items.filter((i) => !i.isPrompt);
-  const promptItems = items.filter((i) => i.isPrompt);
+  const promptItems = items.filter((i) => i.isPrompt && !i.isSkill);
+  const skillItems = items.filter((i) => i.isSkill);
 
   return (
     <div className="popover-panel animate-pop-in absolute bottom-full left-0 mb-2 w-72 max-h-[65vh] overflow-y-auto rounded-xl bg-obsidian-surface border border-white/[0.08] shadow-2xl p-1.5 z-50">
@@ -172,6 +186,30 @@ export function SlashPopover({
               <button
                 key={c.cmd}
                 type="button"
+                onClick={() => onSelect(c.cmd)}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between text-xs transition ${
+                  globalIdx === activeIndex ? 'bg-obsidian-elevated' : 'hover:bg-obsidian-elevated'
+                }`}
+              >
+                <span className="font-mono text-obsidian-text">{c.cmd}</span>
+                <span className="text-[11px] text-obsidian-muted truncate ml-2">{c.desc}</span>
+              </button>
+            );
+          })}
+        </>
+      )}
+      {skillItems.length > 0 && (
+        <>
+          <div className="px-2 pt-2 pb-1 font-mono text-[10px] uppercase tracking-wider text-obsidian-muted border-t border-obsidian-border mt-1">
+            Skills
+          </div>
+          {skillItems.map((c, idx) => {
+            const globalIdx = sysItems.length + promptItems.length + idx;
+            return (
+              <button
+                key={c.cmd}
+                type="button"
+                title={c.desc}
                 onClick={() => onSelect(c.cmd)}
                 className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between text-xs transition ${
                   globalIdx === activeIndex ? 'bg-obsidian-elevated' : 'hover:bg-obsidian-elevated'

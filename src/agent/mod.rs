@@ -4,6 +4,7 @@ mod history;
 pub mod loop_guard;
 mod mentions;
 mod prompt;
+pub mod questions;
 mod stream;
 mod subagent;
 mod summarize;

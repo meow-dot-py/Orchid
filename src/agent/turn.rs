@@ -575,6 +575,13 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                                 slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
                             }
                         },
+                        "ask_user" => slots[i] = Some(ask_user(&ctx, rec, round_idx, &stop).await),
+                        // Earlier in this turn (earlier turns: load_skill_tool).
+                        "load_skill" if rounds.iter().flat_map(|r| &r.tool_calls).any(|c| c.name == "load_skill" && c.status == ToolStatus::Done && c.args == rec.args) => {
+                            rec.status = ToolStatus::Done;
+                            rec.output = format!("Already loaded earlier in this chat: skill {}.", rec.args["name"].as_str().unwrap_or(""));
+                            slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
+                        }
                         _ => slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await),
                     },
                 }
@@ -958,6 +965,38 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         }
     }
     Authorized::Ready(rec, def)
+}
+
+/// `ask_user` (05 §16): show the card and wait, with no time limit, for the
+/// answers or Stop.
+async fn ask_user(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, round_idx: usize, stop: &CancellationToken) -> ToolCallRecord {
+    let questions = match super::questions::validate(&rec.args) {
+        Ok(q) => q,
+        Err(e) => {
+            rec.status = ToolStatus::Error;
+            rec.output = format!("{e} Fix the call and ask again.");
+            return finish_tool(ctx, round_idx, rec).await;
+        }
+    };
+    let handle = ctx.ctrl.create_question(ctx.session_id, questions.clone());
+    let question_id = handle.question_id.clone();
+    ctx.send("turn.question", json!({ "round": round_idx, "question_id": question_id, "call_id": rec.call_id, "questions": questions })).await;
+    let answer = tokio::select! {
+        _ = stop.cancelled() => None,
+        a = handle.rx => a.ok(),
+    };
+    ctx.ctrl.pop_question(&question_id);
+    match answer {
+        Some(text) => {
+            rec.status = ToolStatus::Done;
+            rec.output = text;
+        }
+        None => {
+            rec.status = ToolStatus::Cancelled;
+            rec.output = "Cancelled by user.".to_string();
+        }
+    }
+    finish_tool(ctx, round_idx, rec).await
 }
 
 /// Run an authorized tool: checkpoint, dispatch, record.

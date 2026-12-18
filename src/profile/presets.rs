@@ -21,6 +21,9 @@ pub struct PresetData {
     pub presence_penalty: f64,
     pub max_tokens: u32,
     pub permissions: PermissionMap,
+    /// `skills:` in the frontmatter narrows a chat's skills (05 §15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
     pub body: String,
     pub raw: String,
 }
@@ -318,6 +321,10 @@ pub fn parse_preset(name: &str, raw: &str) -> Result<PresetData, String> {
         presence_penalty,
         max_tokens: max_tokens_raw as u32,
         permissions,
+        skills: match meta.get("skills") {
+            Some(YamlValue::Sequence(list)) => Some(list.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).collect()),
+            _ => None,
+        },
         body,
         raw: raw.to_string(),
     })

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Search, Settings, X } from 'lucide-react';
 import type { AppConfig, EditionInfo, EngineStatus, FamilyEffort, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
 import { AgentSection } from './AgentSection';
+import { SkillsSection } from './SkillsSection';
 import { GeneralSection } from './GeneralSection';
 import { ModelsSection } from './ModelsSection';
 import { AboutSection, EngineSection, PermissionsSection, ProfileSection, SHORTCUTS, ShortcutsSection } from './OtherSections';
@@ -11,7 +12,7 @@ import { ProvidersPanel } from './ProvidersPanel';
 import { DownloadsSection } from './DownloadsSection';
 import { useDownloads } from '../../state/downloads';
 
-export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'engine' | 'agent' | 'permissions' | 'downloads' | 'shortcuts' | 'about';
+export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'skills' | 'engine' | 'agent' | 'permissions' | 'downloads' | 'shortcuts' | 'about';
 
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
@@ -19,6 +20,7 @@ const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'models', label: 'Models', keywords: 'gguf scan context experts cpu moe kv cache sampler temperature top p min p thinking vision mmproj effort max output' },
   { id: 'providers', label: 'Providers', keywords: 'cloud api key gemini openai openrouter groq fetch models offline' },
   { id: 'profile', label: 'Profile', keywords: 'instructions about me system prompt presets commands' },
+  { id: 'skills', label: 'Skills', keywords: 'skills skill.md agent skills load_skill claude antigravity folder instructions' },
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
   { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit think history' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
@@ -153,6 +155,7 @@ export function SettingsModal(props: SettingsModalProps) {
               />
             )}
             {tab === 'profile' && <ProfileSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
+            {tab === 'skills' && <SkillsSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'engine' && (
               <EngineSection engine={props.engine} sessionId={props.activeSessionId} config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />
             )}

@@ -174,6 +174,11 @@ impl RuntimePaths {
     pub fn flavor_json_path(&self) -> PathBuf {
         self.profile_dir().join("flavor.json")
     }
+    /// `Profile/skills/` (05-agent §15).
+    pub fn skills_dir(&self) -> PathBuf {
+        self.profile_dir().join("skills")
+    }
+
     pub fn presets_dir(&self) -> PathBuf {
         self.profile_dir().join("presets")
     }

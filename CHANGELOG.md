@@ -3,6 +3,9 @@
 ## Unreleased
 
 **New**
+- **Skills:** folders of instructions the model loads when a task calls for one, in the same format as Claude Code and Antigravity, so your existing skills work as they are. Yours live in `Profile/skills/`; Settings → Skills lists them, switches each on or off, makes new ones, and can also use the skills of Claude Code, Antigravity or any folder you add (off until you turn it on). Type `/skill-name` to use one directly. A skill grants no permissions: any command it mentions still asks.
+- **The model can ask you:** a card with up to four multiple-choice questions, your own answer if none fits, or Skip. The chat waits for you, like an approval. Turn it off with *Ask you questions* in the permissions.
+
 - **Servers on this PC as providers:** Ollama, LM Studio, another `llama-server` and the like. Mark a provider *Runs on this PC* (loopback addresses only): no key needed, no cloud confirmation, keeps working with Offline on, shown as *Local (external)*. **Detect local servers** in Settings → Providers finds them.
 - **Models fit your GPU by default:** with a llama.cpp build that has `--fit`, a model without its own GPU layers setting loads with as many layers on the GPU as fit, the rest on the CPU, instead of overflowing into shared memory. Settings → Engine → *Fit models to memory*; Settings → Models → *GPU layers* pins it per model.
 - **A model that fails to load says why:** not enough GPU memory, an engine too old for the model, missing engine files, a damaged model file. Each comes with one-click fixes (*Let llama.cpp fit it*, *Lower the context*, *Run on CPU*, *Update the engine*) and **Retry**, in the chat and in Settings → Engine.

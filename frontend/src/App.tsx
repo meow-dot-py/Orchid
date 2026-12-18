@@ -4,6 +4,7 @@ import { api, subscribeEvents } from './api/client';
 import { isDesktopWindow } from './ui/desktop';
 import type { BusEvent, SessionMetaWire } from './api/wire';
 import type {
+  SkillInfo,
   AppConfig,
   CommandData,
   EngineStatus,
@@ -34,7 +35,7 @@ import { TopBar } from './features/topbar/TopBar';
 import { CommandPalette, type PaletteItem } from './ui/CommandPalette';
 import { FindBar } from './ui/FindBar';
 import { timeBucket, UNSET_SAMPLERS } from './state/drafts';
-import { applyApproval } from './state/streamEvents';
+import { applyApproval, applyQuestionAnswer } from './state/streamEvents';
 import { useChatTurn } from './state/useChatTurn';
 import { useDraftSettings } from './state/useDraftSettings';
 import { useToast } from './state/useToast';
@@ -77,6 +78,8 @@ export default function App() {
   const [apiVersion, setApiVersion] = useState<number | undefined>(undefined);
   const [presets, setPresets] = useState<PresetData[]>([]);
   const [commands, setCommands] = useState<CommandData[]>([]);
+  // This chat's skills (05 §15), for `/name`; reread when Settings closes.
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [flavor, setFlavor] = useState<FlavorData>(UNSET_FLAVOR);
   const [fallbackSamplers, setFallbackSamplers] = useState<SamplersConfig>(UNSET_SAMPLERS);
   const [engine, setEngine] = useState<EngineStatus>(UNSET_ENGINE);
@@ -207,6 +210,11 @@ export default function App() {
     return () => clearInterval(t);
   }, [engine.state]);
 
+  useEffect(() => {
+    if (settingsOpen) return;
+    api.listSkills(activeSession?.id).then((r) => setSkills(r.skills)).catch(() => setSkills([]));
+  }, [activeSession?.id, settingsOpen]);
+
   const enterEmptyState = useCallback(() => {
     openingSession.current = null;
     visibleSession.current = undefined;
@@ -304,6 +312,9 @@ export default function App() {
           break;
         case 'turn.approval_required':
           notifyIfAway('Orchid needs your approval', 'A tool is waiting for you to allow it.');
+          break;
+        case 'turn.question':
+          notifyIfAway('Orchid has a question', 'The model is waiting for your answer.');
           break;
         case 'turn.finished':
         case 'checkpoint.undone':
@@ -626,6 +637,10 @@ export default function App() {
               setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
               await chat.approve(aid, approved);
             }}
+            onAnswerQuestion={async (qid, answer) => {
+              setStreamingMsg((m) => (m ? applyQuestionAnswer(m, qid) : m));
+              await chat.answerQuestion(qid, answer);
+            }}
             onCancelRun={handleCancelRun}
             onEditMessage={handleEditMessage}
             onRegenerate={handleRegenerate}
@@ -686,6 +701,12 @@ export default function App() {
             familyEfforts={familyEfforts}
             presets={presets}
             commands={commands}
+            skills={skills}
+            onSendSkill={(text, name) => {
+              const ments = [...mentions.map((m) => m.label), `skill:${name}`];
+              setMentions([]);
+              void handleSend(text || `Use the ${name} skill.`, ments);
+            }}
             engine={engine}
             draftModelId={drafts.modelId}
             draftCtx={drafts.ctx}

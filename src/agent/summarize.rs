@@ -219,7 +219,9 @@ pub async fn compact_session(
     if current.compaction != session.compaction {
         return Err("History changed during compaction. Try again.".to_string());
     }
-    current.compaction.summary = new_summary;
+    // Skills loaded before the cut are named, so the model can load them again (05 §10).
+    let skills = crate::profile::skills::loaded_in(older);
+    current.compaction.summary = if skills.is_empty() { new_summary } else { format!("{}\n\nSkills in use: {}.", new_summary.trim_end(), skills.join(", ")) };
     current.compaction.through_message_id = Some(through.clone());
     save_meta(paths, &mut current).map_err(|e| e.to_string())?;
     append_message(

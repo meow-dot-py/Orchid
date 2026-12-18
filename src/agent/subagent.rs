@@ -207,7 +207,8 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
     // Never more than the main session allows right now; never `agents`.
     let groups: HashSet<String> = requested
         .into_iter()
-        .filter(|g| g != "agents" && effective_permission(g, &meta.permissions, meta.plan_mode) != PermissionLevel::Off)
+        // Never a question card: nobody is there to answer a sub-agent (05 §16).
+        .filter(|g| g != "agents" && g != "questions" && effective_permission(g, &meta.permissions, meta.plan_mode) != PermissionLevel::Off)
         .collect();
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let families = load_families(ctx.paths);
@@ -523,6 +524,14 @@ async fn agent_rounds(
     }
     if let Some(freshness) = super::prompt::load_prompt_file(paths, "prompts/freshness.md") {
         sys_parts.push(freshness);
+    }
+    // Skills only with the group (05 §15).
+    if plan.groups.contains("skills") {
+        if let Ok(meta) = get_meta(paths, ctx.session_id) {
+            if let Some(text) = crate::profile::skills::catalog(&crate::profile::skills::for_chat(paths, cfg, &meta)) {
+                sys_parts.push(text);
+            }
+        }
     }
     if !plan.instructions.is_empty() {
         sys_parts.push(plan.instructions.clone());

@@ -126,6 +126,14 @@ pub fn resolve_mentions(
         if label.is_empty() {
             continue;
         }
+        // `skill:<name>`: `/name` in the composer loads that skill (05 §15).
+        if let Some(name) = label.strip_prefix("skill:") {
+            match crate::profile::skills::mention_block(paths, session_id, name) {
+                Ok(block) => inline_blocks.push(block),
+                Err(e) => notices.push(e),
+            }
+            continue;
+        }
         // `@recap:<session_id>` (the old `@mem:` prefix is still accepted).
         if let Some(target_sid) = label
             .strip_prefix("recap:")

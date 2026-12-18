@@ -164,6 +164,8 @@ pub struct Limits {
     /// (04-inference §4.3).
     pub image_tokens_estimate: u32,
     pub web_search_max_results: usize,
+    /// Most skills a chat can offer (05 §15).
+    pub skills_max: usize,
     pub fetch_max_bytes: usize,
     pub fetch_max_hops: usize,
     /// In-memory TTL (seconds) for paginated `fetch_url` reads; 0 = off (05-agent §9, §14).
@@ -299,6 +301,18 @@ pub struct AppConfig {
     pub retry_after_patterns: Vec<String>,
     /// Sampling for non-streaming helper calls (compaction, recap, title).
     pub helper: HelperSettings,
+    /// Other skill folders, read-only, each off until switched on (05 §15).
+    pub skills_from: Vec<SkillFolder>,
+    /// Skills in the linked folder's `.agents/skills` and `.claude/skills`.
+    pub skills_in_linked_folder: bool,
+    /// Skills the user switched off, by name.
+    pub skills_off: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillFolder {
+    pub path: String,
+    pub on: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

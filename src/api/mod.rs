@@ -10,6 +10,7 @@ pub(crate) mod fit_routes;
 mod profile_routes;
 mod provider_routes;
 mod session_routes;
+mod skill_routes;
 mod spa;
 mod turn_routes;
 
@@ -37,7 +38,7 @@ use provider_routes::{
     test_provider_ep,
 };
 use spa::serve_spa;
-use turn_routes::{approve_ep, cancel_ep, events_ep, start_turn_ep};
+use turn_routes::{answer_question_ep, approve_ep, cancel_ep, events_ep, start_turn_ep};
 
 use crate::events::EventBus;
 use crate::inference::diagnostics::RequestLog;
@@ -244,8 +245,12 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_file_ep)
                 .post(post_file_action_ep),
         )
+        .route("/skills", get(skill_routes::list_skills_ep))
+        .route("/skills/:name", get(skill_routes::get_skill_ep).put(skill_routes::put_skill_ep).delete(skill_routes::delete_skill_ep))
+        .route("/skills/:name/open-folder", post(skill_routes::open_skill_folder_ep))
         .route("/turns/:turn_id/cancel", post(cancel_ep))
         .route("/turns/:turn_id/approvals/:approval_id", post(approve_ep))
+        .route("/turns/:turn_id/questions/:question_id", post(answer_question_ep))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), verify_auth));
 

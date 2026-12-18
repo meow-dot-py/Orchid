@@ -41,7 +41,9 @@
     "shell": "ask",
     "web_search": "off",
     "fetch_url": "off",
-    "agents": "ask"
+    "agents": "ask",
+    "skills": "auto",
+    "questions": "auto"
   },
   "session_defaults": {
     "title": "New chat",
@@ -79,6 +81,7 @@
     "stream_idle_timeout_on_pc_s": 0,
     "image_tokens_estimate": 1500,
     "web_search_max_results": 10,
+    "skills_max": 100,
     "fetch_max_bytes": 4194304,
     "fetch_max_hops": 4,
     "fetch_cache_ttl_s": 300,
@@ -152,6 +155,13 @@
     "\"retryDelay\"\\s*:\\s*\"([0-9.]+)s\"",
     "(?i)(?:retry|try again) in ([0-9.]+) ?s"
   ],
+  "skills_from": [
+    { "path": "~/.claude/skills", "on": false },
+    { "path": "~/.gemini/config/skills", "on": false },
+    { "path": "~/.agents/skills", "on": false }
+  ],
+  "skills_in_linked_folder": false,
+  "skills_off": [],
   "helper": {
     "temperature": 0.3,
     "max_tokens": 1024,

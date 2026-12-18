@@ -49,6 +49,14 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
             parts.push(preset.body.trim().to_string());
         }
     }
+    // 2b. Skills catalog (05 §15): only when the chat has skills and may load them.
+    if crate::permissions::effective_permission("skills", &session.permissions, session.plan_mode) != crate::permissions::PermissionLevel::Off {
+        if let Ok(cfg) = crate::profile::config::load_config(paths) {
+            if let Some(text) = crate::profile::skills::catalog(&crate::profile::skills::for_chat(paths, &cfg, session)) {
+                parts.push(text);
+            }
+        }
+    }
     // 3. Rules file of the linked folder (ORCHID.md, AGENTS.md or CLAUDE.md)
     if let Some((name, text)) = crate::library::workspace::rules_file(session) {
         if !text.trim().is_empty() {

@@ -25,6 +25,9 @@ export interface AppConfig {
   think_animation: 'pulse' | 'spin';
   thinking_budget_field: string;
   effort_fallback?: 'nearest' | 'default';
+  skills_from?: { path: string; on: boolean }[];
+  skills_in_linked_folder?: boolean;
+  skills_off?: string[];
   omit_max_tokens_when_auto?: boolean;
   anthropic_default_max_output?: number;
   local_request_extra: Record<string, unknown>;
@@ -300,6 +303,9 @@ export interface ToolStep {
   output: string;
   artifacts_changed?: boolean;
   approval_id?: string;
+  /** ask_user (05 §16): the pending card's id and its checked questions. */
+  question_id?: string;
+  questions?: AskQuestion[];
   preview?: {
     kind: string;
     path?: string;
@@ -444,6 +450,24 @@ export interface HardwareInfo {
   ram_total_bytes: number;
   ram_available_bytes: number;
   gpus: GpuDeviceInfo[];
+}
+
+export interface AskQuestion {
+  question: string;
+  header: string;
+  options: { label: string; description?: string }[];
+  multi_select?: boolean;
+}
+
+/** One skill (05-agent §15). */
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: 'profile' | 'folder' | 'linked';
+  folder: string;
+  on: boolean;
+  extra: Record<string, string>;
+  warnings: string[];
 }
 
 export interface FamilyEffort {

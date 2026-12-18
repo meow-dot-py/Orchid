@@ -19,6 +19,7 @@ import type { ChatMessage, FlavorData, ToolStep } from '../../api/types';
 import type { TurnAction } from '../../api/wire';
 import { MarkdownView } from './MarkdownView';
 import { SubAgentCard } from './SubAgentCard';
+import { QuestionCard, type QuestionAnswer } from './QuestionCard';
 import { OrchidIcon } from '../../ui/OrchidIcon';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
@@ -65,6 +66,8 @@ interface ChatStreamProps {
   flavor: FlavorData;
   thinkAnimation: 'pulse' | 'spin';
   onApproveTool: (approvalId: string, approved: boolean) => void;
+  /** Answer a question card (05 §16). */
+  onAnswerQuestion: (questionId: string, answer: QuestionAnswer) => void;
   onCancelRun: () => void;
   onEditMessage: (index: number, newText: string, mentions: string[]) => void;
   onRegenerate: (index: number) => void;
@@ -386,8 +389,17 @@ function ToolStepCard({
           ) : (
             <CircleX className="w-3.5 h-3.5 text-orchid-crimson shrink-0" />
           )}
-          <span className="text-obsidian-text shrink-0">{step.name}</span>
-          <span className="text-obsidian-muted truncate">({argsPreview})</span>
+          {step.name === 'load_skill' ? (
+            <span className="text-obsidian-text truncate">
+              Skill · {String(step.args.name || '')}
+              {step.args.file ? <span className="text-obsidian-muted"> · {String(step.args.file)}</span> : null}
+            </span>
+          ) : (
+            <>
+              <span className="text-obsidian-text shrink-0">{step.name}</span>
+              <span className="text-obsidian-muted truncate">({argsPreview})</span>
+            </>
+          )}
         </span>
         <ChevronRight
           className={`w-3.5 h-3.5 text-obsidian-muted shrink-0 transition-transform ${
@@ -416,6 +428,7 @@ export function ChatStream({
   flavor,
   thinkAnimation,
   onApproveTool,
+  onAnswerQuestion,
   onCancelRun,
   onEditMessage,
   onRegenerate,
@@ -539,8 +552,9 @@ export function ChatStream({
                               key={m}
                               className="px-2 py-0.5 rounded bg-obsidian-surface border border-obsidian-border font-mono text-[10.5px] text-obsidian-muted"
                             >
-                              <span className="text-orchid-blue">@</span>
-                              {m}
+                              {/* A skill sent with /name shows as it was typed. */}
+                              <span className="text-orchid-blue">{m.startsWith('skill:') ? '/' : '@'}</span>
+                              {m.startsWith('skill:') ? m.slice(6) : m}
                             </span>
                           ))}
                         </div>
@@ -684,6 +698,8 @@ export function ChatStream({
                             {round.steps.map((st) =>
                               st.name === 'delegate' && st.status !== 'awaiting' ? (
                                 <SubAgentCard key={st.call_id} step={st} sessionId={sessionId} />
+                              ) : st.name === 'ask_user' ? (
+                                <QuestionCard key={st.call_id} step={st} onAnswer={onAnswerQuestion} />
                               ) : (
                                 <ToolStepCard
                                   key={st.call_id}

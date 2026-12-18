@@ -1,6 +1,7 @@
 // REST client for API v2 (spec 06) plus the event-stream subscription.
 import { recordToMessage, toPatch, toView } from './adapter';
 import type {
+  SkillInfo,
   AgentConfigInfo,
   AppConfig,
   BootstrapPayload,
@@ -291,6 +292,16 @@ export const api = {
   startTurn: (id: string, text: string, mentions: string[], mode: TurnMode = 'normal') =>
     req<{ turn_id: string }>(`${sid(id)}/turns`, post({ text, mentions, mode })),
   cancelTurn: (turnId: string) => req<{ cancelled: boolean }>(`/api/turns/${encodeURIComponent(turnId)}/cancel`, post()),
+  answerQuestion: (turnId: string, questionId: string, answer: unknown) =>
+    req<{ resolved: boolean }>(`/api/turns/${encodeURIComponent(turnId)}/questions/${encodeURIComponent(questionId)}`, post(answer)),
+  listSkills: (sessionId?: string | null) =>
+    req<{ skills: SkillInfo[]; skipped: { folder: string; reason: string }[]; folder: string }>(
+      `/api/skills${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`
+    ),
+  getSkill: (name: string) => req<{ skill: SkillInfo; content: string; editable: boolean }>(`/api/skills/${encodeURIComponent(name)}`),
+  saveSkill: (name: string, content?: string) => req<{ skill: SkillInfo }>(`/api/skills/${encodeURIComponent(name)}`, put({ content })),
+  deleteSkill: (name: string) => req<{ removed: string }>(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  openSkillFolder: (name: string) => req<{ opened: string }>(`/api/skills/${encodeURIComponent(name)}/open-folder`, post()),
   approveTool: (turnId: string, approvalId: string, approved: boolean) =>
     req<{ resolved: boolean }>(
       `/api/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}`,

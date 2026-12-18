@@ -112,6 +112,20 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           is_subprocess: Boolean(d.is_subprocess),
         }),
       }));
+    case 'turn.question':
+      return withRound(m, round, (r) => ({
+        ...r,
+        steps: upsertStep(r.steps, {
+          type: 'tool',
+          call_id: String(d.call_id),
+          name: 'ask_user',
+          args: { questions: d.questions },
+          status: 'awaiting',
+          output: '',
+          question_id: String(d.question_id),
+          questions: d.questions as ToolStep['questions'],
+        }),
+      }));
     case 'turn.tool_running':
       return withRound(m, round, (r) => ({
         ...r,
@@ -181,6 +195,12 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
     default:
       return m;
   }
+}
+
+/** Optimistic: a card the user just answered stops waiting. */
+export function applyQuestionAnswer(m: ChatMessage, questionId: string): ChatMessage {
+  const mark = (s: ToolStep): ToolStep => (s.question_id === questionId ? { ...s, status: 'running' } : s);
+  return { ...m, steps: (m.steps || []).map(mark), rounds: (m.rounds || []).map((r) => ({ ...r, steps: r.steps.map(mark) })) };
 }
 
 /** Optimistic local status for a step the user just approved or declined. */

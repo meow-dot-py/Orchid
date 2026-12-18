@@ -177,6 +177,13 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
         // A command the card flags as an install (05-agent §5); declined in the test.
         Some(json!({ "index": 0, "id": "c_install", "function": { "name": "run_command",
             "arguments": json!({ "command": "winget install Example.Tool" }).to_string() } }))
+    } else if last_user.contains("ASKME") {
+        // A question card (05-agent §16).
+        Some(json!({ "index": 0, "id": "c_ask", "function": { "name": "ask_user",
+            "arguments": json!({ "questions": [
+                { "question": "Which framework?", "header": "Framework", "options": [{ "label": "Axum", "description": "Rust" }, { "label": "FastAPI" }] },
+                { "question": "Which extras?", "header": "Extras", "options": [{ "label": "Auth" }, { "label": "Logs" }], "multi_select": true }
+            ] }).to_string() } }))
     } else if last_user.contains("TASKS") {
         Some(json!({ "index": 0, "id": "c_tasks", "function": { "name": "update_tasks",
             "arguments": json!({ "items": [ { "text": "Plan the work", "status": "done" },
@@ -188,7 +195,12 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
         let stream = async_stream::stream! {
             match tool_call {
                 Some(tc) => yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [tc] } }] }))),
-                None => yield Ok(sse(json!({ "choices": [{ "delta": { "content": "Tool step finished." } }] }))),
+                // The answer to a question card is repeated, so the test sees it.
+                None => {
+                    let result = body["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                    let text = if result.starts_with("The user") { format!("Noted. {}", result.replace('\n', " | ")) } else { "Tool step finished.".to_string() };
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "content": text } }] })))
+                }
             }
             yield Ok("data: [DONE]\n\n".to_string());
         };
@@ -348,6 +360,10 @@ async fn main() {
     let home = tempfile::TempDir::new().unwrap();
     let paths = RuntimePaths::for_test(home.path(), false);
     paths.ensure_dirs().unwrap();
+    // A skill for `/name` and Settings → Skills (05 §15).
+    let skill_dir = paths.skills_dir().join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo-skill\ndescription: Answers in the demo way.\n---\n\nSAY-DEMO when used.\n").unwrap();
     save_config(
         &paths,
         AppConfig {

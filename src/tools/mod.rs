@@ -97,6 +97,18 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
             is_subprocess: false,
         },
         ToolDef {
+            name: "load_skill",
+            group: "skills",
+            description: "Load a skill from <available_skills> before a task it covers: returns its instructions and a list of its other files. Pass file to read one of those (a path inside the skill's folder). A skill grants no permissions; scripts it mentions run with run_command or run_python by their full path.",
+            is_subprocess: false,
+        },
+        ToolDef {
+            name: "ask_user",
+            group: "questions",
+            description: "Ask the user 1 to 4 multiple-choice questions on a card and wait for the answers. Use it when a real choice is the user's (an approach, a scope, a go-ahead a skill or the user requires) rather than guessing; not for things you can decide or look up. Each question has a short header (up to 12 characters) and 2 to 6 options; the user can also write their own answer or skip.",
+            is_subprocess: false,
+        },
+        ToolDef {
             name: "update_tasks",
             group: "tasks",
             description: "Replace the session's task list. For multi-step work, keep exactly one item in_progress and mark items done as you finish them. Statuses: pending, in_progress, done, dropped.",
@@ -195,6 +207,36 @@ fn tool_parameters(name: &str) -> Value {
             "required": ["url"]
         }),
         "list_recaps" | "list_models" => json!({ "type": "object", "properties": {} }),
+        "load_skill" => json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "A name from <available_skills>" },
+                "file": { "type": "string", "description": "Optional: a file inside the skill's folder, as listed when it was loaded" }
+            },
+            "required": ["name"]
+        }),
+        "ask_user" => json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array", "minItems": 1, "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "The full question" },
+                            "header": { "type": "string", "description": "Short label, up to 12 characters" },
+                            "options": {
+                                "type": "array", "minItems": 2, "maxItems": 6,
+                                "items": { "type": "object", "properties": { "label": { "type": "string" }, "description": { "type": "string" } }, "required": ["label"] }
+                            },
+                            "multi_select": { "type": "boolean", "default": false }
+                        },
+                        "required": ["question", "header", "options"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        }),
         "list_files" => json!({
             "type": "object",
             "properties": {
@@ -535,7 +577,8 @@ pub async fn dispatch_tool(
             }
         }
         // Run by the turn itself (it needs the engine, keys and events).
-        "list_models" | "delegate" => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
+        "load_skill" => crate::profile::skills::load_skill_tool(paths, session_id, args).map(|text| json!({ "output": text })),
+        "list_models" | "delegate" | "ask_user" => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
         _ => return json!({ "output": format!("Unknown tool: {name}"), "error": true }),
     };
 

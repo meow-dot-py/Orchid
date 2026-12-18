@@ -5,6 +5,7 @@ import { isOnThisPc, LocalExternalChip } from './ModelList';
 import type { VisionState } from '../../state/vision';
 import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
+  SkillInfo,
   CommandData,
   EffortLevel,
   EngineStatus,
@@ -44,6 +45,10 @@ interface ComposerProps {
   familyEfforts: FamilyEffort[];
   presets: PresetData[];
   commands: CommandData[];
+  /** Skills of this chat, for `/name` (05 §15). */
+  skills?: SkillInfo[];
+  /** `/name rest`: send `rest` with that skill loaded first. */
+  onSendSkill?: (text: string, skill: string) => void;
   engine: EngineStatus;
   draftModelId: string;
   draftCtx: number;
@@ -206,6 +211,22 @@ export function Composer(props: ComposerProps) {
       return;
     }
 
+    // `/name …` of a skill (a command with that name wins).
+    const skillCall = /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    if (
+      skillCall &&
+      props.onSendSkill &&
+      !props.commands.some((c) => c.name === skillCall[1]) &&
+      !getSlashItems([], '').some((c) => c.cmd === `/${skillCall[1]}`) &&
+      (props.skills || []).some((s) => s.on && s.name === skillCall[1])
+    ) {
+      setText('');
+      requestAnimationFrame(resize);
+      setPopover(null);
+      props.onSendSkill((skillCall[2] || '').trim(), skillCall[1]);
+      return;
+    }
+
     if (trimmed.startsWith('/') && !trimmed.includes(' ')) {
       setText('');
       requestAnimationFrame(resize);
@@ -260,6 +281,13 @@ export function Composer(props: ComposerProps) {
       setText('');
       requestAnimationFrame(resize);
     }
+    const skill = (props.skills || []).find((s) => `/${s.name}` === cmd);
+    if (skill && !props.commands.some((c) => `/${c.name}` === cmd)) {
+      setText(`${cmd} `);
+      requestAnimationFrame(resize);
+      textareaRef.current?.focus();
+      return;
+    }
     const custom = props.commands.find((c) => `/${c.name}` === cmd);
     if (custom) {
       setText(custom.template.replace(/\$ARGUMENTS/g, '').trim());
@@ -288,7 +316,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const slashFilter = text.startsWith('/') ? text : '/';
-  const slashItems = getSlashItems(props.commands, slashFilter);
+  const slashItems = getSlashItems(props.commands, slashFilter, props.skills);
   const mentionItems = getMentionItems(
     props.files,
     props.sessions,
@@ -341,6 +369,7 @@ export function Composer(props: ComposerProps) {
         {popover === 'slash' && (
           <SlashPopover
             commands={props.commands}
+            skills={props.skills}
             filter={slashFilter}
             activeIndex={popoverIdx}
             onSelect={handleSlashPick}

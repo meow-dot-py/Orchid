@@ -285,7 +285,11 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
               aria-label={`Where ${e.command} applies`}
               value={e.folder}
               disabled={busy}
-              onChange={(ev) => save((saved) => saved.map((x) => (same(x, e) ? { ...x, folder: ev.target.value } : x)))}
+              onChange={(ev) => {
+                // Read now: by the time the change runs, the select shows the old value again.
+                const to = ev.target.value;
+                void save((saved) => saved.map((x) => (same(x, e) ? { ...x, folder: to } : x)));
+              }}
               className={selectCls}
               title={folderLabel(e.folder)}
             >

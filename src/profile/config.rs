@@ -463,6 +463,7 @@ pub fn tidy_config(paths: &RuntimePaths) -> io::Result<()> {
     if paths.portable || !target.exists() || !is_complete_file(&read_json_file(&target)?) {
         return Ok(());
     }
+    let _write = config_write_lock();
     let cfg = load_config(paths)?;
     std::fs::copy(&target, target.with_extension("json.bak"))?;
     save_config(paths, cfg).map(|_| ())

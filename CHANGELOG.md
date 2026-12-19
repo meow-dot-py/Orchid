@@ -31,6 +31,7 @@
 - **Your settings file holds only what you changed.** `config.json` used to copy every default, so later improvements to them never reached you. Orchid cleans up the old file once (kept as `config.json.bak`). Instructions, presets, commands, greetings and model families you never edited follow Orchid's too; edited ones are never touched.
 
 **Fixed**
+- **Settings saved close together all stick:** two quick changes, or one made while an approval card's *Always allow* saved its entry, could undo each other. Each change now saves only itself.
 - With an image in the chat, answers were cut at 256 tokens.
 - An answer the model sent as reasoning (seen with Qwen3.5 after using tools) was shown but forgotten on the next message.
 - An answer that mentions `<think>` was cut at that word.

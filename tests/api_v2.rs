@@ -1496,7 +1496,8 @@ async fn test_agent_settings_phase_7_6() {
 
 /// Settings saves send only what changed; saves made at the same moment
 /// all persist (none writes back a stale copy of another's field).
-#[tokio::test]
+/// Several threads, like the real server: on one, requests never overlap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_config_saves_at_once_all_persist() {
     let h = H::new().await;
     let shipped: Value = serde_json::from_str(include_str!("../defaults/config.json")).unwrap();

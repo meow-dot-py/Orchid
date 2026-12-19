@@ -98,6 +98,7 @@ fn import_config(paths: &RuntimePaths, old_app: &Path, report: &mut MigrationRep
         }
         let target = paths.config_path();
         crate::profile::config::drop_past_defaults(&mut old_cfg);
+        let _write = crate::profile::config::config_write_lock();
         let mut merged = read_json_file::<Value>(&target).unwrap_or_else(|_| serde_json::json!({}));
         merge_json(&mut merged, old_cfg);
         let cfg = AppConfig::from_partial(merged).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

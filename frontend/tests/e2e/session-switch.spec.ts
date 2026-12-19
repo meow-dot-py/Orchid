@@ -851,6 +851,51 @@ test('always-allowed commands: from the card and in Settings', async ({ page, re
   await expect(list.getByText('git version', { exact: true })).toHaveCount(0);
 });
 
+// Settings saves send only what changed, so quick saves in a row and
+// changes made elsewhere while Settings is open (here over the API, like an
+// Always allow on a card) all persist.
+test('settings: back-to-back saves and changes made elsewhere all persist', async ({ page, request }) => {
+  const config = async () => (await request.get('/api/config')).json();
+  const before = await config();
+  const sent: unknown[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'PUT' && r.url().endsWith('/api/config')) sent.push(r.postDataJSON());
+  });
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Permissions', exact: true }).click();
+    const list = page.getByTestId('always-allowed');
+    await expect(list).toBeVisible();
+
+    // The page doesn't know about these.
+    const elsewhere = { command: 'git log', folder: '*' };
+    await request.put('/api/config', { data: { auto_title: !before.auto_title, always_allowed_commands: [elsewhere] } });
+
+    // Both clicks in one go, before the first save can answer.
+    const level = (label: string, name: string) => page.getByText(label, { exact: true }).locator('..').getByRole('button', { name, exact: true });
+    const calc = before.permission_defaults.calc === 'off' ? 'ask' : 'off';
+    const web = before.permission_defaults.web_search === 'off' ? 'ask' : 'off';
+    const first = await level('Calculator', calc).elementHandle();
+    const second = await level('Web search', web).elementHandle();
+    await page.evaluate(([a, b]) => {
+      (a as HTMLElement).click();
+      (b as HTMLElement).click();
+    }, [first, second]);
+    await expect.poll(async () => (await config()).permission_defaults).toEqual({ ...before.permission_defaults, calc, web_search: web });
+    expect(sent).toEqual([{ permission_defaults: { calc } }, { permission_defaults: { web_search: web } }]);
+
+    // A list is saved whole, starting from the saved one.
+    await list.getByLabel('Command start to add').fill('git status');
+    await list.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect.poll(async () => (await config()).always_allowed_commands).toEqual([elsewhere, { command: 'git status', folder: '*' }]);
+    expect((await config()).auto_title).toBe(!before.auto_title);
+  } finally {
+    const { permission_defaults, auto_title, always_allowed_commands } = before;
+    await request.put('/api/config', { data: { permission_defaults, auto_title, always_allowed_commands } });
+  }
+});
+
 // Phase 7.11 gate (04-inference §2.5, decisions 0037–0039): the catalog
 // looks a model up, its header and fit show before downloading, Download
 // adds it; Offline turns the buttons off; on Windows, a build downloads.

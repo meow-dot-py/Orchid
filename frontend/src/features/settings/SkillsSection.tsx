@@ -26,10 +26,12 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
         setSkipped(r.skipped);
       })
       .catch((e) => onToast(String(e)));
+  // By content: every save returns a new copy of the same list.
+  const from = JSON.stringify(config.skills_from);
   useEffect(() => {
     void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.skills_from, config.skills_in_linked_folder]);
+  }, [from, config.skills_in_linked_folder]);
 
   // A failed save says so and shows what is really saved.
   const pending = useRef(0);

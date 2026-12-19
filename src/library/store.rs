@@ -46,23 +46,38 @@ pub(super) const KEEPING: &str = ".keeping-";
 /// A chat being deleted, out of the way of every list.
 const DELETING: &str = ".deleting-";
 
-/// `.keeping-<id>` or `.deleting-<id>`: ours, and not a chat.
+/// The chat of a `.keeping-<id>` or `.deleting-<id>` folder: ours, and not a
+/// chat. Only a whole ULID counts (or, for a chat imported from the old
+/// layout, the id in the `session.json` inside), never a user's own folder.
+fn staged_id(folder: &Path) -> Option<String> {
+    let name = folder.file_name()?.to_string_lossy().into_owned();
+    let id = [KEEPING, DELETING].iter().find_map(|p| name.strip_prefix(p))?;
+    let ulid = id.len() == 26 && id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+    (ulid || read_meta(&folder.join(SESSION_FILE)).is_ok_and(|m| m.id == id)).then(|| id.to_string())
+}
+
 fn is_staging(folder: &Path) -> bool {
-    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    [KEEPING, DELETING].iter().any(|p| name.strip_prefix(p).is_some_and(super::ids::is_valid_id))
+    staged_id(folder).is_some()
 }
 
 /// Startup pass: copies and deletions a crash left half done.
 pub fn drop_unfinished(paths: &RuntimePaths) {
     let Ok(rd) = fs::read_dir(paths.sessions_dir()) else { return };
-    for folder in rd.flatten().map(|e| e.path()).filter(|p| is_staging(p)) {
+    for folder in rd.flatten().map(|e| e.path()) {
+        let Some(id) = staged_id(&folder) else { continue };
+        let deleting = folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(DELETING));
         purge_dir(&folder);
+        if deleting {
+            purge_dir(&paths.scratch_tmp_dir().join(&id));
+            super::search::forget(paths, &id);
+        }
     }
 }
 
-/// Held while a folder is being made into a chat, so that cleaning up after
-/// another chat that had the same name can't take it for leftovers.
-static MAKING: Mutex<()> = Mutex::new(());
+/// Held while a folder is being made into a chat or given a name, so that
+/// cleaning up after another chat that had the same name can't take it for
+/// leftovers.
+pub(super) static MAKING: Mutex<()> = Mutex::new(());
 
 /// Delete what a turn wrote back after its chat `id` was deleted. The name
 /// may belong to a new chat by now: that one is left alone.
@@ -358,8 +373,11 @@ pub fn rename_folder_for_title(paths: &RuntimePaths, meta: &mut SessionMeta) -> 
         }
         return Ok(());
     }
+    let making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     let target = parent.join(unique_folder_name(&parent, &base));
-    match fs::rename(&folder, &target) {
+    let renamed = fs::rename(&folder, &target);
+    drop(making);
+    match renamed {
         Ok(()) => {
             remember(paths, &meta.id, &target);
             if meta.pending_folder_rename.take().is_some() {
@@ -404,9 +422,11 @@ pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<usize> {
         let aside = folder.with_file_name(format!("{DELETING}{id}"));
         super::keep::patiently(|| fs::rename(&folder, &aside)).map_err(|e| match e.kind() {
             // What Windows answers for a folder with an open file in it.
-            io::ErrorKind::PermissionDenied => io::Error::new(io::ErrorKind::ResourceBusy, crate::platform::in_use::message("A file of this chat")),
+            io::ErrorKind::PermissionDenied => io::Error::new(io::ErrorKind::ResourceBusy, crate::platform::in_use::message("A file or folder of this chat")),
             _ => e,
         })?;
+        // Its name is free from here on: the id must not lead to it.
+        forget(paths, id);
         purge_dir(&aside)
     };
     purge_dir(&tmp);

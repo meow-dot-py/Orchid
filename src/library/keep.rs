@@ -4,7 +4,7 @@
 
 use super::ids::{folder_base_name, unique_folder_name};
 use super::schema::SessionMeta;
-use super::store::{get_meta, locate, remember, KEEPING, SESSION_FILE, UNTITLED};
+use super::store::{get_meta, locate, remember, KEEPING, MAKING, SESSION_FILE, UNTITLED};
 use crate::platform::in_use;
 use crate::platform::paths::{purge_dir, write_json_atomic, RuntimePaths};
 use std::fs;
@@ -44,13 +44,21 @@ pub fn keep_session(paths: &RuntimePaths, id: &str) -> Result<SessionMeta, KeepE
         }
         // Last: until now the folder could not pass for a chat.
         write_json_atomic(&staging.join(SESSION_FILE), &meta)?;
+        let making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         let target = sessions.join(unique_folder_name(&sessions, &folder_base_name(&meta.created_at, &meta.title, UNTITLED)));
-        rename_patiently(&staging, &target)?;
+        patiently(|| fs::rename(&staging, &target))?;
+        drop(making);
         // Until the original is gone as a chat, it is the one Orchid finds:
         // what is written next would go with it. So it goes, or nothing is kept.
         if let Err(e) = patiently(|| fs::remove_file(from.join(SESSION_FILE))) {
-            purge_dir(&target);
-            return Err(in_use::explain(e, SESSION_FILE));
+            // Hidden first, so it can't pass for a saved chat; if a file of it
+            // is open too, the next start deletes it.
+            let hidden = patiently(|| fs::rename(&target, &staging));
+            let e = in_use::explain(e, SESSION_FILE);
+            if hidden.is_err() && purge_dir(&target) > 0 {
+                return Err(io::Error::new(e.kind(), format!("{e} A copy could not be removed: delete {} yourself", target.display())));
+            }
+            return Err(e);
         }
         Ok(target)
     })()
@@ -99,10 +107,6 @@ fn count_tree(dir: &Path) -> io::Result<(u64, u64)> {
         sum = (sum.0 + files, sum.1 + bytes);
     }
     Ok(sum)
-}
-
-fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
-    patiently(|| fs::rename(from, to))
 }
 
 /// Try for about a second: a virus scanner may hold a file it has just seen

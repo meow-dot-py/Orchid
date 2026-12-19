@@ -3038,7 +3038,7 @@ async fn test_keep_an_incognito_chat() {
     let boot = h.get("/bootstrap").await;
     assert_eq!((&boot["sessions"], &boot["damaged_sessions"]), (&json!([]), &json!([])));
     assert_eq!(h.get("/sessions?query=zebracorn").await["sessions"], json!([]));
-    let mine = sessions.join(".keeping-my notes");
+    let mine = sessions.join(".keeping-notes_2026");
     std::fs::create_dir_all(&mine).unwrap();
     orchid::library::drop_unfinished(&h.paths);
     assert!(!staging.exists() && mine.exists(), "only what Orchid made");
@@ -3184,11 +3184,28 @@ async fn test_late_cleanup_leaves_a_new_chat_with_the_same_name() {
     orchid::library::purge_leftovers(&h.paths, &sid, &folder);
     assert!(folder.join("files").join("mine.txt").exists());
     assert_eq!(h.get(&format!("/sessions/{next}")).await["session"]["id"], next.as_str());
+    assert_eq!(h.c.get(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status(), 404, "the old id doesn't lead to it");
     // Real leftovers do go.
     h.c.delete(h.url(&format!("/sessions/{next}"))).send().await.unwrap();
     std::fs::create_dir_all(folder.join("checkpoints")).unwrap();
     orchid::library::purge_leftovers(&h.paths, &next, &folder);
     assert!(!folder.exists());
+
+    // A crash in the middle of a delete: the next start finishes it, with
+    // the chat's copies elsewhere.
+    let last = new_chat(&h, false).await;
+    let folder = orchid::library::locate(&h.paths, &last).unwrap();
+    h.get("/sessions?query=anything").await;
+    let (index, tmp) = (h.paths.index_dir().join(format!("{last}.json")), h.paths.chat_tmp_dir(&last));
+    std::fs::create_dir_all(&tmp).unwrap();
+    assert!(index.exists());
+    let aside = folder.with_file_name(format!(".deleting-{last}"));
+    std::fs::rename(&folder, &aside).unwrap();
+    assert_eq!(h.get("/sessions").await["sessions"], json!([]));
+    orchid::library::drop_unfinished(&h.paths);
+    assert!(!aside.exists() && !index.exists() && !tmp.exists());
+    // A chat that is being deleted takes no new turn.
+    assert_eq!(h.post(&format!("/sessions/{last}/turns"), json!({ "text": "x" })).await.status(), 404);
 }
 
 /// Without its lock another Orchid would delete the chat, so it is refused,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, ChevronUp, Paperclip, Shield, Square } from 'lucide-react';
+import { ArrowUp, ChevronUp, Paperclip, Shield, Square, VenetianMask } from 'lucide-react';
 import { api } from '../../api/client';
 import { isOnThisPc, LocalExternalChip } from './ModelList';
 import type { VisionState } from '../../state/vision';
@@ -40,6 +40,9 @@ interface ComposerProps {
   ready: boolean;
   session: SessionDetail | null;
   sessions: SessionSummary[];
+  incognito?: boolean;
+  /** Set while the chat hasn't started: it can still be a normal one. */
+  onLeaveIncognito?: () => void;
   files: SessionFileInfo[];
   models: ModelProfile[];
   familyEfforts: FamilyEffort[];
@@ -337,6 +340,7 @@ export function Composer(props: ComposerProps) {
   const limitK = Math.round((props.draftCtx || 16384) / 1024) + 'K';
   const hasImageMention = props.mentions.some((m) => m.kind === 'image');
   const hasChips =
+    Boolean(props.incognito) ||
     props.planMode || (props.vision.choice !== null && props.vision.kind !== 'cloud') || props.mentions.length > 0;
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -462,6 +466,24 @@ export function Composer(props: ComposerProps) {
         >
           {hasChips && (
             <div className="px-3 pt-2.5 flex items-center gap-1.5 flex-wrap">
+              {props.incognito && (
+                <span
+                  data-testid="incognito-chip"
+                  title="Deleted from this PC when you close it or quit Orchid. This doesn't hide anything from a cloud provider, or from programs and commands used in the chat."
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#E6E8EE]/50 font-mono text-[10.5px] text-[#E6E8EE]"
+                >
+                  <VenetianMask className="w-3 h-3" />
+                  INCOGNITO
+                  {props.onLeaveIncognito && (
+                    <button type="button" title="Back to a normal chat" onClick={props.onLeaveIncognito} className="hover:text-white">
+                      &times;
+                    </button>
+                  )}
+                </span>
+              )}
+              {props.incognito && props.session?.workspace?.linked_folder && (
+                <span className="text-[10.5px] text-obsidian-muted">Changes in the linked folder stay, and can't be undone once this chat is gone.</span>
+              )}
               {props.planMode && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orchid-amber/15 border border-orchid-amber/40 font-mono text-[10.5px] text-orchid-amber">
                   PLAN (READ-ONLY)
@@ -580,6 +602,7 @@ export function Composer(props: ComposerProps) {
           <textarea
             ref={textareaRef}
             rows={1}
+            autoComplete="off"
             value={text}
             onChange={(e) => handleInput(e.target.value, e.target.selectionStart)}
             onPaste={handlePaste}

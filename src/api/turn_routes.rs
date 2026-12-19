@@ -7,8 +7,9 @@ use super::{api_code, api_err, ApiError, ApiResult, AppState};
 use crate::agent::{auto_title, stream_chat_turn, EmitFn, TurnCtx, TurnMode};
 use crate::events::Event as BusEvent;
 use crate::library::ids::new_ulid;
-use crate::library::{get_meta, update_meta};
+use crate::library::{finish_pending_rename, get_meta, update_meta_with};
 use crate::inference::providers::{is_cloud, leaves_pc, load_providers};
+use crate::permissions::TurnRejected;
 use crate::profile::config::{get_model_by_id, load_config};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -50,6 +51,9 @@ pub(crate) async fn start_turn_ep(
     Json(body): Json<TurnReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let meta = get_meta(&state.paths, &id).map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    if state.session_locks.is_deleted(&id) {
+        return Err(api_err(StatusCode::NOT_FOUND, "This chat is being deleted"));
+    }
     let cfg = load_config(&state.paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let model_id = if meta.model.model_id.is_empty() { cfg.default_model_id.clone() } else { meta.model.model_id.clone() };
     let model = get_model_by_id(&state.paths, &model_id).ok().flatten();
@@ -70,10 +74,16 @@ pub(crate) async fn start_turn_ep(
         }
     }
     let turn_id = new_ulid();
-    let stop = state
-        .controller
-        .start_turn(&id, &turn_id, !cloud)
-        .map_err(|r| api_code(StatusCode::CONFLICT, r.code(), r.message()))?;
+    let stop = {
+        if state.controller.session_busy(&id) {
+            return Err(api_code(StatusCode::CONFLICT, TurnRejected::TurnActive.code(), TurnRejected::TurnActive.message()));
+        }
+        // Under the chat's lock: its folder is not being renamed right now,
+        // and won't be until the turn ends (03 §3.1).
+        let lock = state.session_locks.lock_for(&id);
+        let _g = lock.lock().await;
+        state.controller.start_turn(&id, &turn_id, !cloud).map_err(|r| api_code(StatusCode::CONFLICT, r.code(), r.message()))?
+    };
     state.bus.publish(
         "turn.started",
         Some(&id),
@@ -105,6 +115,21 @@ pub(crate) async fn start_turn_ep(
             emit,
         };
         stream_chat_turn(ctx, &body.text, &body.mentions).await;
+        // Deleted before this turn had ended: whatever it still wrote goes.
+        if let Some(folder) = st.session_locks.deleted_folder(&sid) {
+            let tmp = st.paths.scratch_tmp_dir().join(&sid);
+            let _ = tokio::task::spawn_blocking(move || crate::platform::paths::purge_dir(&folder) + crate::platform::paths::purge_dir(&tmp)).await;
+            st.requests.forget(&sid);
+            st.bus.forget(&sid);
+            return;
+        }
+        {
+            let lock = st.session_locks.lock_for(&sid);
+            let _g = lock.lock().await;
+            if !st.session_locks.is_deleted(&sid) && !st.controller.session_busy(&sid) {
+                let _ = finish_pending_rename(&st.paths, &sid);
+            }
+        }
         maybe_auto_title(&st, &sid).await;
     });
 
@@ -116,7 +141,7 @@ pub(crate) async fn start_turn_ep(
 async fn maybe_auto_title(state: &AppState, id: &str) {
     let enabled = load_config(&state.paths).map(|c| c.auto_title).unwrap_or(false);
     let provisional = get_meta(&state.paths, id).map(|m| m.title_is_provisional).unwrap_or(false);
-    if !enabled || !provisional || state.controller.busy() {
+    if !enabled || !provisional || state.controller.busy() || state.session_locks.is_deleted(id) {
         return;
     }
     let Ok(Some(title)) = auto_title(&state.paths, state.llm(), id).await else {
@@ -127,7 +152,12 @@ async fn maybe_auto_title(state: &AppState, id: &str) {
     if state.session_locks.is_deleted(id) {
         return;
     }
-    if let Ok(meta) = update_meta(&state.paths, id, &json!({ "title": title })) {
+    // The user may have named the chat while the model was thinking of a title.
+    if !get_meta(&state.paths, id).is_ok_and(|m| m.title_is_provisional) {
+        return;
+    }
+    let idle = !state.controller.session_busy(id);
+    if let Ok(meta) = update_meta_with(&state.paths, id, &json!({ "title": title }), idle) {
         state.publish("session.updated", Some(id), json!({ "session": meta }));
     }
 }

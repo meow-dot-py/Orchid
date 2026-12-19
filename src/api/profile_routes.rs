@@ -5,7 +5,7 @@ use crate::profile::defaults::merge_json;
 
 use super::{api_code, api_err, ApiResult, AppState, TextBodyReq};
 use crate::library::migrate::migrate_from;
-use crate::library::{damaged_folders, list_sessions};
+use crate::library::{damaged_folders, list_incognito, list_sessions};
 use crate::platform::hardware::probe_hardware;
 use crate::platform::paths::{strip_verbatim, to_slash_string};
 use crate::profile::config::{
@@ -64,6 +64,8 @@ pub(crate) async fn bootstrap_ep(State(state): State<AppState>) -> ApiResult<Jso
         "flavor": flavor,
         "engine": engine_st,
         "sessions": sessions,
+        "incognito_sessions": list_incognito(&state.paths),
+        "ui_mode": state.instance.mode.lock().map(|m| m.clone()).unwrap_or_default(),
         "edition": edition,
         "fallback_samplers": SamplerProfile::default(),
         "providers": super::provider_routes::providers_view(&state)["providers"],

@@ -4,8 +4,9 @@
 use super::{api_code, api_err, ApiResult, AppState, TextBodyReq};
 use crate::agent::{compact_session, refresh_session_recap};
 use crate::library::{
-    create_session, delete_session, get_meta, list_files, list_sessions, locate, read_messages,
-    read_recap, reload_about_me, truncate_messages, update_meta, write_recap, MessageRecord,
+    create_session_in, delete_session, get_meta, keep_session, list_files, list_incognito, list_sessions,
+    locate, read_messages, KeepError,
+    read_recap, reload_about_me, truncate_messages, update_meta, update_meta_with, write_recap, MessageRecord,
     NewSession,
 };
 use crate::profile::config::load_config;
@@ -21,6 +22,9 @@ pub(crate) struct CreateSessionReq {
     preset: Option<String>,
     model_id: Option<String>,
     ctx: Option<u32>,
+    /// Not saved: deleted when it closes (05 §17).
+    #[serde(default)]
+    incognito: bool,
     /// Optional initial settings, applied like a PATCH (all composer state
     /// in one call, spec 06 §2).
     #[serde(default)]
@@ -104,7 +108,7 @@ pub(crate) async fn list_sessions_ep(State(state): State<AppState>, axum::extrac
             let hits = tokio::task::spawn_blocking(move || crate::library::search::search(&paths, &text, limit)).await.unwrap_or_default();
             Json(json!({ "sessions": hits }))
         }
-        None => Json(json!({ "sessions": list_sessions(&state.paths) })),
+        None => Json(json!({ "sessions": list_sessions(&state.paths), "incognito": list_incognito(&state.paths) })),
     }
 }
 
@@ -139,7 +143,42 @@ pub(crate) async fn fork_ep(State(state): State<AppState>, AxumPath(id): AxumPat
     Ok(Json(json!({ "session": meta })))
 }
 
+/// A recap or an export would go with an incognito chat (05 §17).
+fn refuse_incognito(state: &AppState, id: &str, what: &str) -> ApiResult<()> {
+    if state.paths.incognito_chat_dir(id).is_some() {
+        return Err(api_code(StatusCode::CONFLICT, "incognito", format!("An incognito chat has no {what}. Keep this chat first.")));
+    }
+    Ok(())
+}
+
+/// Keep this chat (05 §17): an incognito chat becomes a normal one. In its own
+/// task: a page that goes away must not leave it half done.
+pub(crate) async fn keep_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Value>> {
+    tokio::spawn(keep(state, id)).await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+async fn keep(state: AppState, id: String) -> ApiResult<Json<Value>> {
+    get_meta(&state.paths, &id).map_err(not_found)?;
+    // The turn slot keeps turns out, the lock keeps file writes out.
+    state.controller.start_turn(&id, &format!("keep-{id}"), false).map_err(|r| api_code(StatusCode::CONFLICT, r.code(), r.message()))?;
+    let kept = {
+        let lock = state.session_locks.lock_for(&id);
+        let _g = lock.lock().await;
+        let (paths, sid) = (state.paths.clone(), id.clone());
+        tokio::task::spawn_blocking(move || keep_session(&paths, &sid)).await
+    };
+    state.controller.end_turn(&id);
+    let meta = kept.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| match e {
+        KeepError::NotIncognito => api_err(StatusCode::BAD_REQUEST, "This chat is already saved"),
+        KeepError::NotFound(e) => not_found(e),
+        KeepError::Copy(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not keep this chat, so it is still incognito: {e}")),
+    })?;
+    state.publish("session.updated", Some(&id), json!({ "session": meta }));
+    Ok(Json(json!({ "session": meta })))
+}
+
 pub(crate) async fn export_ep(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Value>> {
+    refuse_incognito(&state, &id, "export")?;
     let path = crate::library::session_ops::export_to_session_folder(&state.paths, &id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({ "path": crate::platform::paths::to_slash_string(&path) })))
 }
@@ -151,7 +190,7 @@ pub(crate) async fn create_session_ep(
     let defaults = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .session_defaults;
-    let mut meta = create_session(
+    let mut meta = create_session_in(
         &state.paths,
         NewSession {
             title: body.title.as_deref(),
@@ -159,6 +198,7 @@ pub(crate) async fn create_session_ep(
             model_id: body.model_id.as_deref(),
             ctx: body.ctx,
         },
+        body.incognito,
     )
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     if let Some(patch) = body.patch.as_ref().filter(|p| p.is_object()) {
@@ -185,7 +225,8 @@ pub(crate) async fn patch_session_ep(
     validate_workspace_patch(&body)?;
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
-    let meta = update_meta(&state.paths, &id, &body).map_err(|e| match e.kind() {
+    let idle = !state.controller.session_busy(&id);
+    let meta = update_meta_with(&state.paths, &id, &body, idle).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => not_found(e),
         _ => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     })?;
@@ -196,18 +237,43 @@ pub(crate) async fn patch_session_ep(
     Ok(Json(json!({ "session": meta })))
 }
 
+/// In its own task: a page that goes away must not leave it half done.
 pub(crate) async fn delete_session_ep(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    state.controller.cancel_session(&id);
+    tokio::spawn(delete(state, id)).await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+async fn delete(state: AppState, id: String) -> ApiResult<Json<Value>> {
+    locate(&state.paths, &id).map_err(not_found)?;
     state.session_locks.mark_deleted(&id);
+    state.controller.cancel_session(&id);
+    // A turn that is still ending could write its files back (03 §3.3).
+    let wait = load_config(&state.paths).map(|c| c.limits.delete_wait_s).unwrap_or(0);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    while state.controller.session_busy(&id) && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
-    delete_session(&state.paths, &id).map_err(not_found)?;
+    let left = match locate(&state.paths, &id) {
+        Ok(folder) => {
+            state.session_locks.set_deleted_folder(&id, folder);
+            let (paths, sid) = (state.paths.clone(), id.clone());
+            tokio::task::spawn_blocking(move || delete_session(&paths, &sid)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|e| {
+        // Still there: it must go on working as a chat.
+        state.session_locks.unmark_deleted(&id);
+        super::io_api_err(&crate::platform::in_use::explain(e, "this chat's folder"))
+    })?;
     state.requests.forget(&id);
+    state.bus.forget(&id);
     state.publish("session.deleted", Some(&id), json!({}));
-    Ok(Json(json!({ "deleted": true })))
+    Ok(Json(json!({ "deleted": true, "files_in_use": left })))
 }
 
 pub(crate) async fn reload_about_me_ep(
@@ -304,6 +370,7 @@ pub(crate) async fn put_recap_ep(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<TextBodyReq>,
 ) -> ApiResult<Json<Value>> {
+    refuse_incognito(&state, &id, "recap")?;
     write_recap(&state.paths, &id, &body.content).map_err(not_found)?;
     Ok(Json(json!({ "content": body.content })))
 }
@@ -312,6 +379,7 @@ pub(crate) async fn refresh_recap_ep(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
+    refuse_incognito(&state, &id, "recap")?;
     ensure_idle(&state, true, &id)?;
     let content = refresh_session_recap(&state.paths, state.llm(), &id)
         .await

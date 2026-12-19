@@ -92,6 +92,21 @@ export default function App() {
   const [engine, setEngine] = useState<EngineStatus>(UNSET_ENGINE);
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  // Open incognito chats (05 §17), apart from the saved ones: what is built
+  // on `sessions` (palette, @recap picker) can't show them.
+  const [incognitoSessions, setIncognitoSessions] = useState<SessionSummary[]>([]);
+  const refreshSessions = useCallback(() => {
+    api
+      .listSessions()
+      .then((r) => {
+        setSessions(r.sessions);
+        setIncognitoSessions(r.incognito ?? []);
+      })
+      .catch(() => {});
+  }, []);
+  /** The next new chat is incognito. */
+  const [incognitoDraft, setIncognitoDraft] = useState(false);
+  const [uiMode, setUiMode] = useState('window');
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
   const [sessionFiles, setSessionFiles] = useState<SessionFileInfo[]>([]);
   const [summaryText, setSummaryText] = useState('');
@@ -147,9 +162,9 @@ export default function App() {
     setActiveSession,
     mentions,
     setMentions,
-    createSessionFromDraft: drafts.createSessionFromDraft,
+    createSessionFromDraft: () => drafts.createSessionFromDraft(incognitoDraft),
     visibleSession,
-    setSessions,
+    refreshSessions,
     setSessionFiles,
     setSummaryText,
     showToast,
@@ -199,6 +214,8 @@ export default function App() {
         setFallbackSamplers(data.fallback_samplers);
         setEngine(data.engine);
         setSessions(data.sessions);
+        setIncognitoSessions(data.incognito_sessions ?? []);
+        setUiMode(data.ui_mode || 'window');
         initFromBootstrap(data);
         setEventSeq(data.event_seq);
 
@@ -222,7 +239,8 @@ export default function App() {
     api.listSkills(activeSession?.id).then((r) => setSkills(r.skills)).catch(() => setSkills([]));
   }, [activeSession?.id, settingsOpen]);
 
-  const enterEmptyState = useCallback(() => {
+  const enterEmptyState = useCallback((incognito = false) => {
+    setIncognitoDraft(incognito);
     openingSession.current = null;
     visibleSession.current = undefined;
     setActiveSession(null);
@@ -275,7 +293,6 @@ export default function App() {
   const { onEvent: onTurnEvent, onEngineStatus } = chat;
   useEffect(() => {
     if (eventSeq === null) return;
-    const refreshList = () => api.listSessions().then((r) => setSessions(r.sessions)).catch(() => {});
     const handle = (ev: BusEvent) => {
       onTurnEvent(ev);
       const visible = visibleSession.current;
@@ -286,10 +303,10 @@ export default function App() {
           break;
         case 'session.created':
         case 'session.deleted':
-          refreshList();
+          refreshSessions();
           break;
         case 'session.updated': {
-          refreshList();
+          refreshSessions();
           const meta = ev.data.session as SessionMetaWire | undefined;
           if (meta && meta.id === visible) {
             setActiveSession((prev) => (prev && prev.id === meta.id ? withMeta(prev, meta) : prev));
@@ -342,7 +359,7 @@ export default function App() {
           }
           break;
         case 'sync.reset':
-          refreshList();
+          refreshSessions();
           if (visible) {
             api.getSession(visible).then((res) => setActiveSession(res.session)).catch(() => {});
           }
@@ -350,11 +367,14 @@ export default function App() {
       }
     };
     return subscribeEvents(eventSeq, handle);
-  }, [eventSeq, onTurnEvent, onEngineStatus]);
+  }, [eventSeq, onTurnEvent, onEngineStatus, refreshSessions]);
 
   useEffect(() => {
-    document.title = activeSession ? `Orchid — ${activeSession.title}` : 'Orchid';
-  }, [activeSession?.title]);
+    // Browsers write page titles to their history (03 §3.3): only a tab in
+    // the user's own browser names the chat, and never an incognito one.
+    const tab = uiMode === 'browser' || uiMode === 'none';
+    document.title = tab && activeSession && !activeSession.incognito ? `Orchid — ${activeSession.title}` : 'Orchid';
+  }, [uiMode, activeSession?.title, activeSession?.incognito]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -369,7 +389,7 @@ export default function App() {
         setDrawerOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        enterEmptyState();
+        enterEmptyState(e.shiftKey);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -538,13 +558,14 @@ export default function App() {
   const isEmptyState = !activeSession;
 
   const paletteItems: PaletteItem[] = [
-    { id: 'a-new', group: 'Actions', label: 'New chat', hint: 'Ctrl+N', run: enterEmptyState },
+    { id: 'a-new', group: 'Actions', label: 'New chat', hint: 'Ctrl+N', run: () => enterEmptyState() },
+    { id: 'a-incognito', group: 'Actions', label: 'New incognito chat', hint: 'Ctrl+Shift+N', run: () => enterEmptyState(true) },
     { id: 'a-side', group: 'Actions', label: 'Toggle sidebar', hint: 'Ctrl+B', run: () => setSidebarOpen((v) => !v) },
     { id: 'a-panel', group: 'Actions', label: 'Toggle right panel', hint: 'Ctrl+\\', run: () => setDrawerOpen((v) => !v) },
     { id: 'a-find', group: 'Actions', label: 'Find in this chat', hint: 'Ctrl+Shift+F', run: () => setFindOpen(true) },
     { id: 'a-plan', group: 'Actions', label: 'Toggle Plan mode', hint: 'Shift+Tab', run: () => handleSlashCommand('/plan') },
     { id: 'a-compact', group: 'Actions', label: 'Compact this chat', run: () => handleSlashCommand('/compact') },
-    ...(activeSession
+    ...(activeSession && !activeSession.incognito
       ? [{ id: 'a-export', group: 'Actions', label: 'Export this chat as Markdown', run: () => api.exportSession(activeSession.id).then((r) => showToast(`Exported to ${r.path}`)) }]
       : []),
     ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
@@ -590,24 +611,51 @@ export default function App() {
         <Sidebar
           open={sidebarOpen}
           sessions={sessions}
+          incognitoSessions={incognitoSessions}
           activeSessionId={activeSession?.id ?? null}
-          onNewChat={enterEmptyState}
+          incognitoDraft={isEmptyState && incognitoDraft}
+          onNewChat={() => enterEmptyState()}
+          onToggleIncognito={() => enterEmptyState(!(isEmptyState && incognitoDraft))}
+          onKeepSession={async (id) => {
+            try {
+              const meta = await api.keepSession(id);
+              setActiveSession((prev) => (prev && prev.id === id ? withMeta(prev, meta) : prev));
+              refreshSessions();
+              showToast('Kept: this is a normal chat now');
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e));
+            }
+          }}
           onSelectSession={openSession}
           onRenameSession={async (id, title) => {
             const meta = await api.patchSession(id, { title });
             setActiveSession((prev) => (prev && prev.id === id ? withMeta(prev, meta) : prev));
-            api.listSessions().then((r) => setSessions(r.sessions));
+            refreshSessions();
           }}
           onDeleteSession={async (id) => {
-            await api.deleteSession(id);
-            if (activeSession?.id === id) enterEmptyState();
-            api.listSessions().then((r) => setSessions(r.sessions));
-            showToast('Deleted session folder');
+            const incognito = incognitoSessions.some((s) => s.id === id);
+            // Before the request: stopping its turn would send the next one.
+            chat.dropQueue(id);
+            try {
+              const r = await api.deleteSession(id);
+              if (visibleSession.current === id) enterEmptyState();
+              const left = r.files_in_use;
+              showToast(
+                !incognito
+                  ? 'Deleted session folder'
+                  : left
+                    ? `Closed. ${left} ${left === 1 ? 'file is' : 'files are'} open in another program: deleted when Orchid quits or next starts`
+                    : 'Closed and deleted'
+              );
+            } catch (e) {
+              showToast(e instanceof Error ? e.message : String(e));
+            }
+            refreshSessions();
           }}
           runningSessionId={streamingActive ? turnSession : null}
           onPinSession={async (id, pinned) => {
             await api.patchSessionRaw(id, { pinned });
-            api.listSessions().then((r) => setSessions(r.sessions));
+            refreshSessions();
           }}
           onOpenSessionFolder={(id) => api.openSessionFolder(id).catch((e) => showToast(String(e)))}
           onExportSession={async (id) => {
@@ -633,6 +681,7 @@ export default function App() {
             sessionId={activeSession?.id ?? null}
             isEmptyState={isEmptyState}
             greeting={currentGreeting}
+            incognito={incognitoDraft}
             messages={activeSession?.messages || []}
             streamingMsg={turnSession === activeSession?.id ? streamingMsg : null}
             streamingActive={streamingActive && turnSession === activeSession?.id}
@@ -744,10 +793,10 @@ export default function App() {
             onUploadFiles={async (picked) => {
               let target = activeSession;
               if (!target) {
-                const created = await drafts.createSessionFromDraft();
+                const created = await drafts.createSessionFromDraft(incognitoDraft);
                 target = created.session;
                 setActiveSession(target);
-                api.listSessions().then((r) => setSessions(r.sessions));
+                refreshSessions();
               }
               const res = await api.uploadFiles(target.id, picked);
               setSessionFiles(res.files);
@@ -764,6 +813,8 @@ export default function App() {
               });
               showToast(`Attached ${res.uploaded.length} file(s)`);
             }}
+            incognito={activeSession ? Boolean(activeSession.incognito) : incognitoDraft}
+            onLeaveIncognito={isEmptyState ? () => enterEmptyState() : undefined}
             onSend={handleSend}
             onStop={handleCancelRun}
             queued={chat.queued}

@@ -420,6 +420,8 @@ export interface SessionDetail {
   /** Rules file the linked folder adds to the prompt, if any. */
   rules_file?: string | null;
   tasks?: TaskList;
+  /** Deleted when it closes or Orchid quits (05 §17). */
+  incognito?: boolean;
   memory_enabled: boolean;
   memory_snapshot: string | null;
   samplers: SamplersConfig;
@@ -498,6 +500,9 @@ export interface BootstrapPayload {
   flavor: FlavorData;
   engine: EngineStatus;
   sessions: SessionSummary[];
+  incognito_sessions?: SessionSummary[];
+  /** How Orchid shows this page: `window`, `app`, `browser` or `none`. */
+  ui_mode?: string;
   edition?: EditionInfo;
   fallback_samplers: SamplersConfig;
   providers: ProviderInfo[];

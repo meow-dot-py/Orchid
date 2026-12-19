@@ -94,6 +94,7 @@
     "subagent_max_rounds": 6,
     "subagent_timeout_s": 600,
     "queue_max_per_chat": 5,
+    "delete_wait_s": 10,
     "gguf_header_max_mb": 64,
     "gguf_max_entries": 100000
   },

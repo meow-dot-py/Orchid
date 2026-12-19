@@ -264,13 +264,14 @@ export const api = {
     req<{ ok: boolean; changed: string }>('/api/engine/fix', post({ action, model_id, session_id: session_id || undefined })),
   engineUnload: () => req<EngineStatus>('/api/engine/unload', post()),
 
-  listSessions: () => req<{ sessions: SessionSummary[] }>('/api/sessions'),
+  listSessions: () => req<{ sessions: SessionSummary[]; incognito?: SessionSummary[] }>('/api/sessions'),
   /** Create with every composer setting in one call (title omitted = provisional + auto-title). */
   createSession: async (payload: {
     title?: string;
     preset: string;
     model_id?: string;
     ctx: number;
+    incognito?: boolean;
     settings?: Partial<SessionDetail>;
   }) =>
     toPayload(
@@ -281,6 +282,7 @@ export const api = {
           preset: payload.preset,
           model_id: payload.model_id,
           ctx: payload.ctx,
+          incognito: payload.incognito || undefined,
           patch: payload.settings ? toPatch(payload.settings) : undefined,
         })
       )
@@ -297,7 +299,10 @@ export const api = {
     });
     return r.session;
   },
-  deleteSession: (id: string) => req<{ deleted: boolean }>(sid(id), { method: 'DELETE' }),
+  /** `files_in_use`: files of an incognito chat that go later (03 §3.2). */
+  deleteSession: (id: string) => req<{ deleted: boolean; files_in_use: number }>(sid(id), { method: 'DELETE' }),
+  /** An incognito chat becomes a normal one (05 §17). */
+  keepSession: async (id: string) => (await req<{ session: SessionMetaWire }>(`${sid(id)}/keep`, post())).session,
   truncateSession: async (id: string, keep_count: number) =>
     toPayload(await req<SessionPayloadWire>(`${sid(id)}/truncate`, post({ keep_count }))),
   rewindSession: async (id: string, message_id: string) =>

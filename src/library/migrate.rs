@@ -304,6 +304,7 @@ fn import_session(paths: &RuntimePaths, old_folder: &Path, slug: &str) -> Result
         permissions: convert_permissions(&chat["permissions"]),
         plan_mode: chat["plan_mode"].as_bool().unwrap_or(false),
         cloud_confirmed: false,
+        incognito: false,
         pinned: false,
         about_me: AboutMe {
             enabled: chat["memory_enabled"].as_bool().unwrap_or(false),

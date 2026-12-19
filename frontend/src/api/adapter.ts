@@ -77,6 +77,7 @@ export function toView(meta: SessionMetaWire, records: MessageRecordWire[]): Ses
     vision: meta.model.vision,
     plan_mode: meta.plan_mode,
     cloud_confirmed: meta.cloud_confirmed ?? false,
+    incognito: meta.incognito ?? false,
     workspace: meta.workspace ? { linked_folder: meta.workspace.linked_folder, access: meta.workspace.access } : undefined,
     memory_enabled: meta.about_me.enabled,
     memory_snapshot: meta.about_me.snapshot,

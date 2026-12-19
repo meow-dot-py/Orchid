@@ -54,6 +54,8 @@ pub struct RuntimePaths {
     /// The port llama-server actually got (0 = not started: config's). Shared
     /// by every clone, so requests follow the engine (decision 0030).
     pub llama_port_now: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    /// This process's incognito chats (03-storage §3.2), shared by every clone.
+    pub incognito: super::incognito::IncognitoRun,
 }
 
 const PORTABLE_FLAG: &str = "portable.flag";
@@ -105,6 +107,7 @@ impl RuntimePaths {
             sessions_root,
             owns_ephemeral_runtime,
             llama_port_now: Default::default(),
+            incognito: Default::default(),
         })
     }
 
@@ -128,6 +131,7 @@ impl RuntimePaths {
             runtime,
             owns_ephemeral_runtime: false,
             llama_port_now: Default::default(),
+            incognito: Default::default(),
         }
     }
 
@@ -201,6 +205,23 @@ impl RuntimePaths {
     pub fn scratch_tmp_dir(&self) -> PathBuf {
         self.runtime.join("tmp")
     }
+    /// Every run's incognito chats (03-storage §3.2).
+    pub fn incognito_root(&self) -> PathBuf {
+        self.runtime.join("incognito")
+    }
+    /// An open incognito chat of this run: its folder is named by its id.
+    pub fn incognito_chat_dir(&self, id: &str) -> Option<PathBuf> {
+        let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        self.incognito.dir().filter(|_| plain).map(|d| d.join(id)).filter(|d| d.is_dir())
+    }
+    /// Where a chat's commands and scripts put temporary files. It goes with
+    /// the chat (03-storage §3.3).
+    pub fn chat_tmp_dir(&self, id: &str) -> PathBuf {
+        match self.incognito_chat_dir(id) {
+            Some(d) => d.join("tmp"),
+            None => self.scratch_tmp_dir().join(id),
+        }
+    }
     pub fn webview2_dir(&self) -> PathBuf {
         self.runtime.join("webview2")
     }
@@ -256,10 +277,14 @@ impl RuntimePaths {
 
     /// Zero-trace environment for headless children (llama-server, Python, PowerShell).
     pub fn configure_tokio_headless(&self, cmd: &mut tokio::process::Command) {
-        let tmp = self.scratch_tmp_dir();
-        let _ = fs::create_dir_all(&tmp);
-        cmd.env("TEMP", &tmp)
-            .env("TMP", &tmp)
+        self.configure_tokio_headless_in(cmd, &self.scratch_tmp_dir());
+    }
+
+    /// The same, with `tmp` as the child's temporary folder.
+    pub fn configure_tokio_headless_in(&self, cmd: &mut tokio::process::Command, tmp: &Path) {
+        let _ = fs::create_dir_all(tmp);
+        cmd.env("TEMP", tmp)
+            .env("TMP", tmp)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONNOUSERSITE", "1");
         #[cfg(windows)]
@@ -485,6 +510,26 @@ pub fn remove_dir_all_force(path: &Path) -> io::Result<()> {
     }
     clear_readonly_recursive(path);
     fs::remove_dir_all(path)
+}
+
+/// Delete a folder (or file) as far as possible: something another program
+/// holds open doesn't keep the rest on disk. Links are removed, never
+/// followed. Returns how many files are left.
+pub fn purge_dir(path: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        clear_readonly_recursive(path);
+        // A link to a folder is removed as a folder on Windows.
+        return usize::from(fs::remove_file(path).is_err() && fs::remove_dir(path).is_err());
+    }
+    let mut left = 0;
+    if let Ok(rd) = fs::read_dir(path) {
+        for e in rd.flatten() {
+            left += purge_dir(&e.path());
+        }
+    }
+    let _ = fs::remove_dir(path);
+    left
 }
 
 fn clear_readonly_recursive(path: &Path) {

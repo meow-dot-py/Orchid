@@ -59,6 +59,8 @@ interface ChatStreamProps {
   sessionId: string | null;
   isEmptyState: boolean;
   greeting: string;
+  /** The chat about to start is incognito (05 §17). */
+  incognito?: boolean;
   messages: ChatMessage[];
   streamingMsg: ChatMessage | null;
   streamingActive: boolean;
@@ -488,6 +490,7 @@ export function ChatStream({
   sessionId,
   isEmptyState,
   greeting,
+  incognito = false,
   messages,
   streamingMsg,
   streamingActive,
@@ -572,6 +575,11 @@ export function ChatStream({
           <h1 className="w-full max-w-xl mx-auto text-center text-xl sm:text-2xl font-medium tracking-tight text-obsidian-text text-balance">
             {greeting}
           </h1>
+          {incognito && (
+            <p data-testid="incognito-note" className="mt-3 w-full max-w-md mx-auto text-xs leading-relaxed text-obsidian-muted text-balance">
+              Deleted from this PC when you close it or quit Orchid. Not in search, no recap. A cloud provider still receives what you send.
+            </p>
+          )}
         </div>
       ) : (
         <div className="relative z-10 flex-1 min-h-0 flex flex-col">

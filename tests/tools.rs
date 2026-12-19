@@ -189,7 +189,7 @@ async fn test_python_and_shell_sandbox() {
     assert!(py_res["output"].as_str().unwrap().contains("42"));
     assert_eq!(py_res["artifacts_changed"], true);
     // Temp script must never remain inside work_dir/tmp
-    let leftovers: Vec<_> = std::fs::read_dir(paths.scratch_tmp_dir())
+    let leftovers: Vec<_> = std::fs::read_dir(paths.chat_tmp_dir(&sid))
         .unwrap()
         .flatten()
         .collect();

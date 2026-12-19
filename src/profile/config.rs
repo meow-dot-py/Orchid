@@ -184,6 +184,9 @@ pub struct Limits {
     pub subagent_timeout_s: u64,
     /// Messages that can wait in one chat's queue (spec 07-ui §7).
     pub queue_max_per_chat: usize,
+    /// How long deleting a chat waits for its running turn to end
+    /// (03-storage §3.3).
+    pub delete_wait_s: u64,
     /// Reading model file headers (04-inference §3.2): a header past this
     /// size, or more keys and tensors than this, is treated as damaged.
     pub gguf_header_max_mb: u64,

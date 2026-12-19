@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
 import { withFileRetry } from '../ui/retry';
-import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo, SessionSummary } from '../api/types';
+import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
 import { confirmDialog } from '../ui/dialog';
@@ -17,7 +17,7 @@ interface Deps {
   createSessionFromDraft: () => Promise<SessionPayload>;
   /** Id of the session currently on screen. */
   visibleSession: MutableRefObject<string | undefined>;
-  setSessions: Setter<SessionSummary[]>;
+  refreshSessions: () => void;
   setSessionFiles: Setter<SessionFileInfo[]>;
   setSummaryText: Setter<string>;
   showToast: (msg: string) => void;
@@ -65,7 +65,7 @@ export function useChatTurn({
   setMentions,
   createSessionFromDraft,
   visibleSession,
-  setSessions,
+  refreshSessions,
   setSessionFiles,
   setSummaryText,
   showToast,
@@ -85,10 +85,6 @@ export function useChatTurn({
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
   /** What the last turn start sent, for Retry after a failed load. */
   const lastSent = useRef<{ sessionId: string; text: string; mentions: string[]; mode?: TurnMode } | null>(null);
-
-  const refreshSessions = useCallback(() => {
-    api.listSessions().then((r) => setSessions(r.sessions)).catch(() => {});
-  }, [setSessions]);
 
   /** Feed every bus event here; non-turn events are ignored. */
   const onEvent = useCallback(
@@ -256,6 +252,13 @@ export function useChatTurn({
     if (!cur) return;
     interrupts.current[cur.sessionId] = { id: `i_${Date.now()}`, text, mentions: ments };
     if (cur.turnId) api.cancelTurn(cur.turnId).catch(() => {});
+  };
+
+  /** A deleted chat sends nothing more. */
+  const dropQueue = (sid: string) => {
+    delete interrupts.current[sid];
+    queuesRef.current = { ...queuesRef.current, [sid]: [] };
+    setQueues((prev) => ({ ...prev, [sid]: [] }));
   };
 
   /** Remove a queued message and return it (to edit it in the composer). */
@@ -461,6 +464,7 @@ export function useChatTurn({
     enqueue,
     interrupt,
     takeQueued,
+    dropQueue,
     sendQueuedNow,
   };
 }

@@ -76,6 +76,9 @@ export function ArtifactsDrawer({
     return () => window.removeEventListener('keydown', onKey);
   }, [maximized, onToggleMaximize]);
   const [tab, setTab] = useState<'files' | 'changes' | 'tasks' | 'memory'>('files');
+  useEffect(() => {
+    if (session?.incognito) setTab((t) => (t === 'memory' ? 'files' : t));
+  }, [session?.incognito]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState('');
   const fileKey = JSON.stringify([session?.id, selectedFile]);
@@ -94,12 +97,16 @@ export function ArtifactsDrawer({
   const [renamingFile, setRenamingFile] = useState<string | null>(null);
   const refreshFiles = (sid: string) => api.listFiles(sid).then((r) => onFilesUpdated(r.files)).catch(() => {});
   const trashFile = async (sid: string, name: string) => {
-    if (!(await confirmDialog({ title: `Move files/${name} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin', danger: true }))) return;
+    // What an incognito chat made is deleted for good (05 §17).
+    const ask = session?.incognito
+      ? { title: `Delete files/${name}?`, body: "This chat is incognito: it doesn't go to the Recycle Bin.", confirmLabel: 'Delete' }
+      : { title: `Move files/${name} to the Recycle Bin?`, body: 'You can restore it from the Recycle Bin.', confirmLabel: 'Move to Recycle Bin' };
+    if (!(await confirmDialog({ ...ask, danger: true }))) return;
     try {
       await withFileRetry(() => api.trashInTree(sid, 'files', name));
       if (selectedFile === name) setSelectedFile(null);
       await refreshFiles(sid);
-      onToast(`Moved ${name} to the Recycle Bin`);
+      onToast(session?.incognito ? `Deleted ${name}` : `Moved ${name} to the Recycle Bin`);
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     }
@@ -268,7 +275,9 @@ export function ArtifactsDrawer({
               ['tasks', 'Tasks'],
               ['memory', 'Recap'],
             ] as const
-          ).map(([id, label]) => (
+          )
+            .filter(([id]) => !(id === 'memory' && session?.incognito))
+            .map(([id, label]) => (
             <button
               key={id}
               type="button"
@@ -417,7 +426,7 @@ export function ArtifactsDrawer({
                     { label: 'Open with Windows', onSelect: () => void api.openFileInWindows(session.id, fileMenu.name).catch(() => {}) },
                     { label: 'Copy path', onSelect: () => void navigator.clipboard.writeText(`files/${fileMenu.name}`) },
                     { label: 'Rename', onSelect: () => setRenamingFile(fileMenu.name) },
-                    { label: 'Move to Recycle Bin…', onSelect: () => void trashFile(session.id, fileMenu.name), danger: true },
+                    { label: session.incognito ? 'Delete…' : 'Move to Recycle Bin…', onSelect: () => void trashFile(session.id, fileMenu.name), danger: true },
                   ]}
                 />
               )}

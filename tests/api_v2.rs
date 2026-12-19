@@ -799,7 +799,7 @@ async fn test_checkpoints_undo_and_rewind_are_byte_identical() {
     let t2 = h.send(&sid, "run it", json!([])).await;
     let fin2 = h.finished(&t2).await;
     let changes = fin2["data"]["changes"].as_array().unwrap().clone();
-    assert!(changes.contains(&json!({ "root": "files", "path": "b.bin", "status": "modified" })), "{changes:?}");
+    assert!(changes.contains(&json!({ "root": "files", "path": "b.bin", "status": "modified" })), "{changes:?} {}", fin2["data"]["message"]["rounds"]);
     assert!(changes.contains(&json!({ "root": "files", "path": "c.txt", "status": "added" })), "{changes:?}");
     assert_eq!(std::fs::read(files_dir().join("b.bin")).unwrap(), vec![1, 2, 3]);
 
@@ -2828,4 +2828,373 @@ async fn test_gemini_tool_calls_keep_their_signature() {
     h.finished(&t).await;
     set_model("gem").await;
     continues(sid.clone()).await;
+}
+
+// ---- Phase 8.3: incognito chats, deleted means deleted (decision 0047) ----------
+
+const CANARY: &str = "zq7canary";
+
+/// Every file under `root` that has the canary in its name or its content
+/// (UTF-8 or UTF-16), relative to `root`.
+fn canary_hits(root: &std::path::Path) -> Vec<String> {
+    let utf16: Vec<u8> = CANARY.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut hits = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let named = e.file_name().to_string_lossy().contains(CANARY);
+            if p.is_dir() {
+                todo.push(p);
+                if named {
+                    hits.push(rel);
+                }
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap_or_default();
+            let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
+            if named || has(CANARY.as_bytes()) || has(&utf16) {
+                hits.push(rel);
+            }
+        }
+    }
+    hits.sort();
+    hits
+}
+
+async fn new_chat(h: &H, incognito: bool) -> String {
+    let all_auto = json!({ "files_write": "auto", "shell": "auto", "run_python": "auto", "agents": "auto" });
+    let r = h.post("/sessions", json!({ "incognito": incognito, "patch": { "permissions": all_auto } })).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["session"]["incognito"] == true, incognito);
+    v["session"]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn test_a_closed_chat_leaves_nothing_on_disk() {
+    for incognito in [true, false] {
+        let h = H::new().await;
+        let sid = new_chat(&h, incognito).await;
+        let temp_file = if cfg!(windows) {
+            format!("Set-Content \"$env:TEMP\\{CANARY}.tmp\" {CANARY}")
+        } else {
+            format!("echo {CANARY} > \"$TMP/{CANARY}.tmp\"")
+        };
+        // The script deletes nothing: its own copy must go with the chat.
+        let py = format!("import os,shutil,sys\nshutil.copy(sys.argv[0], os.path.join(os.environ['TEMP'], 'left.py'))\nprint('{CANARY}')");
+        h.mock.script.lock().unwrap().extend([
+            Script::ToolCalls(vec![
+                ("write_file", json!({ "path": format!("{CANARY}.txt"), "content": CANARY })),
+                ("run_command", json!({ "command": temp_file })),
+                ("run_python", json!({ "code": py })),
+                ("delegate", json!({ "task": CANARY, "model_id": "m" })),
+            ]),
+            Script::Text("The word is zq7canary."),
+        ]);
+        let t = h.send(&sid, &format!("Remember {CANARY}"), json!([])).await;
+        let fin = h.finished(&t).await;
+        let calls = fin["data"]["message"]["rounds"][0]["tool_calls"].as_array().unwrap().clone();
+        assert!(calls.iter().all(|c| c["status"] == "done"), "{calls:?}");
+        h.wait("auto title", |e| e["type"] == "session.updated" && e["session_id"] == sid.as_str() && e["data"]["session"]["title_is_provisional"] == false).await;
+        h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": format!("About {CANARY}") })).send().await.unwrap();
+
+        // Searching writes the index; an incognito chat isn't in it.
+        let found = h.get(&format!("/sessions?query={CANARY}")).await;
+        assert_eq!(found["sessions"].as_array().unwrap().len(), usize::from(!incognito));
+
+        let open = canary_hits(&h.paths.home);
+        let under = |p: &str| open.iter().filter(|f| f.starts_with(p)).count();
+        if incognito {
+            assert_eq!(under("runtime/incognito/"), open.len(), "only in its own folder: {open:?}");
+        } else {
+            assert!(under("Sessions/") > 0 && under("runtime/index/") == 1 && under("runtime/tmp/") > 0, "{open:?}");
+        }
+        for part in ["messages.jsonl", "session.json", &format!("files/{CANARY}.txt"), "/agents/", &format!("{CANARY}.tmp"), "left.py"] {
+            assert!(open.iter().any(|f| f.contains(part)), "the check sees {part}: {open:?}");
+        }
+
+        let r: Value = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r, json!({ "deleted": true, "files_in_use": 0 }));
+        assert_eq!(canary_hits(&h.paths.home), Vec::<String>::new(), "incognito: {incognito}");
+        // Nor can a client that reconnects replay it.
+        let mut replay = h.c.get(h.url("/events?since=1")).send().await.unwrap().bytes_stream();
+        let mut seen = Vec::new();
+        while let Ok(Some(Ok(b))) = tokio::time::timeout(Duration::from_millis(300), replay.next()).await {
+            seen.extend_from_slice(&b);
+        }
+        assert!(!String::from_utf8_lossy(&seen).contains(CANARY));
+        h.paths.incognito.close(3);
+        assert!(h.paths.incognito.dir().is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_incognito_chats_are_in_no_list() {
+    let h = H::new().await;
+    let normal = new_chat(&h, false).await;
+    let sid = new_chat(&h, true).await;
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    assert!(folder.starts_with(h.paths.incognito_root()) && folder.ends_with(&sid));
+    h.mock.script.lock().unwrap().extend([Script::Text("zebracorn one"), Script::Text("zebracorn two")]);
+    for id in [&sid, &normal] {
+        let t = h.send(id, "hello", json!([])).await;
+        h.finished(&t).await;
+        h.wait("auto title", |e| e["type"] == "session.updated" && e["session_id"] == id.as_str() && e["data"]["session"]["title_is_provisional"] == false).await;
+    }
+    std::fs::write(folder.join("recap.md"), "secret recap").unwrap();
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    let list = h.get("/sessions").await;
+    assert_eq!((ids(&list["sessions"]), ids(&list["incognito"])), (vec![normal.clone()], vec![sid.clone()]));
+    let boot = h.get("/bootstrap").await;
+    assert_eq!((ids(&boot["sessions"]), ids(&boot["incognito_sessions"])), (vec![normal.clone()], vec![sid.clone()]));
+    assert_eq!(boot["damaged_sessions"], json!([]));
+    assert_eq!(ids(&h.get("/sessions?query=zebracorn").await["sessions"]), vec![normal.clone()]);
+
+    // The model, in another chat, can't reach it: not by list, not by id.
+    let listed = orchid::tools::recaps::run_list_recaps(&h.paths, &normal);
+    assert!(!listed.to_string().contains(&sid) && !listed.to_string().contains("secret"));
+    assert!(orchid::tools::recaps::run_read_recap(&h.paths, &sid).unwrap_err().contains("not found"));
+    let t = h.send(&normal, "look", json!([format!("recap:{sid}")])).await;
+    h.finished(&t).await;
+    assert!(!h.mock.seen.lock().unwrap().iter().any(|b| b.to_string().contains("secret recap")));
+
+    // No recap, no export.
+    for (method, path) in [("PUT", "recap"), ("POST", "recap/refresh"), ("POST", "export")] {
+        let r = h.c.request(method.parse().unwrap(), h.url(&format!("/sessions/{sid}/{path}"))).json(&json!({ "content": "x" })).send().await.unwrap();
+        assert_eq!(r.status(), 409, "{path}");
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "incognito");
+    }
+
+    // Its title changed twice (auto-title, now this): the folder didn't.
+    let p: Value = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": "Renamed", "incognito": false })).send().await.unwrap().json().await.unwrap();
+    assert_eq!((p["session"]["title"].as_str(), p["session"]["incognito"].as_bool()), (Some("Renamed"), Some(true)));
+    assert_eq!(orchid::library::locate(&h.paths, &sid).unwrap(), folder);
+
+    // A normal chat can't be made incognito, not even in its file.
+    let nf = orchid::library::locate(&h.paths, &normal).unwrap().join("session.json");
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&nf).unwrap()).unwrap();
+    doc["incognito"] = json!(true);
+    std::fs::write(&nf, doc.to_string()).unwrap();
+    assert!(h.get(&format!("/sessions/{normal}")).await["session"].get("incognito").is_none());
+
+    // A fork is incognito too.
+    let msg = h.get(&format!("/sessions/{sid}")).await["messages"][1]["id"].clone();
+    let f: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": msg })).await.json().await.unwrap();
+    assert_eq!(f["session"]["incognito"], true);
+    assert_eq!(h.get("/sessions").await["incognito"].as_array().unwrap().len(), 2);
+
+    // An id from a URL can't walk out of the folder.
+    for bad in ["..", "..%5C..%5CSessions", "%2E%2E%2F%2E%2E", "a.b"] {
+        assert_eq!(h.c.get(h.url(&format!("/sessions/{bad}"))).send().await.unwrap().status(), 404, "{bad}");
+    }
+    // What the window does when Windows shuts down.
+    h.paths.incognito.close(3);
+    assert!(!folder.exists() && h.get("/sessions").await["incognito"] == json!([]));
+}
+
+#[tokio::test]
+async fn test_keep_an_incognito_chat() {
+    let h = H::new().await;
+    let sid = new_chat(&h, true).await;
+    let old = orchid::library::locate(&h.paths, &sid).unwrap();
+    h.mock.script.lock().unwrap().extend([
+        Script::ToolCalls(vec![
+            ("write_file", json!({ "path": "doc.txt", "content": "v1" })),
+            ("update_tasks", json!({ "items": [{ "id": "t1", "text": "Ship", "status": "done" }] })),
+            ("delegate", json!({ "task": "narwhal", "model_id": "m" })),
+            ("run_command", json!({ "command": "echo hi" })),
+        ]),
+        Script::Text("zebracorn"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    h.wait("auto title", |e| e["type"] == "session.updated" && e["session_id"] == sid.as_str()).await;
+    assert!(old.join("tmp").is_dir());
+    let before = h.get(&format!("/sessions/{sid}")).await;
+
+    // While a turn runs: refused, nothing moves.
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let t2 = h.send(&sid, "wait", json!([])).await;
+    let r = h.post(&format!("/sessions/{sid}/keep"), json!({})).await;
+    assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"]["code"].as_str()), (409, Some("turn_active")));
+    h.post(&format!("/turns/{t2}/cancel"), json!({})).await;
+    h.finished(&t2).await;
+
+    // A copy that can't be made leaves the chat as it was.
+    let sessions = h.paths.sessions_dir();
+    let staging = sessions.join(format!(".keeping-{sid}"));
+    std::fs::remove_dir_all(&sessions).unwrap();
+    std::fs::write(&sessions, "in the way").unwrap();
+    assert_eq!(h.post(&format!("/sessions/{sid}/keep"), json!({})).await.status(), 500);
+    assert_eq!(h.get(&format!("/sessions/{sid}")).await["session"]["incognito"], true);
+    std::fs::remove_file(&sessions).unwrap();
+
+    // A half-made copy is no chat: not listed, not damaged, gone at the next start.
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::copy(old.join("session.json"), staging.join("session.json")).unwrap();
+    let boot = h.get("/bootstrap").await;
+    assert_eq!((&boot["sessions"], &boot["damaged_sessions"]), (&json!([]), &json!([])));
+    assert_eq!(h.get("/sessions?query=zebracorn").await["sessions"], json!([]));
+    orchid::library::drop_unfinished_keeps(&h.paths);
+    assert!(!staging.exists());
+
+    // Uploads during the copy wait for it and land in the kept chat.
+    let up = |n: usize| {
+        let form = multipart::Form::new().part("files", multipart::Part::bytes(b"up".to_vec()).file_name(format!("up{n}.txt")));
+        h.c.post(h.url(&format!("/sessions/{sid}/files"))).multipart(form).send()
+    };
+    let keep_path = format!("/sessions/{sid}/keep");
+    let keep = h.post(&keep_path, json!({}));
+    let (kept, a, b, c) = tokio::join!(keep, up(1), up(2), up(3));
+    assert!([a, b, c].into_iter().all(|r| r.unwrap().status() == 200));
+    assert_eq!(kept.status(), 200);
+    let kept: Value = kept.json().await.unwrap();
+    assert!(kept["session"].get("incognito").is_none());
+
+    let new = orchid::library::locate(&h.paths, &sid).unwrap();
+    assert!(new.starts_with(&sessions) && !old.exists() && !staging.exists() && !new.join("tmp").exists());
+    assert!(new.file_name().unwrap().to_string_lossy().contains("Mock Summary"), "{new:?}");
+    let after = h.get(&format!("/sessions/{sid}")).await;
+    assert!(after["messages"].as_array().unwrap().len() > before["messages"].as_array().unwrap().len());
+    assert_eq!(after["messages"][1], before["messages"][1]);
+    assert_eq!(after["tasks"], before["tasks"]);
+    for n in 1..=3 {
+        assert!(new.join("files").join(format!("up{n}.txt")).exists(), "up{n}");
+    }
+    let agent = after["messages"][1]["rounds"][0]["tool_calls"][2]["agent_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/sessions/{sid}/agents/{agent}")).await["header"]["task"], "narwhal");
+    let list = h.get("/sessions").await;
+    assert_eq!((list["sessions"].as_array().unwrap().len(), &list["incognito"]), (1, &json!([])));
+    assert_eq!(h.get("/sessions?query=zebracorn").await["sessions"][0]["id"], sid.as_str());
+    // Undo still works: its checkpoints came along.
+    assert_eq!(h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await.status(), 200);
+    assert!(!new.join("files").join("doc.txt").exists());
+    // It is a normal chat now.
+    assert_eq!(h.post(&format!("/sessions/{sid}/keep"), json!({})).await.status(), 400);
+    assert_eq!(h.post(&format!("/sessions/{sid}/export"), json!({})).await.status(), 200);
+    h.paths.incognito.close(3);
+    assert!(new.exists());
+}
+
+#[tokio::test]
+async fn test_deleting_mid_command_leaves_no_folder() {
+    // 10: the delete waits for the turn. 0: it doesn't, and the turn cleans up.
+    for (incognito, wait) in [(true, 10), (false, 10), (true, 0), (false, 0)] {
+        let h = H::new().await;
+        let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
+        cfg.limits.delete_wait_s = wait;
+        save_config(&h.paths, cfg).unwrap();
+        let sid = new_chat(&h, incognito).await;
+        let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+        for i in 0..300 {
+            std::fs::write(folder.join("files").join(format!("{i}.txt")), format!("{CANARY} {i}")).unwrap();
+        }
+        let cmd = if cfg!(windows) { "Set-Content new.txt zq7canary; Start-Sleep 20" } else { "echo zq7canary > new.txt; sleep 20" };
+        h.mock.script.lock().unwrap().push_back(Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) });
+        let t = h.send(&sid, "go", json!([])).await;
+        let new = folder.join("files").join("new.txt");
+        while !new.exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let started = Instant::now();
+        let r = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap();
+        // Without the wait a normal delete may find its files in use; asked again, it goes.
+        if r.status() != 200 {
+            assert!(!incognito && wait == 0, "{}", r.text().await.unwrap());
+            h.finished(&t).await;
+            let again = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status();
+            assert!(again == 200 || again == 404, "{again}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(9), "the command was stopped, not waited out");
+        h.finished(&t).await;
+        // The turn's own cleanup runs right after its last event.
+        let until = Instant::now() + Duration::from_secs(5);
+        while folder.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!folder.exists(), "incognito {incognito}, wait {wait}");
+        assert_eq!(canary_hits(&h.paths.home), Vec::<String>::new(), "incognito {incognito}, wait {wait}");
+    }
+}
+
+/// A file open in another program: the rest of the chat goes, and the answer
+/// says one is left. A normal chat stays whole enough to try again.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_closing_with_a_file_open_elsewhere() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = H::new().await;
+    let sid = new_chat(&h, true).await;
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    std::fs::write(folder.join("files").join("open.txt"), "x").unwrap();
+    std::fs::write(folder.join("files").join("other.txt"), "x").unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("files").join("open.txt")).unwrap();
+    let r: Value = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["files_in_use"], 1);
+    assert_eq!(h.get("/sessions").await["incognito"], json!([]));
+    assert!(!folder.join("files").join("other.txt").exists() && !folder.join("messages.jsonl").exists());
+    drop(held);
+    assert_eq!(h.paths.incognito.close(2), 0);
+    assert!(!folder.exists());
+
+    let sid = new_chat(&h, false).await;
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("session.json")).unwrap();
+    let r = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"]["code"].as_str()), (409, Some("file_in_use")));
+    drop(held);
+    assert_eq!(h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status(), 200);
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn test_no_api_answer_is_cached() {
+    let h = H::new().await;
+    let sid = new_chat(&h, false).await;
+    let files = orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    std::fs::write(files.join("a.png"), "x").unwrap();
+    for p in ["/bootstrap", "/sessions", &format!("/sessions/{sid}"), &format!("/sessions/{sid}/files/a.png?raw=true"), "/events", "/sessions/NOPE", "/no/such/route"] {
+        let r = h.c.get(h.url(p)).send().await.unwrap();
+        let all: Vec<_> = r.headers().get_all("cache-control").iter().map(|v| v.to_str().unwrap().to_string()).collect();
+        assert_eq!(all, ["no-store"], "{p}");
+    }
+    let page = h.c.get(&h.base).send().await.unwrap();
+    assert!(page.headers().get("cache-control").is_none(), "the app itself may be cached");
+}
+
+/// A new title renames the chat's folder. While a turn runs that has to wait:
+/// its tools and its checkpoint hold paths inside it (03 §3.1).
+#[tokio::test]
+async fn test_renaming_a_chat_mid_turn_waits_for_the_turn() {
+    let h = H::new().await;
+    let sid = new_chat(&h, false).await;
+    let folder = || orchid::library::locate(&h.paths, &sid).unwrap();
+    let before = folder();
+    // A linked folder, so the command's working folder doesn't hold the
+    // chat's open (Windows would refuse the rename by itself).
+    let linked = h.paths.home.join("proj");
+    std::fs::create_dir_all(&linked).unwrap();
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": { "linked_folder": linked, "access": "read_write" } })).send().await.unwrap();
+    let cmd = if cfg!(windows) { "Set-Content up.txt 1; Start-Sleep 2; Set-Content done.txt 1" } else { "echo 1 > up.txt; sleep 2; echo 1 > done.txt" };
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "run_command", args: json!({ "command": cmd }) }, Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    while !linked.join("up.txt").exists() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let r: Value = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": "My own name" })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["session"]["title"], "My own name");
+    assert_eq!(folder(), before, "not while the turn runs");
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["changes"].as_array().unwrap().len(), 2, "its undo is complete: {}", fin["data"]["changes"]);
+    let until = Instant::now() + Duration::from_secs(10);
+    while folder() == before && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(folder().file_name().unwrap().to_string_lossy().ends_with("My own name"), "{:?}", folder());
+    assert_eq!(h.get(&format!("/sessions/{sid}")).await["session"]["title"], "My own name", "no automatic title over it");
+    assert!(!before.exists());
 }

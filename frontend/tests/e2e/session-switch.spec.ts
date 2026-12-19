@@ -1011,3 +1011,117 @@ test('downloads: a model from the hub, an engine build, offline', async ({ page,
     await request.put('/api/config', { data: { offline: false } });
   }
 });
+
+test('incognito: opens three ways, shows in no search, and closing deletes it', async ({ page, request }) => {
+  // As in a tab of the user's own browser, where a normal chat names the page.
+  await page.route('**/api/bootstrap', async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), ui_mode: 'browser' } });
+  });
+  const listed = async () => (await (await request.get('/api/sessions')).json()) as { sessions: { id: string }[]; incognito: { id: string }[] };
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  const note = page.getByTestId('incognito-note');
+  const chip = page.getByTestId('incognito-chip');
+  const mask = page.getByLabel('New incognito chat');
+
+  // The button is a switch; Ctrl+Shift+N and the palette open one too.
+  await expect(composer).toBeEnabled();
+  await expect(note).toHaveCount(0);
+  await mask.click();
+  await expect(note).toContainText('Deleted from this PC when you close it');
+  await expect(chip).toBeVisible();
+  await mask.click();
+  await expect(chip).toHaveCount(0);
+  await page.keyboard.press('Control+Shift+N');
+  await expect(chip).toBeVisible();
+  await page.keyboard.press('Control+N');
+  await expect(chip).toHaveCount(0);
+  await page.keyboard.press('Control+K');
+  await page.keyboard.type('incognito');
+  await page.keyboard.press('Enter');
+  await expect(note).toBeVisible();
+
+  await composer.fill('quokkaword question');
+  await composer.press('Enter');
+  await expect(page.getByText('Answer to: quokkaword question')).toBeVisible({ timeout: 15_000 });
+  const row = page.getByTestId('incognito-row');
+  await expect(row).toHaveCount(1);
+  await expect(page.getByText('Incognito', { exact: true })).toBeVisible();
+  await expect(chip).toBeVisible();
+  const id = (await listed()).incognito[0].id;
+  expect((await listed()).sessions.some((s) => s.id === id)).toBe(false);
+
+  // Not in search or the palette, no Recap tab, and the page title keeps quiet.
+  await expect(row).toContainText('E2E Title', { timeout: 15_000 });
+  await request.patch(`/api/sessions/${id}`, { data: { title: 'Hidden walrus' } });
+  await expect(row).toContainText('Hidden walrus');
+  await expect(page).toHaveTitle('Orchid');
+  await page.getByPlaceholder('Search chats (Ctrl+F)').fill('quokkaword');
+  await expect(page.getByText('No chats match')).toBeVisible();
+  await page.getByPlaceholder('Search chats (Ctrl+F)').fill('');
+  await page.keyboard.press('Control+K');
+  await page.keyboard.type('walrus');
+  await expect(page.getByText('Hidden walrus')).toHaveCount(2); // the row and the top bar
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'Tasks', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Recap', exact: true })).toHaveCount(0);
+
+  // It stays open while another chat is on screen, then closes in two clicks,
+  // saying what can't be undone afterwards.
+  await page.keyboard.press('Control+N');
+  await expect(row).toHaveCount(1);
+  await page.route(`**/api/sessions/${id}/checkpoints`, (route) =>
+    route.fulfill({ json: { turns: [{ turn_id: 'T', at: '', files: [{ root: 'linked', path: 'a.txt', status: 'modified' }] }] } })
+  );
+  await row.hover();
+  await row.getByTitle('Close this chat').click();
+  await expect(page.getByText("can't be undone after this")).toBeVisible();
+  expect((await listed()).incognito).toHaveLength(1);
+  await row.getByTitle('Close and delete this chat').click();
+  await expect(row).toHaveCount(0);
+  expect((await request.get(`/api/sessions/${id}`)).status()).toBe(404);
+
+  // A normal chat in this tab does name it.
+  await composer.fill('plain question');
+  await composer.press('Enter');
+  await expect(page).toHaveTitle(/^Orchid — /, { timeout: 15_000 });
+  await expect(page.getByText('Answer to: plain question')).toBeVisible({ timeout: 15_000 });
+});
+
+test('incognito: closing mid-answer drops its queue, and Keep makes a normal chat', async ({ page, request }) => {
+  await page.goto('/');
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  const row = page.getByTestId('incognito-row');
+  await page.getByLabel('New incognito chat').click();
+  await composer.fill('closed early');
+  await composer.press('Enter');
+  const busy = page.getByPlaceholder('Enter to queue · Ctrl+Enter to interrupt and send');
+  await busy.fill('never sent');
+  await busy.press('Enter');
+  await expect(page.getByText('queued 1')).toBeVisible();
+  await row.hover();
+  await row.getByTitle('Close this chat').click();
+  await row.getByTitle('Close and delete this chat').click();
+  await expect(row).toHaveCount(0);
+  await expect(page.getByText('never sent')).toHaveCount(0);
+  // Orchid is free again, and the next chat is a normal one.
+  await expect(page.getByTestId('incognito-chip')).toHaveCount(0);
+
+  await page.getByLabel('New incognito chat').click();
+  await composer.fill('worth keeping');
+  await composer.press('Enter');
+  await expect(page.getByText('Answer to: worth keeping')).toBeVisible({ timeout: 15_000 });
+  await expect(row).toContainText('E2E Title', { timeout: 15_000 });
+  await row.click({ button: 'right' });
+  const menu = page.getByRole('menu');
+  await expect(menu.getByText('Pin to top')).toHaveCount(0);
+  await expect(menu.getByText('Export as Markdown')).toHaveCount(0);
+  await menu.getByText('Keep this chat').click();
+  await expect(page.getByText('Kept: this is a normal chat now')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await expect(page.getByTestId('incognito-chip')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Recap', exact: true })).toBeVisible();
+  const found = await (await request.get('/api/sessions?query=worth%20keeping')).json();
+  expect(found.sessions).toHaveLength(1);
+});

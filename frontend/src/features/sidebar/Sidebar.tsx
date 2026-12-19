@@ -1,6 +1,6 @@
 import { useDownloads } from '../../state/downloads';
 import { useEffect, useRef, useState } from 'react';
-import { Check, Cloud, FileDown, Link2, Loader2, Pencil, Pin, Plus, Search, Settings, Trash2, X } from 'lucide-react';
+import { Check, Cloud, FileDown, Link2, Loader2, Pencil, Pin, Plus, Save, Search, Settings, Trash2, VenetianMask, X } from 'lucide-react';
 import { api } from '../../api/client';
 import { Splitter, usePanelWidth } from '../../ui/Splitter';
 import type { SearchHit, SessionSummary } from '../../api/types';
@@ -9,6 +9,12 @@ interface SidebarProps {
   open: boolean;
   sessions: SessionSummary[];
   activeSessionId: string | null;
+  /** Open incognito chats (05 §17): their own group, in no search. */
+  incognitoSessions: SessionSummary[];
+  /** The welcome state is on, in incognito. */
+  incognitoDraft: boolean;
+  onToggleIncognito: () => void;
+  onKeepSession: (id: string) => void;
   onNewChat: () => void;
   onSelectSession: (id: string) => void;
   onRenameSession: (id: string, title: string) => void;
@@ -21,7 +27,7 @@ interface SidebarProps {
   onOpenSettings: () => void;
 }
 
-function groupSessions(sessions: SessionSummary[]) {
+function groupSessions(sessions: SessionSummary[], incognito: SessionSummary[]) {
   const now = Date.now();
   const dayMs = 86_400_000;
   const today: SessionSummary[] = [];
@@ -41,6 +47,7 @@ function groupSessions(sessions: SessionSummary[]) {
     else older.push(s);
   }
   return [
+    { label: 'Incognito', items: incognito },
     { label: 'Pinned', items: pinned },
     { label: 'Today', items: today },
     { label: 'Last 7 Days', items: week },
@@ -51,6 +58,10 @@ function groupSessions(sessions: SessionSummary[]) {
 export function Sidebar({
   open,
   sessions,
+  incognitoSessions,
+  incognitoDraft,
+  onToggleIncognito,
+  onKeepSession,
   activeSessionId,
   onNewChat,
   onSelectSession,
@@ -108,7 +119,22 @@ export function Sidebar({
   const [draftTitle, setDraftTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const groups = groupSessions(sessions);
+  const groups = groupSessions(sessions, incognitoSessions);
+  const isIncognito = (id: string) => incognitoSessions.some((s) => s.id === id);
+  // Closing an incognito chat also drops the undo of what it changed in the
+  // linked folder: said before the second click.
+  const [losesUndo, setLosesUndo] = useState<string | null>(null);
+  const askDelete = (id: string) => {
+    setConfirmDeleteId(id);
+    setLosesUndo(null);
+    if (!isIncognito(id)) return;
+    api
+      .getCheckpoints(id)
+      .then((r) => {
+        if (r.turns.some((t) => t.files.some((f) => f.root === 'linked' && !f.undone))) setLosesUndo(id);
+      })
+      .catch(() => {});
+  };
 
   return (
     <aside
@@ -119,10 +145,11 @@ export function Sidebar({
     >
       <Splitter side="right" width={panel.width} onResize={panel.setWidth} onReset={panel.reset} label="Resize sidebar" />
       <div className="p-2.5 border-b border-obsidian-border">
+        <div className="flex items-center gap-1.5">
         <button
           type="button"
           onClick={onNewChat}
-          className="w-full h-8 px-3 rounded-md bg-obsidian-elevated hover:bg-[#232834] border border-obsidian-border text-xs font-medium text-obsidian-text flex items-center justify-between transition"
+          className="flex-1 min-w-0 h-8 px-3 rounded-md bg-obsidian-elevated hover:bg-[#232834] border border-obsidian-border text-xs font-medium text-obsidian-text flex items-center justify-between transition"
         >
           <span className="flex items-center gap-2">
             <Plus className="w-3.5 h-3.5 text-orchid-blue" />
@@ -130,6 +157,21 @@ export function Sidebar({
           </span>
           <span className="font-mono text-[10px] text-obsidian-muted">Ctrl+N</span>
         </button>
+        <button
+          type="button"
+          onClick={onToggleIncognito}
+          aria-pressed={incognitoDraft}
+          aria-label="New incognito chat"
+          title={incognitoDraft ? 'Back to a normal chat' : 'New incognito chat (Ctrl+Shift+N): deleted when you close it'}
+          className={`h-8 w-8 shrink-0 rounded-md border flex items-center justify-center transition ${
+            incognitoDraft
+              ? 'bg-[#E6E8EE]/15 border-[#E6E8EE]/50 text-[#E6E8EE]'
+              : 'bg-obsidian-elevated hover:bg-[#232834] border-obsidian-border text-obsidian-muted hover:text-obsidian-text'
+          }`}
+        >
+          <VenetianMask className="w-3.5 h-3.5" />
+        </button>
+        </div>
         <div className="mt-2 flex items-center gap-1.5 h-7 px-2 rounded-md bg-obsidian-bg border border-obsidian-border focus-within:border-orchid-blue/60">
           <Search className="w-3 h-3 text-obsidian-muted shrink-0" />
           <input
@@ -137,6 +179,7 @@ export function Sidebar({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => e.key === 'Escape' && setQuery('')}
+            autoComplete="off"
             placeholder="Search chats (Ctrl+F)"
             className="flex-1 min-w-0 bg-transparent text-xs text-obsidian-text placeholder-obsidian-muted/70 focus:outline-none"
           />
@@ -195,6 +238,7 @@ export function Sidebar({
                     >
                       <input
                         autoFocus
+                        autoComplete="off"
                         value={draftTitle}
                         onChange={(e) => setDraftTitle(e.target.value)}
                         onKeyDown={(e) => {
@@ -228,9 +272,11 @@ export function Sidebar({
                   );
                 }
 
+                const incognito = isIncognito(s.id);
                 return (
+                  <div key={s.id}>
                   <div
-                    key={s.id}
+                    data-testid={incognito ? 'incognito-row' : undefined}
                     onClick={() => onSelectSession(s.id)}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -248,6 +294,7 @@ export function Sidebar({
                           <Loader2 className="w-3 h-3 shrink-0 text-orchid-amber animate-spin" />
                         </span>
                       )}
+                      {incognito && <VenetianMask className="w-3 h-3 shrink-0 text-[#E6E8EE]/80" />}
                       {s.pinned && <Pin className="w-3 h-3 shrink-0 text-obsidian-muted" />}
                       {s.linked && (
                         <span title="A folder is linked">
@@ -269,14 +316,14 @@ export function Sidebar({
                         <>
                           <button
                             type="button"
-                            title="Confirm delete folder"
+                            title={incognito ? 'Close and delete this chat' : 'Confirm delete folder'}
                             onClick={() => {
                               setConfirmDeleteId(null);
                               onDeleteSession(s.id);
                             }}
                             className="px-1.5 py-0.5 rounded bg-orchid-crimson/20 text-orchid-crimson font-mono text-[10px]"
                           >
-                            Delete
+                            {incognito ? 'Close' : 'Delete'}
                           </button>
                           <button
                             type="button"
@@ -299,25 +346,42 @@ export function Sidebar({
                           >
                             <Pencil className="w-3 h-3" />
                           </button>
+                          {incognito ? (
+                            <button
+                              type="button"
+                              title="Keep this chat: it becomes a normal one"
+                              onClick={() => onKeepSession(s.id)}
+                              className="p-0.5 text-obsidian-muted hover:text-obsidian-text"
+                            >
+                              <Save className="w-3 h-3" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Export as Markdown (into the session folder)"
+                              onClick={() => onExportSession(s.id)}
+                              className="p-0.5 text-obsidian-muted hover:text-obsidian-text"
+                            >
+                              <FileDown className="w-3 h-3" />
+                            </button>
+                          )}
                           <button
                             type="button"
-                            title="Export as Markdown (into the session folder)"
-                            onClick={() => onExportSession(s.id)}
-                            className="p-0.5 text-obsidian-muted hover:text-obsidian-text"
-                          >
-                            <FileDown className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title="Delete session"
-                            onClick={() => setConfirmDeleteId(s.id)}
+                            title={incognito ? 'Close this chat' : 'Delete session'}
+                            onClick={() => askDelete(s.id)}
                             className="p-0.5 text-obsidian-muted hover:text-orchid-crimson"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            {incognito ? <X className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
                           </button>
                         </>
                       )}
                     </div>
+                  </div>
+                  {isDeleting && losesUndo === s.id && (
+                    <div className="px-2.5 py-1 text-[10.5px] leading-snug text-orchid-amber">
+                      Its changes in the linked folder stay, and can't be undone after this.
+                    </div>
+                  )}
                   </div>
                 );
               })}
@@ -328,8 +392,9 @@ export function Sidebar({
       )}
 
       {menu && (() => {
-        const s = sessions.find((x) => x.id === menu.id);
+        const s = sessions.find((x) => x.id === menu.id) ?? incognitoSessions.find((x) => x.id === menu.id);
         if (!s) return null;
+        const incognito = isIncognito(s.id);
         const item = (label: string, act: () => void, danger = false) => (
           <button
             type="button"
@@ -349,10 +414,10 @@ export function Sidebar({
               setEditingId(s.id);
               setDraftTitle(s.title);
             })}
-            {item(s.pinned ? 'Unpin' : 'Pin to top', () => onPinSession(s.id, !s.pinned))}
-            {item('Export as Markdown', () => onExportSession(s.id))}
+            {!incognito && item(s.pinned ? 'Unpin' : 'Pin to top', () => onPinSession(s.id, !s.pinned))}
+            {incognito ? item('Keep this chat', () => onKeepSession(s.id)) : item('Export as Markdown', () => onExportSession(s.id))}
             {item('Open folder', () => onOpenSessionFolder(s.id))}
-            {item('Delete…', () => setConfirmDeleteId(s.id), true)}
+            {item(incognito ? 'Close…' : 'Delete…', () => askDelete(s.id), true)}
           </div>
         );
       })()}

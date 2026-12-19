@@ -1,6 +1,6 @@
 //! `list_recaps` / `read_recap`: other sessions' `recap.md` (spec 05 §9).
 
-use crate::library::{list_files, read_recap, list_sessions};
+use crate::library::{list_files, list_sessions, read_recap, read_shared_recap};
 use crate::platform::paths::RuntimePaths;
 use serde_json::{json, Value};
 
@@ -27,7 +27,7 @@ pub fn run_list_recaps(paths: &RuntimePaths, current_session: &str) -> Value {
 }
 
 pub fn run_read_recap(paths: &RuntimePaths, session_id: &str) -> Result<Value, String> {
-    let recap = read_recap(paths, session_id)?.trim().to_string();
+    let recap = read_shared_recap(paths, session_id)?.trim().to_string();
     let files = list_files(paths, session_id)?;
     let mut parts = vec![
         format!("# Recap: {session_id}"),

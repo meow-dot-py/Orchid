@@ -106,6 +106,11 @@ impl EventBus {
         Subscription { replay, reset, rx }
     }
 
+    /// Drop a deleted chat's events, so nobody can replay them.
+    pub fn forget(&self, session_id: &str) {
+        self.state.lock().unwrap().ring.retain(|e| e.session_id.as_deref() != Some(session_id));
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.state.lock().unwrap().next_seq - 1
     }

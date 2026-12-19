@@ -3,7 +3,7 @@
 use super::checkpoints;
 use super::sandbox::{files_dir_for, session_root};
 use super::schema::Fork;
-use super::{create_session, get_meta, read_messages, rewrite_messages, save_meta, MessageRecord, NewSession, SessionMeta, ToolStatus};
+use super::{create_session_in, get_meta, read_messages, rewrite_messages, save_meta, MessageRecord, NewSession, SessionMeta, ToolStatus};
 use crate::platform::paths::{write_text_atomic, RuntimePaths};
 use std::collections::HashSet;
 use std::fs;
@@ -42,7 +42,8 @@ pub fn fork_session(paths: &RuntimePaths, session_id: &str, message_id: &str) ->
         })
         .collect();
 
-    let mut meta = create_session(
+    // An incognito chat's fork is incognito too (05-agent §17).
+    let mut meta = create_session_in(
         paths,
         NewSession {
             title: Some(&format!("{} (fork)", src.title)),
@@ -50,6 +51,7 @@ pub fn fork_session(paths: &RuntimePaths, session_id: &str, message_id: &str) ->
             model_id: Some(&src.model.model_id),
             ctx: Some(src.model.ctx),
         },
+        src.incognito,
     )?;
     meta.model = src.model.clone();
     meta.generation = src.generation.clone();

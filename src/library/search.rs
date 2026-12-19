@@ -76,7 +76,18 @@ fn load(paths: &RuntimePaths, s: &SessionSummary) -> Vec<Doc> {
     let docs = build(paths, &s.id);
     let _ = fs::create_dir_all(paths.index_dir());
     let _ = write_json_atomic(&file, &Index { stamp: st, docs: docs.clone() });
+    // Deleted while it was being read: its text must not stay here.
+    if super::locate(paths, &s.id).is_err() {
+        forget(paths, &s.id);
+    }
     docs
+}
+
+/// Delete a chat's cached text (03-storage §3.3).
+pub fn forget(paths: &RuntimePaths, id: &str) {
+    if super::ids::is_valid_id(id) {
+        let _ = fs::remove_file(paths.index_dir().join(format!("{id}.json")));
+    }
 }
 
 /// A short excerpt around the first hit.
@@ -128,4 +139,28 @@ pub fn search(paths: &RuntimePaths, query: &str, limit: usize) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{create_session, delete_session, NewSession};
+
+    /// A search that had listed the chat before it was deleted.
+    #[test]
+    fn a_search_that_overlaps_a_delete_leaves_no_index() {
+        let t = tempfile::TempDir::new().unwrap();
+        let paths = RuntimePaths::for_test(t.path(), false);
+        paths.ensure_dirs().unwrap();
+        crate::profile::presets::ensure_defaults_seeded(&paths).unwrap();
+        let id = create_session(&paths, NewSession { title: Some("s"), preset: "general", model_id: None, ctx: None }).unwrap().id;
+        let listed = list_sessions(&paths).remove(0);
+        let file = paths.index_dir().join(format!("{id}.json"));
+        load(&paths, &listed);
+        assert!(file.exists());
+        delete_session(&paths, &id).unwrap();
+        assert!(!file.exists());
+        load(&paths, &listed);
+        assert!(!file.exists());
+    }
 }

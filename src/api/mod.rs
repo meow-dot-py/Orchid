@@ -165,6 +165,17 @@ pub(crate) struct TextBodyReq {
     content: String,
 }
 
+/// No browser keeps an API answer on disk: a deleted chat would still be in
+/// its cache (spec 03 §3.3).
+async fn never_cached(req: axum::extract::Request, next: middleware::Next) -> axum::response::Response {
+    let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    if api {
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/bootstrap", get(bootstrap_ep))
@@ -193,6 +204,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/:id/tree/rename", post(file_routes::tree_rename_ep))
         .route("/sessions/:id/tree/trash", post(file_routes::tree_trash_ep))
         .route("/sessions/:id/tasks", get(session_routes::get_tasks_ep).put(session_routes::put_tasks_ep))
+        .route("/sessions/:id/keep", post(session_routes::keep_ep))
         .route("/sessions/:id/fork", post(session_routes::fork_ep))
         .route("/sessions/:id/agents/:agent_id", get(session_routes::agent_transcript_ep))
         .route("/sessions/:id/export", post(session_routes::export_ep))
@@ -275,6 +287,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api_router)
         .fallback(serve_spa)
+        .layer(middleware::from_fn(never_cached))
         .layer(cors)
         .with_state(state)
 }

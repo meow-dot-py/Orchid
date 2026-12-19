@@ -11,7 +11,7 @@ use super::schema::{
 use super::utc_now_iso;
 use crate::inference::Effort;
 use crate::platform::paths::{
-    read_json_file, remove_dir_all_force, to_slash_string, write_json_atomic, write_text_atomic,
+    purge_dir, read_json_file, remove_dir_all_force, to_slash_string, write_json_atomic, write_text_atomic,
     RuntimePaths,
 };
 use crate::profile::config::load_config;
@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 pub const SESSION_FILE: &str = "session.json";
 pub const RECAP_FILE: &str = "recap.md";
 /// Fallback folder title when a title sanitizes to nothing.
-const UNTITLED: &str = "Session";
+pub(super) const UNTITLED: &str = "Session";
 
 fn not_found(id: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("Session not found: {id}"))
@@ -41,7 +41,15 @@ fn index() -> &'static Mutex<Index> {
     INDEX.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Every readable session folder with its metadata.
+/// A chat being kept, until its copy is complete (03-storage §3.2).
+pub(super) const KEEPING: &str = ".keeping-";
+
+fn is_staging(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(KEEPING))
+}
+
+/// Every readable session folder with its metadata. Incognito chats are
+/// elsewhere (03-storage §3.2), so nothing built on this can show them.
 pub fn scan(paths: &RuntimePaths) -> Vec<(PathBuf, SessionMeta)> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(paths.sessions_dir()) else {
@@ -49,7 +57,7 @@ pub fn scan(paths: &RuntimePaths) -> Vec<(PathBuf, SessionMeta)> {
     };
     for entry in rd.flatten() {
         let folder = entry.path();
-        if !folder.is_dir() {
+        if !folder.is_dir() || is_staging(&folder) {
             continue;
         }
         if let Ok(meta) = read_meta(&folder.join(SESSION_FILE)) {
@@ -68,12 +76,16 @@ pub fn damaged_folders(paths: &RuntimePaths) -> Vec<PathBuf> {
     };
     rd.flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && read_meta(&p.join(SESSION_FILE)).is_err())
+        .filter(|p| p.is_dir() && !is_staging(p) && read_meta(&p.join(SESSION_FILE)).is_err())
         .collect()
 }
 
 /// Folder of session `id`; rescans when the cache is cold or stale.
+/// The one lookup that also finds this run's incognito chats.
 pub fn locate(paths: &RuntimePaths, id: &str) -> io::Result<PathBuf> {
+    if let Some(dir) = paths.incognito_chat_dir(id).filter(|d| d.join(SESSION_FILE).is_file()) {
+        return Ok(dir);
+    }
     let root = paths.sessions_dir();
     let cached = index()
         .lock()
@@ -92,7 +104,7 @@ pub fn locate(paths: &RuntimePaths, id: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| not_found(id))
 }
 
-fn remember(paths: &RuntimePaths, id: &str, folder: &Path) {
+pub(super) fn remember(paths: &RuntimePaths, id: &str, folder: &Path) {
     index()
         .lock()
         .unwrap()
@@ -128,6 +140,12 @@ fn provider_of(paths: &RuntimePaths, model_id: &str) -> String {
 }
 
 pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<SessionMeta, String> {
+    create_session_in(paths, req, false)
+}
+
+/// `incognito`: in this run's Runtime folder, deleted when the chat closes
+/// (05-agent §17). It never falls back to a saved chat.
+pub fn create_session_in(paths: &RuntimePaths, req: NewSession<'_>, incognito: bool) -> Result<SessionMeta, String> {
     let cfg = load_config(paths).map_err(|e| format!("Config error: {e}"))?;
     let preset = load_preset(paths, req.preset)?;
 
@@ -149,15 +167,19 @@ pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<Sessi
     };
 
     let now = utc_now_iso();
-    let sessions_dir = paths.sessions_dir();
-    fs::create_dir_all(&sessions_dir).map_err(|e| format!("Failed creating Sessions/: {e}"))?;
-    let folder_name = unique_folder_name(&sessions_dir, &folder_base_name(&now, &title, UNTITLED));
-    let folder = sessions_dir.join(folder_name);
+    let id = new_ulid();
+    let folder = if incognito {
+        paths.incognito.open(&paths.incognito_root()).map_err(|e| format!("Can't open an incognito chat: {e}"))?.join(&id)
+    } else {
+        let sessions_dir = paths.sessions_dir();
+        fs::create_dir_all(&sessions_dir).map_err(|e| format!("Failed creating Sessions/: {e}"))?;
+        sessions_dir.join(unique_folder_name(&sessions_dir, &folder_base_name(&now, &title, UNTITLED)))
+    };
     fs::create_dir_all(folder.join("files")).map_err(|e| format!("Failed creating session folder: {e}"))?;
 
     let mut meta = SessionMeta {
         schema: SESSION_SCHEMA,
-        id: new_ulid(),
+        id,
         title,
         created_at: now.clone(),
         updated_at: now,
@@ -185,6 +207,7 @@ pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<Sessi
         fork: None,
         usage: Usage::default(),
         title_is_provisional: provisional,
+        incognito,
         extra: Map::new(),
     };
     meta.model.provider = provider_of(paths, &meta.model.model_id);
@@ -192,12 +215,17 @@ pub fn create_session(paths: &RuntimePaths, req: NewSession<'_>) -> Result<Sessi
         .map_err(|e| format!("Failed saving session.json: {e}"))?;
     write_text_atomic(&folder.join(MESSAGES_FILE), "").map_err(|e| e.to_string())?;
     write_text_atomic(&folder.join(RECAP_FILE), "").map_err(|e| e.to_string())?;
-    remember(paths, &meta.id, &folder);
+    if !incognito {
+        remember(paths, &meta.id, &folder);
+    }
     Ok(meta)
 }
 
 pub fn get_meta(paths: &RuntimePaths, id: &str) -> io::Result<SessionMeta> {
-    read_meta(&locate(paths, id)?.join(SESSION_FILE))
+    let folder = locate(paths, id)?;
+    let mut meta = read_meta(&folder.join(SESSION_FILE))?;
+    meta.incognito = paths.incognito.dir().is_some_and(|run| folder.starts_with(run));
+    Ok(meta)
 }
 
 /// Read a `session.json`, bringing older schemas up to date in memory (the
@@ -205,6 +233,7 @@ pub fn get_meta(paths: &RuntimePaths, id: &str) -> io::Result<SessionMeta> {
 /// choice, so it becomes "follow the model" (04-inference §2.4).
 pub(crate) fn read_meta(path: &Path) -> io::Result<SessionMeta> {
     let mut meta: SessionMeta = read_json_file(path)?;
+    meta.incognito = false;
     if meta.schema < 3 {
         if meta.model.vision == Some(false) {
             meta.model.vision = None;
@@ -236,6 +265,13 @@ const PATCHABLE: &[&str] = &[
 ];
 
 pub fn update_meta(paths: &RuntimePaths, id: &str, patch: &Value) -> io::Result<SessionMeta> {
+    update_meta_with(paths, id, patch, true)
+}
+
+/// `rename_now: false` while a turn of this chat runs: its tools and its
+/// checkpoint hold paths inside the folder, so a new title renames it when
+/// the turn ends (`finish_pending_rename`).
+pub fn update_meta_with(paths: &RuntimePaths, id: &str, patch: &Value, rename_now: bool) -> io::Result<SessionMeta> {
     let current = get_meta(paths, id)?;
     let Some(obj) = patch.as_object() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Patch body must be a JSON object"));
@@ -260,15 +296,31 @@ pub fn update_meta(paths: &RuntimePaths, id: &str, patch: &Value) -> io::Result<
         next.model.provider = provider_of(paths, &next.model.model_id);
     }
     save_meta(paths, &mut next)?;
-    if title_changed {
+    if title_changed && rename_now {
         rename_folder_for_title(paths, &mut next)?;
+    } else if title_changed && !next.incognito {
+        next.pending_folder_rename = Some(folder_base_name(&next.created_at, &next.title, UNTITLED));
+        save_meta(paths, &mut next)?;
     }
     Ok(next)
+}
+
+/// A rename that waited for a turn to end, or that Windows refused.
+pub fn finish_pending_rename(paths: &RuntimePaths, id: &str) -> io::Result<()> {
+    let mut meta = get_meta(paths, id)?;
+    if meta.pending_folder_rename.is_some() {
+        rename_folder_for_title(paths, &mut meta)?;
+    }
+    Ok(())
 }
 
 /// Rename the session folder to follow its title. If Windows refuses (a file
 /// inside is open elsewhere), keep the old name and retry at next startup.
 pub fn rename_folder_for_title(paths: &RuntimePaths, meta: &mut SessionMeta) -> io::Result<()> {
+    // An incognito chat's folder keeps its id as name.
+    if meta.incognito {
+        return Ok(());
+    }
     let folder = locate(paths, &meta.id)?;
     let parent = folder.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.sessions_dir());
     let base = folder_base_name(&meta.created_at, &meta.title, UNTITLED);
@@ -309,15 +361,38 @@ pub fn retry_pending_renames(paths: &RuntimePaths) -> usize {
     done
 }
 
-pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<()> {
+/// Delete a chat with its copies elsewhere (03-storage §3.3). An incognito
+/// chat goes as far as it can: returns how many of its files another program
+/// holds open (they go at exit or at the next start).
+pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<usize> {
     let folder = locate(paths, id)?;
-    remove_dir_all_force(&folder)?;
+    let tmp = paths.chat_tmp_dir(id);
+    let left = if paths.incognito_chat_dir(id).as_ref() == Some(&folder) {
+        // Gone for Orchid at once, whatever else is still open.
+        fs::remove_file(folder.join(SESSION_FILE))?;
+        purge_dir(&folder)
+    } else {
+        remove_dir_all_force(&folder)?;
+        0
+    };
+    purge_dir(&tmp);
     forget(paths, id);
-    Ok(())
+    super::search::forget(paths, id);
+    Ok(left)
 }
 
 pub fn list_sessions(paths: &RuntimePaths) -> Vec<SessionSummary> {
-    let mut items: Vec<SessionSummary> = scan(paths)
+    summaries(scan(paths))
+}
+
+/// This run's open incognito chats.
+pub fn list_incognito(paths: &RuntimePaths) -> Vec<SessionSummary> {
+    let Some(rd) = paths.incognito.dir().and_then(|d| fs::read_dir(d).ok()) else { return Vec::new() };
+    summaries(rd.flatten().filter_map(|e| Some((e.path(), read_meta(&e.path().join(SESSION_FILE)).ok()?))).collect())
+}
+
+fn summaries(found: Vec<(PathBuf, SessionMeta)>) -> Vec<SessionSummary> {
+    let mut items: Vec<SessionSummary> = found
         .into_iter()
         .map(|(folder, m)| SessionSummary {
             folder: to_slash_string(&folder),

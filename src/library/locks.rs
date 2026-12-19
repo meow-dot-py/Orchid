@@ -1,13 +1,15 @@
 //! Per-session async locks and delete tombstones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Default)]
 pub struct SessionLocks {
     locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
-    deleted: Arc<Mutex<HashSet<String>>>,
+    /// Deleted chats, with their folder once it is known.
+    deleted: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
 }
 
 impl SessionLocks {
@@ -19,7 +21,16 @@ impl SessionLocks {
     }
 
     pub fn mark_deleted(&self, session_id: &str) {
-        self.deleted.lock().unwrap().insert(session_id.to_string());
+        self.deleted.lock().unwrap().entry(session_id.to_string()).or_default();
+    }
+
+    /// Where a deleted chat was, for a turn that outlives the deletion.
+    pub fn set_deleted_folder(&self, session_id: &str, folder: PathBuf) {
+        self.deleted.lock().unwrap().insert(session_id.to_string(), Some(folder));
+    }
+
+    pub fn deleted_folder(&self, session_id: &str) -> Option<PathBuf> {
+        self.deleted.lock().unwrap().get(session_id).cloned().flatten()
     }
 
     pub fn unmark_deleted(&self, session_id: &str) {
@@ -27,6 +38,6 @@ impl SessionLocks {
     }
 
     pub fn is_deleted(&self, session_id: &str) -> bool {
-        self.deleted.lock().unwrap().contains(session_id)
+        self.deleted.lock().unwrap().contains_key(session_id)
     }
 }

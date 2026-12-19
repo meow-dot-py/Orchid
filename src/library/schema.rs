@@ -114,6 +114,10 @@ pub struct SessionMeta {
     /// provisional title.
     #[serde(default)]
     pub title_is_provisional: bool,
+    /// An incognito chat (05-agent §17). Set from where the folder is on
+    /// every read, whatever the file says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incognito: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

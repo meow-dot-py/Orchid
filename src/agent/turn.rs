@@ -628,7 +628,12 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
     // Fold this turn's file changes into its checkpoint and apply retention.
     let roots = checkpoints::roots_for(paths, ctx.session_id);
-    let changes = checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &workspace_ignored(paths, ctx.session_id)).unwrap_or_default();
+    // A deleted chat gets no new checkpoints: they would make its folder again.
+    let changes = if ctx.locks.is_deleted(ctx.session_id) {
+        Vec::new()
+    } else {
+        checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &workspace_ignored(paths, ctx.session_id)).unwrap_or_default()
+    };
     let _ = checkpoints::prune(paths, ctx.session_id, cfg.limits.checkpoint_max_age_days, cfg.limits.checkpoint_max_mb.saturating_mul(1024 * 1024));
 
     let changed: Vec<Value> = changes.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect();

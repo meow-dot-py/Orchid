@@ -14,6 +14,15 @@ pub fn read_recap(paths: &RuntimePaths, session_id: &str) -> Result<String, Stri
     }
 }
 
+/// Another chat's recap, for the model: an incognito chat isn't there
+/// (05-agent §17).
+pub fn read_shared_recap(paths: &RuntimePaths, session_id: &str) -> Result<String, String> {
+    if paths.incognito_chat_dir(session_id).is_some() {
+        return Err(format!("Session not found: {session_id}"));
+    }
+    read_recap(paths, session_id)
+}
+
 pub fn write_recap(paths: &RuntimePaths, session_id: &str, text: &str) -> Result<(), String> {
     let root = session_root(paths, session_id)?;
     if !root.exists() {

@@ -225,6 +225,10 @@ fn main() -> std::process::ExitCode {
         }
     };
     paths.sweep_stale_portable_runtimes();
+    // Incognito chats a crash or a power cut left (03-storage §3.2).
+    if let Err(e) = orchid::platform::incognito::sweep(&paths.incognito_root()) {
+        log_to_file(&paths, &format!("[orchid] Could not delete old incognito chats, trying again next start: {e}"));
+    }
 
     if !paths.portable && cli.migrate_from.is_none() {
         register_app_id_display_name();
@@ -286,7 +290,14 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    orchid::library::drop_unfinished_keeps(&paths);
     orchid::library::retry_pending_renames(&paths);
+    // Chat copies that earlier builds left (03-storage §3.3).
+    match orchid::platform::old_copies::clean(&paths) {
+        Ok(true) => {}
+        Ok(false) => log_to_file(&paths, "[orchid] The browser cache is in use by another Orchid: cleaning it at the next start."),
+        Err(e) => log_to_file(&paths, &format!("[orchid] Could not clean the old browser cache: {e}")),
+    }
 
     // The API port: `--port` exactly, else config's or the next free one
     // (another Home's Orchid may hold it). Bound now, so nothing can take it.
@@ -450,6 +461,10 @@ fn main() -> std::process::ExitCode {
     step("runtime stopped");
     // Last resort if the async unload timed out: kill via the Job Object.
     engine_for_cleanup.unload_sync();
+    let left = paths.incognito.close(5);
+    if left > 0 {
+        log_to_file(&paths, &format!("[orchid] {left} file(s) of incognito chats are open in another program: deleting them at the next start."));
+    }
     paths.cleanup_portable_runtime();
     drop(instance_lock);
     step("done");

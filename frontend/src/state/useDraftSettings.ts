@@ -91,8 +91,9 @@ export function useDraftSettings({
 
   /** Create a session carrying every composer setting in one call. No title:
    *  the backend uses a provisional one and auto-titles after the first reply. */
-  const createSessionFromDraft = () =>
+  const createSessionFromDraft = (incognito: boolean) =>
     api.createSession({
+      incognito,
       preset,
       model_id: modelId,
       ctx,

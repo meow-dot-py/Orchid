@@ -53,6 +53,8 @@ pub(crate) async fn upload_files_ep(
             .bytes()
             .await
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Upload read error: {e}")))?;
+        let lock = state.session_locks.lock_for(&session_id);
+        let _g = lock.lock().await;
         write_file_bytes(&state.paths, &session_id, &name, &data)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         uploaded.push(name);
@@ -96,8 +98,11 @@ pub(crate) async fn put_file_ep(
     AxumPath((session_id, rel_path)): AxumPath<(String, String)>,
     Json(body): Json<TextBodyReq>,
 ) -> ApiResult<Json<Value>> {
-    write_file_text(&state.paths, &session_id, &rel_path, &body.content)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    {
+        let lock = state.session_locks.lock_for(&session_id);
+        let _g = lock.lock().await;
+        write_file_text(&state.paths, &session_id, &rel_path, &body.content).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    }
     let files =
         list_files(&state.paths, &session_id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     state.publish("files.changed", Some(&session_id), json!({ "root": "files", "paths": [rel_path] }));
@@ -108,8 +113,11 @@ pub(crate) async fn delete_file_ep(
     State(state): State<AppState>,
     AxumPath((session_id, rel_path)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    delete_file(&state.paths, &session_id, &rel_path)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    {
+        let lock = state.session_locks.lock_for(&session_id);
+        let _g = lock.lock().await;
+        delete_file(&state.paths, &session_id, &rel_path).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    }
     let files =
         list_files(&state.paths, &session_id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     state.publish("files.changed", Some(&session_id), json!({ "root": "files", "paths": [rel_path] }));
@@ -243,6 +251,8 @@ pub(crate) async fn tree_rename_ep(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<TreeRenameReq>,
 ) -> ApiResult<Json<Value>> {
+    let lock = state.session_locks.lock_for(&id);
+    let _g = lock.lock().await;
     let meta = get_meta(&state.paths, &id).map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
     let from = panel_path(&state, &meta, &body.root, &body.from)?;
     let to = panel_path(&state, &meta, &body.root, &body.to)?;
@@ -268,6 +278,12 @@ pub(crate) async fn tree_rename_ep(
     Ok(Json(json!({ "root": from.root, "from": from.rel, "to": to.rel })))
 }
 
+/// What an incognito chat made itself is deleted for good; the linked folder
+/// is the user's, as in any chat (05 §17).
+fn recyclable(incognito: bool, root: &str) -> bool {
+    !(incognito && root == "files")
+}
+
 /// Files panel: move a file or folder to the Recycle Bin (checklist F3).
 pub(crate) async fn tree_trash_ep(
     State(state): State<AppState>,
@@ -275,17 +291,29 @@ pub(crate) async fn tree_trash_ep(
     Json(body): Json<TreeTrashReq>,
 ) -> ApiResult<Json<Value>> {
     use crate::platform::trash;
+    let lock = state.session_locks.lock_for(&id);
+    let _g = lock.lock().await;
     let meta = get_meta(&state.paths, &id).map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
     let w = panel_path(&state, &meta, &body.root, &body.path)?;
     if !w.abs.exists() {
         return Err(api_err(StatusCode::NOT_FOUND, format!("Not found: {}", w.display())));
     }
     let abs = w.abs.clone();
-    let recycle = state.use_recycle_bin;
+    let recycle = state.use_recycle_bin && recyclable(meta.incognito, w.root);
     tokio::task::spawn_blocking(move || if recycle { trash::move_to_trash(&abs) } else { trash::remove_now(&abs) })
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| super::io_api_err(&crate::platform::in_use::explain(e, &w.display())))?;
     state.publish("files.changed", Some(&id), json!({ "root": w.root, "paths": [w.rel] }));
     Ok(Json(json!({ "root": w.root, "trashed": w.rel, "recycle_bin": recycle })))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_an_incognito_chats_own_files_skip_the_recycle_bin() {
+        use super::recyclable;
+        assert!(!recyclable(true, "files"));
+        assert!(recyclable(true, "linked") && recyclable(false, "files") && recyclable(false, "linked"));
+    }
 }

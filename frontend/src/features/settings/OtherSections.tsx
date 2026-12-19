@@ -355,6 +355,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
 
 export const SHORTCUTS: Array<[string, string]> = [
   ['Ctrl+N', 'New chat'],
+  ['Ctrl+Shift+N', 'New incognito chat'],
   ['Ctrl+K', 'Command palette'],
   ['Ctrl+F', 'Search chats'],
   ['Ctrl+Shift+F', 'Find in this chat'],

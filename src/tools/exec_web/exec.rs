@@ -150,7 +150,7 @@ pub(crate) async fn exec_subprocess(
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    paths.configure_tokio_headless(&mut cmd);
+    paths.configure_tokio_headless_in(&mut cmd, &paths.chat_tmp_dir(session_id));
 
     let mut child = cmd
         .spawn()
@@ -306,7 +306,7 @@ pub async fn run_python_tool(
     let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
     let (py_exe, py_prefix) = discover_host_python(paths)?;
     let cwd = workspace_cwd(paths, session_id)?;
-    let scratch = paths.scratch_tmp_dir();
+    let scratch = paths.chat_tmp_dir(session_id);
     fs::create_dir_all(&scratch).map_err(|e| format!("Failed creating tmp dir: {e}"))?;
 
     let script_path = strip_verbatim(&scratch.join(format!(

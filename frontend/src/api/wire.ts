@@ -45,6 +45,7 @@ export interface SessionMetaWire {
   compaction: { summary: string; through_message_id: string | null };
   usage: { context_tokens: number };
   title_is_provisional: boolean;
+  incognito?: boolean;
 }
 
 export interface ToolCallWire {

@@ -1,6 +1,6 @@
 //! `@` mention resolution: inline, pointer and image tiers.
 
-use crate::library::{list_files, read_file_bytes, read_recap, resolve_sandbox_path};
+use crate::library::{list_files, read_file_bytes, read_shared_recap, resolve_sandbox_path};
 use crate::platform::paths::RuntimePaths;
 use crate::profile::config::load_config;
 use base64::Engine as _;
@@ -140,7 +140,7 @@ pub fn resolve_mentions(
             .or_else(|| label.strip_prefix("mem:"))
         {
             let sid = target_sid.trim();
-            match read_recap(paths, sid) {
+            match read_shared_recap(paths, sid) {
                 Ok(recap) => {
                     let r = recap.trim();
                     let body = if r.is_empty() { "(empty recap)" } else { r };

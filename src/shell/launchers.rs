@@ -91,6 +91,14 @@ pub fn run_app_browser_mode(
 
     let profile_dir = paths.browser_profile_dir();
     let _ = std::fs::create_dir_all(&profile_dir);
+    // Chromium saves what was typed in the page to reopen it. Orchid's own
+    // profile never reopens, so a draft must not stay there (03-storage §3.3).
+    let drop_saved_tabs = || {
+        for name in ["Sessions", "Sessions_Encrypted"] {
+            crate::platform::paths::purge_dir(&profile_dir.join("Default").join(name));
+        }
+    };
+    drop_saved_tabs();
 
     let mut cmd = Command::new(&browser_exe);
     cmd.arg(format!("--app={ui_url}"))
@@ -119,5 +127,6 @@ pub fn run_app_browser_mode(
         let _ = child.kill();
         let _ = child.wait();
     }
+    drop_saved_tabs();
     Ok(())
 }

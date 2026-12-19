@@ -33,6 +33,16 @@ pub(crate) fn refresh_win32_frame(window: &tao::window::Window) {
     }
 }
 
+/// What to do when Windows shuts down or the user signs out: the process ends
+/// without the ordered shutdown.
+#[cfg(windows)]
+static ON_END_SESSION: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn on_end_session(f: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_END_SESSION.set(Box::new(f));
+}
+
 #[cfg(windows)]
 pub(crate) fn install_win32_frameless_and_icon(window: &tao::window::Window) {
     use windows::core::PCWSTR;
@@ -89,6 +99,12 @@ pub(crate) fn install_win32_frameless_and_icon(window: &tao::window::Window) {
         // WM_ACTIVATE (0x0006) with anything but WA_INACTIVE; WM_DESTROY (0x0002).
         if (msg == 0x0006 && (wparam.0 & 0xFFFF) != 0) || msg == 0x0002 {
             crate::platform::notify::clear();
+        }
+        // WM_ENDSESSION (0x0016): the session is really ending.
+        if msg == 0x0016 && wparam.0 != 0 {
+            if let Some(f) = ON_END_SESSION.get() {
+                f();
+            }
         }
         if msg == WM_NCHITTEST {
             // Resize from all 4 edges and 4 corners (07-ui §2): the WebView is

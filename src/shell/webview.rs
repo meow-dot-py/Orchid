@@ -72,6 +72,14 @@ pub(crate) fn run_webview_window(
         .map_err(|e| format!("Failed creating window: {e}"))?;
     #[cfg(windows)]
     install_win32_frameless_and_icon(&window);
+    // Incognito chats go with the Windows session (03-storage §3.2).
+    #[cfg(windows)]
+    {
+        let run = paths.incognito.clone();
+        super::win32_frame::on_end_session(move || {
+            run.close(2);
+        });
+    }
     // Restore the last size and position, only if still on a connected
     // monitor; then the maximized state (07-ui §2).
     #[cfg(windows)]

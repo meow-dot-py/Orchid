@@ -205,14 +205,20 @@ pub(crate) fn history_to_wire(
                         .tool_calls
                         .iter()
                         .map(|c| {
-                            json!({
+                            let mut call = json!({
                                 "id": c.call_id,
                                 "type": "function",
                                 "function": {
                                     "name": c.name,
                                     "arguments": serde_json::to_string(&c.args).unwrap_or_else(|_| "{}".into()),
                                 }
-                            })
+                            });
+                            // Gemini's thought signature and the like; the
+                            // send step keeps them only for that provider.
+                            for (k, v) in &c.wire_extras {
+                                call[k] = v.clone();
+                            }
+                            call
                         })
                         .collect();
                     let mut m = json!({

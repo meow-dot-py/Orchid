@@ -97,6 +97,7 @@ pub(crate) async fn non_streaming_llm_helper(
         crate::inference::anthropic::to_request(&payload)
     } else {
         crate::inference::anthropic::strip_private(&mut payload);
+        crate::inference::providers::keep_tool_call_extras(&mut payload, &ep.tool_call_extras);
         payload
     };
     let cancel = CancellationToken::new();

@@ -390,6 +390,7 @@ pub(crate) async fn stream_llm_once(
     } else {
         let mut p = payload.clone();
         crate::inference::anthropic::strip_private(&mut p);
+        crate::inference::providers::keep_tool_call_extras(&mut p, &ep.tool_call_extras);
         p
     };
     let mut anth = ep.anthropic.then(crate::inference::anthropic::StreamTranslator::default);
@@ -564,7 +565,18 @@ pub(crate) async fn stream_llm_once(
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tcs {
-                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    // Gemini sends each call whole with no `index`: a new id
+                    // with a function name is a new call, else the piece
+                    // continues the last one.
+                    let named = tc.pointer("/function/name").and_then(|v| v.as_str()).is_some_and(|n| !n.is_empty());
+                    let new_id = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && named);
+                    let idx = match tc.get("index").and_then(|v| v.as_u64()) {
+                        Some(i) => i as usize,
+                        None => match new_id {
+                            Some(id) => tool_calls_map.iter().find(|(_, e)| e["id"] == id).map(|(k, _)| *k).unwrap_or_else(|| tool_calls_map.keys().next_back().map_or(0, |k| k + 1)),
+                            None => tool_calls_map.keys().next_back().copied().unwrap_or(0),
+                        },
+                    };
                     let entry = tool_calls_map.entry(idx).or_insert_with(|| {
                         json!({
                             "id": format!("call_{idx}_{}", now_millis()),
@@ -574,6 +586,11 @@ pub(crate) async fn stream_llm_once(
                     });
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                         entry["id"] = Value::String(id.to_string());
+                    }
+                    // Fields beyond the standard ones (Gemini's thought
+                    // signature) go back with the call (04 §1.2).
+                    for (k, v) in crate::inference::providers::tool_call_extras_of(tc) {
+                        entry[k] = v;
                     }
                     if let Some(fn_obj) = tc.get("function").and_then(|v| v.as_object()) {
                         for field in ["name", "arguments"] {
@@ -708,6 +725,7 @@ mod tests {
 
     fn test_endpoint(url: String) -> Endpoint {
         Endpoint {
+            tool_call_extras: Vec::new(),
             local: false,
             on_this_pc: false,
             provider_id: "test".into(),

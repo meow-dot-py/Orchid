@@ -63,6 +63,40 @@ pub fn presets() -> Value {
     serde_json::from_str(&defaults::text("provider-presets.json")).unwrap_or(Value::Null)
 }
 
+/// `tool_call_extras` of the shipped preset for `kind` (04 §1.2).
+pub fn preset_tool_call_extras(kind: &str) -> Vec<String> {
+    presets()["presets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["kind"] == kind))
+        .and_then(|p| p["tool_call_extras"].as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Keys of a wire tool call that every OpenAI-style provider knows.
+const TOOL_CALL_KEYS: [&str; 3] = ["id", "type", "function"];
+
+/// The fields of a tool call beyond the standard ones (and the stream's
+/// `index`), kept so they can go back to the provider that sent them.
+pub fn tool_call_extras_of(tc: &Value) -> Map<String, Value> {
+    tc.as_object()
+        .map(|o| o.iter().filter(|(k, _)| !TOOL_CALL_KEYS.contains(&k.as_str()) && k.as_str() != "index").map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// Drop tool-call fields `keep` doesn't name from every assistant message:
+/// one provider's extras (Gemini's signature) must not reach another.
+pub fn keep_tool_call_extras(payload: &mut Value, keep: &[String]) {
+    // `get_mut`, not `[..]`: indexing would add a null key where it is missing.
+    for m in payload.get_mut("messages").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+        for tc in m.get_mut("tool_calls").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+            if let Some(o) = tc.as_object_mut() {
+                o.retain(|k, _| TOOL_CALL_KEYS.contains(&k.as_str()) || keep.iter().any(|x| x == k));
+            }
+        }
+    }
+}
+
 /// Provider ids: lowercase letters, digits and dashes, not `local`.
 pub fn valid_provider_id(id: &str) -> bool {
     !id.is_empty()
@@ -130,6 +164,9 @@ pub struct Endpoint {
     pub headers: HeaderMap,
     /// The native Anthropic Messages API instead of the OpenAI wire.
     pub anthropic: bool,
+    /// Tool-call fields this provider needs back on the next request
+    /// (`tool_call_extras` in its preset; Gemini's thought signature).
+    pub tool_call_extras: Vec<String>,
     /// Local only: the engine's live port and config's, so the URL follows a
     /// reload onto another port (decision 0030).
     pub local_port: Option<(std::sync::Arc<std::sync::atomic::AtomicU16>, u16)>,
@@ -227,6 +264,7 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
         model_name: String::new(),
         headers: headers_for(p, &key)?,
         anthropic,
+        tool_call_extras: preset_tool_call_extras(&p.kind),
         local_port: None,
     })
 }
@@ -245,6 +283,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             model_name: model.id.clone(),
             headers: HeaderMap::new(),
             anthropic: false,
+            tool_call_extras: Vec::new(),
             local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }

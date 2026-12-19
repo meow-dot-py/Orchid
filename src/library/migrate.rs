@@ -216,6 +216,7 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
                     agent_id: None,
                     agent_rounds: None,
                     allowed_by: None,
+                    wire_extras: Default::default(),
             })
                 .collect()
         })

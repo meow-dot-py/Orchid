@@ -23,6 +23,7 @@
 - **Effort levels per model:** the picker shows only what each model accepts (Kimi: Low, High, Max), from a built-in list of 47 model families or from the provider's own list; edit or hide them in Settings → Models. Answer length is *Auto* by default: the model stops when it is done.
 - **The model knows the date:** each message carries when it was sent, and Orchid is told to look up things that change instead of guessing.
 - **Providers that fail for a moment are tried again** (busy, rate limit, lost connection), honouring the wait they ask for. Waits and timeouts are in Settings → Agent, with a separate one for servers on this PC.
+- **Gemini can use tools again:** Gemini 3 models failed after their first tool call (*missing a thought_signature*), and two calls made at once could arrive glued together.
 - **Reading the web:** long pages come in parts, GitHub files come as plain text, searches can be limited to the last day, week, month or year, and errors say what went wrong.
 - **Sub-agents** look before they read, say why they stopped, and their cards fold when done and show the rounds used and files opened.
 - **Orchid says when it disagrees** instead of agreeing to please.

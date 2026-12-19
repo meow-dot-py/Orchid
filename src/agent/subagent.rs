@@ -684,6 +684,7 @@ async fn agent_rounds(
                     agent_id: None,
                     agent_rounds: None,
                     allowed_by: None,
+                    wire_extras: Default::default(),
                 };
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await

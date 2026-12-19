@@ -9,7 +9,7 @@ use crate::library::Round;
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -377,7 +377,8 @@ pub(crate) async fn stream_llm_once(
     let stopped = || ProviderError::new("user", "Stopped by user");
     let mut splitter = ThinkStreamSplitter::new();
     let mut clock = ThinkClock { started: None };
-    let mut tool_calls_map: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut slots: HashMap<u64, usize> = HashMap::new();
     let mut usage_data = Map::new();
     let mut saw_done = false;
     let mut end = StreamEnd::Done;
@@ -390,6 +391,7 @@ pub(crate) async fn stream_llm_once(
     } else {
         let mut p = payload.clone();
         crate::inference::anthropic::strip_private(&mut p);
+        crate::inference::providers::fit_tool_call_extras(&mut p, &ep.tool_call_extras);
         p
     };
     let mut anth = ep.anthropic.then(crate::inference::anthropic::StreamTranslator::default);
@@ -564,25 +566,7 @@ pub(crate) async fn stream_llm_once(
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tcs {
-                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let entry = tool_calls_map.entry(idx).or_insert_with(|| {
-                        json!({
-                            "id": format!("call_{idx}_{}", now_millis()),
-                            "type": "function",
-                            "function": { "name": "", "arguments": "" }
-                        })
-                    });
-                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        entry["id"] = Value::String(id.to_string());
-                    }
-                    if let Some(fn_obj) = tc.get("function").and_then(|v| v.as_object()) {
-                        for field in ["name", "arguments"] {
-                            if let Some(piece) = fn_obj.get(field).and_then(|v| v.as_str()) {
-                                let cur = entry["function"][field].as_str().unwrap_or("");
-                                entry["function"][field] = Value::String(format!("{cur}{piece}"));
-                            }
-                        }
-                    }
+                    merge_tool_call_delta(&mut tool_calls, &mut slots, tc);
                 }
             }
             }
@@ -619,7 +603,7 @@ pub(crate) async fn stream_llm_once(
     // The fake turn can come as reasoning with no answer; the turn would then
     // promote it to the answer. Drop it here instead.
     if matches!(end, StreamEnd::Done | StreamEnd::Leak)
-        && tool_calls_map.is_empty()
+        && tool_calls.is_empty()
         && round.content.trim().is_empty()
         && (opens_with_role(&round.thinking, &guard.leak_replies)
             || guard.leak_replies.iter().any(|w| round.thinking.trim().eq_ignore_ascii_case(w)))
@@ -628,7 +612,7 @@ pub(crate) async fn stream_llm_once(
         end = StreamEnd::Leak;
     }
     if matches!(end, StreamEnd::Done | StreamEnd::Leak)
-        && tool_calls_map.is_empty()
+        && tool_calls.is_empty()
         && (opens_with_role(&round.content, &guard.leak_replies)
             || guard.leak_replies.iter().any(|w| round.content.trim().eq_ignore_ascii_case(w)))
     {
@@ -645,7 +629,7 @@ pub(crate) async fn stream_llm_once(
     }
     Ok(LlmTurnResult {
         // An aborted stream's half-assembled tool calls are not run.
-        tool_calls: if aborted { Vec::new() } else { tool_calls_map.into_values().collect() },
+        tool_calls: if aborted { Vec::new() } else { tool_calls },
         usage: Value::Object(usage_data),
         elapsed: started_at.elapsed().as_secs_f64().max(0.05),
         end,
@@ -695,9 +679,96 @@ pub(crate) fn compute_telemetry(usage_blob: &Value, elapsed_s: f64, model_id: &s
     })
 }
 
+/// Add one streamed `tool_calls` piece to the calls so far, in the order
+/// they started. `slots` maps the stream's `index` to its call. A new id with
+/// a function name starts a new call even when `index` is missing (Gemini
+/// sends each parallel call whole, without one) or repeated; a piece without
+/// `index` otherwise continues the last call (04 §1.2).
+fn merge_tool_call_delta(calls: &mut Vec<Value>, slots: &mut HashMap<u64, usize>, tc: &Value) {
+    let text = |p: &str| tc.pointer(p).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let (id, name) = (text("/id"), text("/function/name"));
+    let index = tc.get("index").and_then(|v| v.as_u64());
+    let known = id.and_then(|id| calls.iter().position(|c| c["id"] == id));
+    let current = match index {
+        // An unseen index on a nameless piece belongs to the last call.
+        Some(i) => slots.get(&i).copied().or_else(|| calls.len().checked_sub(1).filter(|_| id.is_none() && name.is_none())),
+        None => known.or(calls.len().checked_sub(1)),
+    };
+    let starts_new = id.is_some() && name.is_some() && known.is_none();
+    let at = match current {
+        Some(at) if !(starts_new && calls[at]["function"]["name"] != "") => at,
+        _ => {
+            calls.push(json!({
+                "id": format!("call_{}_{}", calls.len(), now_millis()),
+                "type": "function",
+                "function": { "name": "", "arguments": "" }
+            }));
+            calls.len() - 1
+        }
+    };
+    if let Some(i) = index {
+        slots.insert(i, at);
+    }
+    let call = &mut calls[at];
+    if let Some(id) = id {
+        call["id"] = json!(id);
+    }
+    // Fields beyond the standard ones (Gemini's thought signature) go back
+    // with the call; objects merge, so a later empty one erases nothing.
+    for (k, v) in crate::inference::providers::tool_call_extras_of(tc) {
+        if call[&k].is_object() && v.is_object() {
+            crate::profile::defaults::merge_json(&mut call[&k], v);
+        } else {
+            call[&k] = v;
+        }
+    }
+    for field in ["name", "arguments"] {
+        if let Some(piece) = tc["function"][field].as_str() {
+            let cur = call["function"][field].as_str().unwrap_or("");
+            call["function"][field] = json!(format!("{cur}{piece}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_call_pieces_join_the_right_call() {
+        let join = |pieces: Value| -> Vec<Value> {
+            let (mut calls, mut slots) = (Vec::new(), HashMap::new());
+            for p in pieces.as_array().unwrap() {
+                merge_tool_call_delta(&mut calls, &mut slots, p);
+            }
+            calls
+        };
+        let brief = |calls: &[Value]| -> Vec<String> {
+            calls.iter().map(|c| format!("{}:{}{}", c["id"].as_str().unwrap(), c["function"]["name"].as_str().unwrap(), c["function"]["arguments"].as_str().unwrap())).collect()
+        };
+        let f = |n: &str, a: &str| json!({ "name": n, "arguments": a });
+        // The OpenAI shape: index on every piece, id and name on the first.
+        let c = join(json!([{ "index": 0, "id": "a", "function": f("x", "") }, { "index": 1, "id": "b", "function": f("y", "{") },
+            { "index": 0, "function": { "arguments": "1" } }, { "index": 1, "function": { "arguments": "}" } }]));
+        assert_eq!(brief(&c), ["a:x1", "b:y{}"]);
+        // Gemini: whole calls, no index; only the first one is signed.
+        let c = join(json!([{ "id": "a", "extra_content": { "s": 1 }, "function": f("x", "1") }, { "id": "b", "function": f("x", "2") }]));
+        assert_eq!(brief(&c), ["a:x1", "b:x2"]);
+        assert!(c[0]["extra_content"]["s"] == 1 && c[1].get("extra_content").is_none());
+        // Every call on index 0, and fragments without index or id.
+        let c = join(json!([{ "index": 0, "id": "a", "function": f("x", "1") }, { "index": 0, "id": "b", "function": f("y", "2") }, { "index": 0, "function": { "arguments": "3" } }]));
+        assert_eq!(brief(&c), ["a:x1", "b:y23"]);
+        let c = join(json!([{ "id": "a", "function": f("x", "1") }, { "function": { "arguments": "2" } }, { "id": "a", "function": { "arguments": "3" } }, { "id": "z", "function": { "arguments": "4" } }]));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["function"]["arguments"], "1234");
+        // The first piece without an index, the rest with one.
+        let c = join(json!([{ "id": "a", "function": f("x", "1") }, { "index": 0, "function": { "arguments": "2" } }]));
+        assert_eq!(brief(&c), ["a:x12"]);
+        // The id may come after the name; a null or empty extra erases nothing.
+        let c = join(json!([{ "index": 0, "function": f("x", "") }, { "index": 0, "id": "late", "extra_content": { "s": 1 } }, { "index": 0, "extra_content": null }, { "index": 0, "extra_content": {} }]));
+        assert_eq!(brief(&c), ["late:x"]);
+        assert_eq!(c[0]["extra_content"], json!({ "s": 1 }));
+    }
     use axum::body::Body;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
@@ -708,6 +779,7 @@ mod tests {
 
     fn test_endpoint(url: String) -> Endpoint {
         Endpoint {
+            tool_call_extras: Map::new(),
             local: false,
             on_this_pc: false,
             provider_id: "test".into(),

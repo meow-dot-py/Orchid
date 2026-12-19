@@ -1,12 +1,23 @@
 {
-  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Most providers speak the OpenAI-compatible chat API; `anthropic` speaks the native Messages API (§1.2): its headers and request extras live here as data. Nothing here is a model id. model_vision: whether a model added under this preset sees images until the user or Fetch models says otherwise (§2.4).",
+  "_comment": "Starting points for Settings -> Providers -> Add provider (spec 04-inference §1.1). Most providers speak the OpenAI-compatible chat API; `anthropic` speaks the native Messages API (§1.2): its headers and request extras live here as data. Nothing here is a model id. model_vision: whether a model added under this preset sees images until the user or Fetch models says otherwise (§2.4). tool_call_extras: fields a provider puts on its tool calls that it needs back on the next request (Gemini 3's `extra_content.google.thought_signature`, without which it answers 400). Orchid keeps them with the call and sends them only to providers of that kind. The value is Google's documented stand-in, sent on the first call of a step in the current turn that has none (a step another model made); null = send nothing. no_stand_in_for: model names (by start) that never get the stand-in; Gemini 2 doesn't require signatures.",
   "presets": [
     {
       "kind": "gemini",
       "label": "Google Gemini",
       "id": "gemini",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-      "model_vision": true
+      "model_vision": true,
+      "tool_call_extras": {
+        "extra_content": {
+          "google": {
+            "thought_signature": "skip_thought_signature_validator"
+          }
+        }
+      },
+      "no_stand_in_for": [
+        "gemini-2",
+        "models/gemini-2"
+      ]
     },
     {
       "kind": "anthropic",

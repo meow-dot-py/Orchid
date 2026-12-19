@@ -63,6 +63,51 @@ pub fn presets() -> Value {
     serde_json::from_str(&defaults::text("provider-presets.json")).unwrap_or(Value::Null)
 }
 
+/// `tool_call_extras` of the shipped preset for `kind` (04 §1.2), without
+/// the stand-ins for a model `no_stand_in_for` names.
+pub fn preset_tool_call_extras(kind: &str, model: &str) -> Map<String, Value> {
+    let all = presets();
+    let Some(preset) = all["presets"].as_array().and_then(|a| a.iter().find(|p| p["kind"] == kind)) else { return Map::new() };
+    let mut extras = preset["tool_call_extras"].as_object().cloned().unwrap_or_default();
+    if preset["no_stand_in_for"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).any(|s| model.starts_with(s)) {
+        extras.values_mut().for_each(|v| *v = Value::Null);
+    }
+    extras
+}
+
+/// Keys of a wire tool call that every OpenAI-style provider knows.
+const TOOL_CALL_KEYS: [&str; 3] = ["id", "type", "function"];
+
+/// The fields of a tool call beyond the standard ones (and the stream's
+/// `index`), kept so they can go back to the provider that sent them.
+/// Nulls say nothing and are left out.
+pub fn tool_call_extras_of(tc: &Value) -> Map<String, Value> {
+    tc.as_object()
+        .map(|o| o.iter().filter(|(k, v)| !TOOL_CALL_KEYS.contains(&k.as_str()) && k.as_str() != "index" && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// Make replayed tool calls fit this provider: drop the fields `extras`
+/// doesn't name (one provider's signature must not reach another), and give
+/// the first call of each step in the current turn the stand-in for a named
+/// field it lacks (a step another model made; Gemini checks only those).
+pub fn fit_tool_call_extras(payload: &mut Value, extras: &Map<String, Value>) {
+    // `get_mut`, not `[..]`: indexing would add a null key where it is missing.
+    let Some(msgs) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else { return };
+    let turn_start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+    for (i, m) in msgs.iter_mut().enumerate() {
+        for (n, tc) in m.get_mut("tool_calls").and_then(|v| v.as_array_mut()).into_iter().flatten().enumerate() {
+            let Some(o) = tc.as_object_mut() else { continue };
+            o.retain(|k, _| TOOL_CALL_KEYS.contains(&k.as_str()) || extras.contains_key(k));
+            if n == 0 && i > turn_start {
+                for (k, stand_in) in extras.iter().filter(|(_, v)| !v.is_null()) {
+                    o.entry(k.clone()).or_insert_with(|| stand_in.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Provider ids: lowercase letters, digits and dashes, not `local`.
 pub fn valid_provider_id(id: &str) -> bool {
     !id.is_empty()
@@ -130,6 +175,10 @@ pub struct Endpoint {
     pub headers: HeaderMap,
     /// The native Anthropic Messages API instead of the OpenAI wire.
     pub anthropic: bool,
+    /// Tool-call fields this provider needs back on the next request
+    /// (`tool_call_extras` in its preset; Gemini's thought signature), each
+    /// with the stand-in to send when a call has none.
+    pub tool_call_extras: Map<String, Value>,
     /// Local only: the engine's live port and config's, so the URL follows a
     /// reload onto another port (decision 0030).
     pub local_port: Option<(std::sync::Arc<std::sync::atomic::AtomicU16>, u16)>,
@@ -227,6 +276,7 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
         model_name: String::new(),
         headers: headers_for(p, &key)?,
         anthropic,
+        tool_call_extras: Map::new(),
         local_port: None,
     })
 }
@@ -245,6 +295,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             model_name: model.id.clone(),
             headers: HeaderMap::new(),
             anthropic: false,
+            tool_call_extras: Map::new(),
             local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }
@@ -259,6 +310,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
     }
     let mut ep = provider_endpoint(p, creds)?;
     ep.model_name = model.remote_model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| model.id.clone());
+    ep.tool_call_extras = preset_tool_call_extras(&p.kind, &ep.model_name);
     Ok(ep)
 }
 
@@ -297,4 +349,35 @@ pub fn http_error(ep: &Endpoint, status: u16, body: &str) -> ProviderError {
         _ => format!("{} HTTP {status}", ep.label),
     };
     ProviderError::new(code, if clipped.is_empty() { what } else { format!("{what} {clipped}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gemini's stand-in goes only on the first unsigned call of each step
+    /// in the current turn, and never to Gemini 2 (04 §1.2).
+    #[test]
+    fn stand_in_signature_only_where_gemini_checks() {
+        use serde_json::json;
+        let step = |sig: Value| json!({ "role": "assistant", "tool_calls": [
+            { "id": "a", "type": "function", "function": {}, "extra_content": sig, "other": 1 }, { "id": "b", "type": "function", "function": {} }] });
+        let mut unsigned = step(Value::Null);
+        unsigned["tool_calls"][0].as_object_mut().unwrap().remove("extra_content");
+        let body = json!({ "messages": [{ "role": "user" }, unsigned.clone(), { "role": "user" }, unsigned, step(json!("real"))] });
+        let sent = |kind: &str, model: &str| {
+            let mut b = body.clone();
+            fit_tool_call_extras(&mut b, &preset_tool_call_extras(kind, model));
+            [1, 3, 4].map(|i| b["messages"][i]["tool_calls"].clone())
+        };
+        let [old, now, signed] = sent("gemini", "gemini-3.5-flash");
+        assert!(old[0].get("extra_content").is_none(), "earlier turns aren't checked");
+        assert!(now[0]["extra_content"]["google"]["thought_signature"].is_string() && now[1].get("extra_content").is_none());
+        assert_eq!(signed[0]["extra_content"], "real");
+        assert!(signed[0].get("other").is_none());
+        let [_, now, signed] = sent("gemini", "gemini-2.5-flash");
+        assert!(now[0].get("extra_content").is_none() && signed[0]["extra_content"] == "real");
+        let [_, now, signed] = sent("openai", "gpt");
+        assert!(now[0].get("extra_content").is_none() && signed[0].get("extra_content").is_none());
+    }
 }

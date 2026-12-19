@@ -43,6 +43,8 @@ enum Script {
     ToolCalls(Vec<(&'static str, Value)>),
     /// The server answers with this HTTP status and body instead of a stream.
     HttpError(u16, &'static str),
+    /// Raw `tool_calls` deltas, one chunk each (a provider's own shape).
+    RawDeltas(Vec<Value>),
     /// A tool call whose arguments are this raw string (maybe not JSON).
     RawToolCall { name: &'static str, raw: &'static str },
 }
@@ -102,6 +104,15 @@ async fn mock_anthropic(AxumState(st): AxumState<Mock>, headers: axum::http::Hea
 
 async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> Response {
     st.seen.lock().unwrap().push(body.clone());
+    // Like Gemini 3: the first call of each step since the last user message
+    // needs a signature.
+    if body["model"] == "gem" {
+        let msgs = body["messages"].as_array().unwrap();
+        let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+        if msgs[start..].iter().any(|m| m["tool_calls"].is_array() && !m["tool_calls"][0]["extra_content"]["google"]["thought_signature"].is_string()) {
+            return Response::builder().status(400).body(Body::from("Function call is missing a thought_signature")).unwrap();
+        }
+    }
     // Sub-agents (fresh context, own system prompt) answer from their task,
     // independent of the main script: "SLOW" waits 800 ms, "HANG" 30 s,
     // "WRITE" first tries write_file.
@@ -233,6 +244,11 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
             Script::RawToolCall { name, raw } => {
                 yield Ok(sse(json!({ "choices": [{ "delta": { "tool_calls": [{
                     "index": 0, "id": format!("call_{name}"), "function": { "name": name, "arguments": raw } }] } }] })));
+            }
+            Script::RawDeltas(deltas) => {
+                for d in deltas {
+                    yield Ok(sse(json!({ "choices": [{ "delta": { "role": "assistant", "tool_calls": [d] } }] })));
+                }
             }
             Script::HttpError(..) => {}
         }
@@ -2677,4 +2693,115 @@ async fn test_always_allowed_commands_phase_8_2() {
     h.post(&format!("/turns/{t}/approvals/{pid}"), json!({ "approved": false })).await;
     let calls = calls_of(&h.finished(&t).await);
     assert!(calls.iter().all(|c| c["status"] == "declined" && c.get("allowed_by").is_none()), "{calls:?}");
+}
+
+/// Gemini through its OpenAI endpoint (captured live, 2026-12-18): each
+/// parallel call comes whole, with no `index`, and the first one carries a
+/// thought signature it wants back, or it answers 400.
+#[tokio::test]
+async fn test_gemini_tool_calls_keep_their_signature() {
+    let h = H::new().await;
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    for (id, provider) in [("gem", "gemini"), ("oth", "other")] {
+        reg.models.push(ModelProfile { id: id.into(), label: id.into(), provider: provider.into(), remote_model: Some(id.into()), ..ModelProfile::default() });
+    }
+    save_models(&h.paths, reg).unwrap();
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [
+        { "id": "gemini", "kind": "gemini", "label": "Gemini", "base_url": base },
+        { "id": "other", "kind": "openai", "label": "Other", "base_url": base },
+    ] })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    for p in ["gemini", "other"] {
+        h.c.put(h.url(&format!("/providers/{p}/key"))).json(&json!({ "key": "k" })).send().await.unwrap();
+    }
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+
+    let sig = json!({ "google": { "thought_signature": "SIG" } });
+    h.mock.script.lock().unwrap().extend([
+        Script::RawDeltas(vec![
+            json!({ "id": "call_a", "type": "function", "extra_content": sig, "function": { "name": "calc", "arguments": "{\"expression\":\"1+1\"}" } }),
+            json!({ "id": "call_b", "type": "function", "function": { "name": "calc", "arguments": "{\"expression\":\"2+2\"}" } }),
+        ]),
+        Script::Text("both done"),
+    ]);
+    let sid = h.new_session(json!({})).await;
+    let set_model = |id: &'static str| {
+        let (c, url) = (h.c.clone(), h.url(&format!("/sessions/{sid}")));
+        async move { assert_eq!(c.patch(url).json(&json!({ "model": { "model_id": id } })).send().await.unwrap().status(), 200) }
+    };
+    // The assistant tool-call message of the last streamed request.
+    let replayed = || -> (Value, Value) {
+        let seen = h.mock.seen.lock().unwrap();
+        let last = seen.iter().rev().find(|b| b["stream"] == true).unwrap().clone();
+        let m = last["messages"].as_array().unwrap().iter().find(|m| m["tool_calls"].is_array()).unwrap().clone();
+        (last, m["tool_calls"].clone())
+    };
+
+    set_model("gem").await;
+    let t = h.send(&sid, "two sums", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+    let calls = fin["data"]["message"]["rounds"][0]["tool_calls"].as_array().unwrap().clone();
+    assert_eq!(calls.len(), 2, "two calls, not one merged: {calls:?}");
+    assert!(calls.iter().all(|c| c["name"] == "calc" && c["status"] == "done"), "{calls:?}");
+
+    // The next request of the same turn, and the next turn (read back from
+    // the saved chat), both return the signature on the call it came with.
+    let (_, tcs) = replayed();
+    assert_eq!((tcs[0]["extra_content"].clone(), tcs[1].get("extra_content")), (sig.clone(), None));
+    h.mock.script.lock().unwrap().push_back(Script::Text("again"));
+    let t = h.send(&sid, "and now", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(replayed().1[0]["extra_content"], sig);
+
+    // Another provider never sees it, nor a null `tool_calls` anywhere.
+    set_model("oth").await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("other"));
+    let t = h.send(&sid, "switch", json!([])).await;
+    h.finished(&t).await;
+    let (body, tcs) = replayed();
+    assert_eq!(body["model"], "oth");
+    assert!(tcs.as_array().unwrap().iter().all(|c| c.get("extra_content").is_none()), "{tcs}");
+    assert!(!body["messages"].to_string().contains("\"tool_calls\":null"));
+
+    // Continue stays in the same turn, so Gemini checks its steps again:
+    // a blocked repeat keeps its signature in the saved chat.
+    let signed = |id: &str| json!({ "id": id, "type": "function", "extra_content": sig, "function": { "name": "calc", "arguments": "{\"expression\":\"3+3\"}" } });
+    let continues = |sid: String| {
+        let h = &h;
+        async move {
+            h.mock.script.lock().unwrap().push_back(Script::Text("the end"));
+            let r = h.post(&format!("/sessions/{sid}/turns"), json!({ "mode": "continue" })).await;
+            assert_eq!(r.status(), 202);
+            let t = r.json::<Value>().await.unwrap()["turn_id"].as_str().unwrap().to_string();
+            let fin = h.finished(&t).await;
+            assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+        }
+    };
+    set_model("gem").await;
+    {
+        let mut s = h.mock.script.lock().unwrap();
+        for i in 0..4 {
+            s.push_back(Script::RawDeltas(vec![signed(&format!("call_r{i}"))]));
+        }
+        s.push_back(Script::Length("cut"));
+    }
+    let t = h.send(&sid, "repeat", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["message"]["rounds"][3]["tool_calls"][0]["status"], "blocked", "{fin}");
+    continues(sid.clone()).await;
+    let steps = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).unwrap()["messages"].clone();
+    let blocked = steps.as_array().unwrap().iter().find(|m| m["tool_calls"][0]["id"] == "call_r3").unwrap().clone();
+    assert_eq!(blocked["tool_calls"][0]["extra_content"], sig);
+
+    // A step another model made gets Google's stand-in when Gemini continues
+    // the turn.
+    set_model("oth").await;
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "calc", args: json!({ "expression": "4+4" }) }, Script::Length("cut")]);
+    let t = h.send(&sid, "start elsewhere", json!([])).await;
+    h.finished(&t).await;
+    set_model("gem").await;
+    continues(sid.clone()).await;
 }

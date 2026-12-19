@@ -1532,6 +1532,29 @@ async fn test_config_saves_at_once_all_persist() {
     }
 }
 
+/// A list setting is replaced only if it is still the list the change was
+/// made from, so an Always allow saved in between is never dropped.
+#[tokio::test]
+async fn test_config_list_saves_refuse_a_stale_list() {
+    let h = H::new().await;
+    let put = |body: Value| h.c.put(h.url("/config/list")).json(&body).send();
+    let (a, b) = (json!({ "command": "git status", "folder": "*" }), json!({ "command": "git log", "folder": "*" }));
+    let key = "always_allowed_commands";
+    let ok = put(json!({ "key": key, "was": [], "now": [a] })).await.unwrap();
+    assert_eq!(ok.json::<Value>().await.unwrap()[key], json!([a]));
+    // Still working from the empty list: refused, nothing lost.
+    let stale = put(json!({ "key": key, "was": [], "now": [b] })).await.unwrap();
+    assert_eq!(stale.status(), 409);
+    assert_eq!(stale.json::<Value>().await.unwrap()["error"]["code"], "list_changed");
+    assert_eq!(h.get("/config").await[key], json!([a]));
+    // The list's own rules still apply, and only lists are accepted.
+    let bad = put(json!({ "key": key, "was": [a], "now": [a, { "command": "python", "folder": "*" }] })).await.unwrap();
+    assert_eq!((bad.status().as_u16(), bad.json::<Value>().await.unwrap()["entry"].clone()), (400, json!("python")));
+    assert_eq!(put(json!({ "key": "port", "was": 1, "now": [2] })).await.unwrap().status(), 400);
+    assert_eq!(put(json!({ "key": key, "was": [a], "now": [b] })).await.unwrap().status(), 200);
+    assert_eq!(h.get("/config").await[key], json!([b]));
+}
+
 /// Phase 7.7: task-list-only rounds don't use up the round limit, but a
 /// model that only updates its list is still stopped.
 #[tokio::test]

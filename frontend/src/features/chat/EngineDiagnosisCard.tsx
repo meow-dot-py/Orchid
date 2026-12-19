@@ -33,6 +33,7 @@ export function EngineDiagnosisCard({
   onOpenEngine,
   onDismiss,
   onToast,
+  onFixed,
 }: {
   diagnosis: EngineDiagnosis | null | undefined;
   /** The raw error, shown when no cause matched. */
@@ -44,6 +45,8 @@ export function EngineDiagnosisCard({
   onOpenEngine: () => void;
   onDismiss?: () => void;
   onToast: (m: string) => void;
+  /** A fix changed settings on the server: reload them. */
+  onFixed: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [applied, setApplied] = useState<string[]>([]);
@@ -58,6 +61,7 @@ export function EngineDiagnosisCard({
       const r = await api.engineFix(action, modelId, sessionId);
       setApplied((a) => [...a, action]);
       onToast(r.changed);
+      onFixed();
     } catch (e) {
       onToast(String(e instanceof Error ? e.message : e));
     } finally {

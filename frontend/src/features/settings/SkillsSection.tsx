@@ -1,7 +1,7 @@
 // Settings → Skills (07-ui §6, 05-agent §15): every skill with where it comes
 // from and an on/off switch, warnings, the ones left out and why; new and
 // edit for the user's own (Profile/skills/); other folders, off by default.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Plus, Trash2 } from 'lucide-react';
 import { api, type ConfigPatch } from '../../api/client';
 import type { AppConfig, SkillInfo } from '../../api/types';
@@ -31,19 +31,34 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.skills_from, config.skills_in_linked_folder]);
 
-  const save = async (patch: ConfigPatch) => onConfigSaved(await api.saveConfig(patch));
+  // A failed save says so and shows what is really saved.
+  const pending = useRef(0);
+  const settle = async (saving: Promise<AppConfig>) => {
+    pending.current++;
+    try {
+      onConfigSaved(await saving);
+      return true;
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      // Only after the last of several quick changes: a list read between
+      // two of them would flip the second switch back for a moment.
+      if (--pending.current === 0) void reload();
+    }
+  };
+  const save = (patch: ConfigPatch) => settle(api.saveConfig(patch));
   // Lists are saved whole, so each change applies to the saved list.
   const setOn = (name: string, on: boolean) => {
     setSkills((prev) => prev.map((s) => (s.name === name ? { ...s, on } : s)));
-    void api
-      .updateConfigList('skills_off', (saved) => {
+    void settle(
+      api.updateConfigList('skills_off', (saved) => {
         const off = new Set(saved);
         if (on) off.delete(name);
         else off.add(name);
         return [...off];
       })
-      .then(onConfigSaved)
-      .then(reload);
+    );
   };
   const open = async (name: string) => {
     const r = await api.getSkill(name);
@@ -185,7 +200,7 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
             <div className="font-mono text-[10px] uppercase tracking-wider text-obsidian-muted">Also use skills from (read-only)</div>
             {folders.map((f) => (
               <div key={f.path} className="flex items-center gap-2">
-                <Toggle checked={f.on} onChange={(on) => void api.updateConfigList('skills_from', (saved) => saved.map((x) => (x.path === f.path ? { ...x, on } : x))).then(onConfigSaved)} label={f.path} />
+                <Toggle checked={f.on} onChange={(on) => void settle(api.updateConfigList('skills_from', (saved) => saved.map((x) => (x.path === f.path ? { ...x, on } : x))))} label={f.path} />
               </div>
             ))}
             <div className="flex items-center gap-2">
@@ -196,8 +211,7 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
                 disabled={!newFolder.trim() || folders.some((f) => f.path === newFolder.trim())}
                 onClick={() => {
                   const path = newFolder.trim();
-                  void api.updateConfigList('skills_from', (saved) => (saved.some((x) => x.path === path) ? saved : [...saved, { path, on: true }])).then(onConfigSaved);
-                  setNewFolder('');
+                  void settle(api.updateConfigList('skills_from', (saved) => (saved.some((x) => x.path === path) ? saved : [...saved, { path, on: true }]))).then((ok) => ok && setNewFolder(''));
                 }}
               >
                 Add folder

@@ -154,8 +154,9 @@ pub(crate) async fn engine_fix_ep(State(state): State<AppState>, Json(body): Jso
             model.gpu_layers = None;
             model.default_cpu_moe = None;
             let label = model.label.clone();
-            save_models(&state.paths, reg).map_err(io)?;
+            // Config first: an unreadable one fails before anything changes.
             update_config(&|cfg| cfg.engine_fit = true)?;
+            save_models(&state.paths, reg).map_err(io)?;
             format!("{label} now loads with llama.cpp's fit: its own layer settings were cleared.")
         }
         "lower_context" => {

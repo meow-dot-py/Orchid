@@ -729,6 +729,75 @@ test('a failed load shows the diagnosis with fixes and Retry', async ({ page, re
   await expect(page.getByTestId('engine-diagnosis')).toHaveCount(0);
 });
 
+// A fix on the card changes settings on the server: Settings shows it, so
+// "Settings → Engine changes it back" is true.
+test('a fix applied from the failed-load card shows in Settings', async ({ page, request }) => {
+  const { engine_device } = await (await request.get('/api/config')).json();
+  await request.post('/api/sessions', { data: { title: 'CPU fix chat', model_id: 'e2e-big' } });
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.keyboard.press('Escape');
+    await page.getByText('CPU fix chat', { exact: true }).click();
+    const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+    await composer.fill('will this fit?');
+    await composer.press('Enter');
+    const card = page.getByTestId('engine-diagnosis');
+    await card.getByRole('button', { name: 'Run on CPU' }).click({ timeout: 20_000 });
+    await expect(card.getByRole('button', { name: '✓ Run on CPU' })).toBeDisabled();
+    await page.getByRole('button', { name: 'Dismiss' }).click();
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Engine', exact: true }).click();
+    await expect(page.getByLabel('Device', { exact: true })).toHaveValue('cpu');
+  } finally {
+    await request.put('/api/config', { data: { engine_device } });
+  }
+});
+
+// Opening Settings reloads the config; what is being typed in General stays.
+test('settings: a reload keeps unsaved edits, and a list edit survives a change in between', async ({ page, request }) => {
+  const config = async () => (await request.get('/api/config')).json();
+  const before = await config();
+  await page.goto('/');
+  await expect(page.getByPlaceholder('Ask anything, @ to mention, / for commands')).toBeVisible();
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/api/config', async (route) => {
+    if (route.request().method() === 'GET') await held;
+    await route.continue();
+  });
+  try {
+    await request.put('/api/config', { data: { auto_title: !before.auto_title } });
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    const sessions = page.getByLabel('Sessions folder');
+    await sessions.fill('D:\\typed');
+    const title = page.getByLabel(/Name chats automatically/);
+    await expect(title).toBeChecked({ checked: before.auto_title });
+    release();
+    await expect(title).toBeChecked({ checked: !before.auto_title });
+    await expect(sessions).toHaveValue('D:\\typed');
+    await page.unroute('**/api/config');
+
+    // An Always allow lands between reading the list and saving it.
+    const card = { command: 'git log', folder: '*' };
+    let saves = 0;
+    await page.route('**/api/config/list', async (route) => {
+      if (saves++ === 0) await request.put('/api/config', { data: { always_allowed_commands: [...before.always_allowed_commands, card] } });
+      await route.continue();
+    });
+    await page.locator('nav').getByRole('button', { name: 'Permissions', exact: true }).click();
+    const list = page.getByTestId('always-allowed');
+    await list.getByLabel('Command start to add').fill('cargo check');
+    await list.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect.poll(async () => (await config()).always_allowed_commands).toEqual([...before.always_allowed_commands, card, { command: 'cargo check', folder: '*' }]);
+    expect(saves).toBe(2);
+  } finally {
+    release();
+    const { auto_title, always_allowed_commands } = before;
+    await request.put('/api/config', { data: { auto_title, always_allowed_commands } });
+  }
+});
+
 // Phase 7.9 gate (04-inference §3.2–3.5, decisions 0034–0035): Settings →
 // Models shows the model file's facts and a fit badge; setting Experts on CPU
 // makes it Unknown with a note; Benchmark shows its result. The composer

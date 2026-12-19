@@ -3,7 +3,7 @@
 
 use crate::profile::defaults::merge_json;
 
-use super::{api_err, ApiResult, AppState, TextBodyReq};
+use super::{api_code, api_err, ApiResult, AppState, TextBodyReq};
 use crate::library::migrate::migrate_from;
 use crate::library::{damaged_folders, list_sessions};
 use crate::platform::hardware::probe_hardware;
@@ -99,15 +99,46 @@ pub(crate) async fn put_cfg_ep(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<AppConfig>> {
+    change_config(&state, |saved| {
+        merge_json(saved, body);
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListReq {
+    key: String,
+    was: Value,
+    now: Value,
+}
+
+/// Replace one list setting, only if it is still the list the change was
+/// made from: else `409 list_changed`, and the client applies its change to
+/// the new list. An *Always allow* on a card can't be lost in between.
+pub(crate) async fn put_cfg_list_ep(State(state): State<AppState>, Json(body): Json<ListReq>) -> ApiResult<Json<AppConfig>> {
+    change_config(&state, |saved| {
+        let Some(list) = saved.get_mut(&body.key).filter(|v| v.is_array() && body.now.is_array()) else {
+            return Err(api_err(StatusCode::BAD_REQUEST, format!("{} is not a list setting", body.key)));
+        };
+        if *list != body.was {
+            return Err(api_code(StatusCode::CONFLICT, "list_changed", format!("{} changed meanwhile", body.key)));
+        }
+        *list = body.now;
+        Ok(())
+    })
+}
+
+/// Read, change, check and save the config under the write lock.
+fn change_config(state: &AppState, change: impl FnOnce(&mut Value) -> ApiResult<()>) -> ApiResult<Json<AppConfig>> {
     let _write = crate::profile::config::config_write_lock();
     let current = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let saved_list = current.always_allowed_commands.clone();
     let mut merged = serde_json::to_value(current)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    merge_json(&mut merged, body);
+    change(&mut merged)?;
     crate::profile::config::check_agent_ranges(&merged).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    check_new_allowed(&state, &saved_list, &merged)?;
+    check_new_allowed(state, &saved_list, &merged)?;
     let cfg = AppConfig::from_partial(merged)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid config: {e}")))?;
     save_config(&state.paths, cfg)

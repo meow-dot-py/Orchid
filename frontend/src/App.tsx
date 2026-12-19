@@ -61,6 +61,13 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
 
   const [config, setConfig] = useState<AppConfig | null>(null);
+  // Something other than this page's Settings changed the config.
+  const refreshConfig = useCallback(() => {
+    api.getConfig().then(setConfig).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (settingsOpen) refreshConfig();
+  }, [settingsOpen, refreshConfig]);
   const [models, setModels] = useState<ModelProfile[]>([]);
   const [familyEfforts, setFamilyEfforts] = useState<FamilyEffort[]>([]);
   // Downloads saved by an earlier run (paused ones resume from Settings).
@@ -639,7 +646,7 @@ export default function App() {
                 await chat.approve(aid, approved, alwaysAllow);
                 setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
                 // The list changed on the server: Settings must not send the old one back.
-                api.getConfig().then(setConfig).catch(() => {});
+                refreshConfig();
                 return;
               }
               setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
@@ -692,6 +699,7 @@ export default function App() {
                     setSettingsOpen(true);
                   }}
                   onToast={showToast}
+                  onFixed={refreshConfig}
                 />
               </div>
             </div>

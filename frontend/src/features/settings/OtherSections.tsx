@@ -137,6 +137,7 @@ export function EngineSection({
               }}
               onOpenEngine={() => document.getElementById('engine-download-guide')?.setAttribute('open', '')}
               onToast={onToast}
+              onFixed={() => void api.getConfig().then(onConfigSaved).catch(() => {})}
             />
           )}
           {engine.notice && <div className="text-[11.5px] text-orchid-amber">{engine.notice}</div>}
@@ -264,7 +265,6 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
   const add = async (command: string, where = folder) => {
     const c = command.trim().split(/\s+/).join(' ');
     if (!c) return;
-    if (list.some((e) => e.command === c && e.folder === where)) return;
     if (await save((saved) => (saved.some((e) => e.command === c && e.folder === where) ? saved : [...saved, { command: c, folder: where }]))) setDraft('');
   };
   const folders = Array.from(new Set([...info.folders, ...list.map((e) => e.folder).filter((f) => f && f !== '*')]));
@@ -288,7 +288,8 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
               onChange={(ev) => {
                 // Read now: by the time the change runs, the select shows the old value again.
                 const to = ev.target.value;
-                void save((saved) => saved.map((x) => (same(x, e) ? { ...x, folder: to } : x)));
+                // Moving onto a folder that already has this command leaves one entry.
+                void save((saved) => saved.map((x) => (same(x, e) ? { ...x, folder: to } : x)).filter((x, i, all) => all.findIndex((y) => same(x, y)) === i));
               }}
               className={selectCls}
               title={folderLabel(e.folder)}

@@ -112,6 +112,7 @@ export function changedSettings(base: AppConfig, next: AppConfig): Partial<AppCo
 
 // Settings saves run one at a time, in the order they were made, so a
 // list change always starts from the result of the save before it.
+const LIST_SAVE_TRIES = 5;
 let configQueue: Promise<unknown> = Promise.resolve();
 function queuedConfig<T>(job: () => Promise<T>): Promise<T> {
   const run = configQueue.then(job, job);
@@ -122,18 +123,26 @@ function queuedConfig<T>(job: () => Promise<T>): Promise<T> {
 export const api = {
   bootstrap: () => req<BootstrapPayload>('/api/bootstrap'),
 
-  getConfig: () => req<AppConfig>('/api/config'),
+  /** In the queue too, so an older answer never replaces a newer save. */
+  getConfig: () => queuedConfig(() => req<AppConfig>('/api/config')),
   /** Save only the settings that changed: the server merges them into the
    *  saved config (objects key by key, lists whole) and returns the result.
    *  Never send the whole config: a stale copy would undo other changes. */
   saveConfig: (patch: ConfigPatch) => queuedConfig(() => req<AppConfig>('/api/config', put(patch))),
   /** Change one list setting. A list is saved whole, so the change starts
-   *  from the saved list, not from a copy the page may hold from earlier. */
+   *  from the saved list; if that one changed meanwhile (an Always allow on a
+   *  card), the server refuses and the change is made again on the new one. */
   updateConfigList: <K extends ConfigListKey>(key: K, change: (list: NonNullable<AppConfig[K]>) => NonNullable<AppConfig[K]>) =>
     queuedConfig(async () => {
-      const saved = await req<AppConfig>('/api/config');
-      const list = (saved[key] ?? []) as NonNullable<AppConfig[K]>;
-      return req<AppConfig>('/api/config', put({ [key]: change(list) }));
+      for (let tries = LIST_SAVE_TRIES; ; tries--) {
+        const saved = await req<AppConfig>('/api/config');
+        const was = (saved[key] ?? []) as NonNullable<AppConfig[K]>;
+        try {
+          return await req<AppConfig>('/api/config/list', put({ key, was, now: change(was) }));
+        } catch (e) {
+          if (tries <= 1 || !(e instanceof ApiError) || e.code !== 'list_changed') throw e;
+        }
+      }
     }),
   getAgentConfig: () => req<AgentConfigInfo>('/api/config/agent'),
 

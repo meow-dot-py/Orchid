@@ -774,7 +774,7 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
         agent_id: None,
         agent_rounds: None,
         allowed_by: None,
-        wire_extras: Default::default(),
+        wire_extras: crate::inference::providers::tool_call_extras_of(tc),
     };
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
     rec
@@ -803,7 +803,7 @@ fn log_request(
     };
     let mut logged_payload = payload.clone();
     crate::inference::anthropic::strip_private(&mut logged_payload);
-    crate::inference::providers::keep_tool_call_extras(&mut logged_payload, &ep.tool_call_extras);
+    crate::inference::providers::fit_tool_call_extras(&mut logged_payload, &ep.tool_call_extras);
     ctx.requests.push(
         ctx.session_id,
         RequestRecord {

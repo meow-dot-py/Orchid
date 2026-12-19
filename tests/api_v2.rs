@@ -104,6 +104,15 @@ async fn mock_anthropic(AxumState(st): AxumState<Mock>, headers: axum::http::Hea
 
 async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> Response {
     st.seen.lock().unwrap().push(body.clone());
+    // Like Gemini 3: the first call of each step since the last user message
+    // needs a signature.
+    if body["model"] == "gem" {
+        let msgs = body["messages"].as_array().unwrap();
+        let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+        if msgs[start..].iter().any(|m| m["tool_calls"].is_array() && !m["tool_calls"][0]["extra_content"]["google"]["thought_signature"].is_string()) {
+            return Response::builder().status(400).body(Body::from("Function call is missing a thought_signature")).unwrap();
+        }
+    }
     // Sub-agents (fresh context, own system prompt) answer from their task,
     // independent of the main script: "SLOW" waits 800 ms, "HANG" 30 s,
     // "WRITE" first tries write_file.
@@ -2719,4 +2728,43 @@ async fn test_gemini_tool_calls_keep_their_signature() {
     assert_eq!(body["model"], "oth");
     assert!(tcs.as_array().unwrap().iter().all(|c| c.get("extra_content").is_none()), "{tcs}");
     assert!(!body["messages"].to_string().contains("\"tool_calls\":null"));
+
+    // Continue stays in the same turn, so Gemini checks its steps again:
+    // a blocked repeat keeps its signature in the saved chat.
+    let signed = |id: &str| json!({ "id": id, "type": "function", "extra_content": sig, "function": { "name": "calc", "arguments": "{\"expression\":\"3+3\"}" } });
+    let continues = |sid: String| {
+        let h = &h;
+        async move {
+            h.mock.script.lock().unwrap().push_back(Script::Text("the end"));
+            let r = h.post(&format!("/sessions/{sid}/turns"), json!({ "mode": "continue" })).await;
+            assert_eq!(r.status(), 202);
+            let t = r.json::<Value>().await.unwrap()["turn_id"].as_str().unwrap().to_string();
+            let fin = h.finished(&t).await;
+            assert_eq!(fin["data"]["stop_reason"], "done", "{fin}");
+        }
+    };
+    set_model("gem").await;
+    {
+        let mut s = h.mock.script.lock().unwrap();
+        for i in 0..4 {
+            s.push_back(Script::RawDeltas(vec![signed(&format!("call_r{i}"))]));
+        }
+        s.push_back(Script::Length("cut"));
+    }
+    let t = h.send(&sid, "repeat", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["message"]["rounds"][3]["tool_calls"][0]["status"], "blocked", "{fin}");
+    continues(sid.clone()).await;
+    let steps = h.mock.seen.lock().unwrap().iter().rev().find(|b| b["stream"] == true).unwrap()["messages"].clone();
+    let blocked = steps.as_array().unwrap().iter().find(|m| m["tool_calls"][0]["id"] == "call_r3").unwrap().clone();
+    assert_eq!(blocked["tool_calls"][0]["extra_content"], sig);
+
+    // A step another model made gets Google's stand-in when Gemini continues
+    // the turn.
+    set_model("oth").await;
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "calc", args: json!({ "expression": "4+4" }) }, Script::Length("cut")]);
+    let t = h.send(&sid, "start elsewhere", json!([])).await;
+    h.finished(&t).await;
+    set_model("gem").await;
+    continues(sid.clone()).await;
 }

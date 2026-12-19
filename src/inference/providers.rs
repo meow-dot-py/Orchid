@@ -64,12 +64,11 @@ pub fn presets() -> Value {
 }
 
 /// `tool_call_extras` of the shipped preset for `kind` (04 §1.2).
-pub fn preset_tool_call_extras(kind: &str) -> Vec<String> {
+pub fn preset_tool_call_extras(kind: &str) -> Map<String, Value> {
     presets()["presets"]
         .as_array()
         .and_then(|a| a.iter().find(|p| p["kind"] == kind))
-        .and_then(|p| p["tool_call_extras"].as_array())
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .and_then(|p| p["tool_call_extras"].as_object().cloned())
         .unwrap_or_default()
 }
 
@@ -78,20 +77,29 @@ const TOOL_CALL_KEYS: [&str; 3] = ["id", "type", "function"];
 
 /// The fields of a tool call beyond the standard ones (and the stream's
 /// `index`), kept so they can go back to the provider that sent them.
+/// Nulls say nothing and are left out.
 pub fn tool_call_extras_of(tc: &Value) -> Map<String, Value> {
     tc.as_object()
-        .map(|o| o.iter().filter(|(k, _)| !TOOL_CALL_KEYS.contains(&k.as_str()) && k.as_str() != "index").map(|(k, v)| (k.clone(), v.clone())).collect())
+        .map(|o| o.iter().filter(|(k, v)| !TOOL_CALL_KEYS.contains(&k.as_str()) && k.as_str() != "index" && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default()
 }
 
-/// Drop tool-call fields `keep` doesn't name from every assistant message:
-/// one provider's extras (Gemini's signature) must not reach another.
-pub fn keep_tool_call_extras(payload: &mut Value, keep: &[String]) {
+/// Make replayed tool calls fit this provider: drop the fields `extras`
+/// doesn't name (one provider's signature must not reach another), and give
+/// the first call of each step in the current turn the stand-in for a named
+/// field it lacks (a step another model made; Gemini checks only those).
+pub fn fit_tool_call_extras(payload: &mut Value, extras: &Map<String, Value>) {
     // `get_mut`, not `[..]`: indexing would add a null key where it is missing.
-    for m in payload.get_mut("messages").and_then(|v| v.as_array_mut()).into_iter().flatten() {
-        for tc in m.get_mut("tool_calls").and_then(|v| v.as_array_mut()).into_iter().flatten() {
-            if let Some(o) = tc.as_object_mut() {
-                o.retain(|k, _| TOOL_CALL_KEYS.contains(&k.as_str()) || keep.iter().any(|x| x == k));
+    let Some(msgs) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else { return };
+    let turn_start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+    for (i, m) in msgs.iter_mut().enumerate() {
+        for (n, tc) in m.get_mut("tool_calls").and_then(|v| v.as_array_mut()).into_iter().flatten().enumerate() {
+            let Some(o) = tc.as_object_mut() else { continue };
+            o.retain(|k, _| TOOL_CALL_KEYS.contains(&k.as_str()) || extras.contains_key(k));
+            if n == 0 && i > turn_start {
+                for (k, stand_in) in extras.iter().filter(|(_, v)| !v.is_null()) {
+                    o.entry(k.clone()).or_insert_with(|| stand_in.clone());
+                }
             }
         }
     }
@@ -165,8 +173,9 @@ pub struct Endpoint {
     /// The native Anthropic Messages API instead of the OpenAI wire.
     pub anthropic: bool,
     /// Tool-call fields this provider needs back on the next request
-    /// (`tool_call_extras` in its preset; Gemini's thought signature).
-    pub tool_call_extras: Vec<String>,
+    /// (`tool_call_extras` in its preset; Gemini's thought signature), each
+    /// with the stand-in to send when a call has none.
+    pub tool_call_extras: Map<String, Value>,
     /// Local only: the engine's live port and config's, so the URL follows a
     /// reload onto another port (decision 0030).
     pub local_port: Option<(std::sync::Arc<std::sync::atomic::AtomicU16>, u16)>,
@@ -283,7 +292,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
             model_name: model.id.clone(),
             headers: HeaderMap::new(),
             anthropic: false,
-            tool_call_extras: Vec::new(),
+            tool_call_extras: Map::new(),
             local_port: Some((paths.llama_port_now.clone(), cfg.llama_port)),
         });
     }

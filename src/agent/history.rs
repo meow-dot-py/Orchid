@@ -99,7 +99,15 @@ pub(crate) fn estimate_tokens(wire: &[Value], per_image: u32) -> u32 {
                     }
                 }
             }
-            None => chars += m.to_string().len(),
+            None => {
+                chars += m.to_string().len();
+                // A provider's own fields (Gemini's signature) aren't text the
+                // model reads, and other providers never get them (04 §1.2).
+                for tc in m["tool_calls"].as_array().into_iter().flatten() {
+                    let extras = crate::inference::providers::tool_call_extras_of(tc);
+                    chars = chars.saturating_sub(extras.iter().map(|(k, v)| k.len() + v.to_string().len()).sum());
+                }
+            }
         }
     }
     ((chars / 3) as u32).saturating_add(images.saturating_mul(per_image))
@@ -327,6 +335,22 @@ mod tests {
     use crate::library::{create_session, write_file_bytes, write_file_text, NewSession, UserMessage};
     use chrono::FixedOffset;
     use tempfile::TempDir;
+
+    /// A provider's signature isn't text the model reads: it must not eat
+    /// the context of the next model in the chat (04 §1.2).
+    #[test]
+    fn signatures_are_not_counted_as_context() {
+        let msg = |extra: Value| {
+            let mut c = json!({ "id": "a", "type": "function", "function": { "name": "calc", "arguments": "{}" } });
+            if !extra.is_null() {
+                c["extra_content"] = extra;
+            }
+            vec![json!({ "role": "assistant", "content": "", "tool_calls": [c] })]
+        };
+        let plain = estimate_tokens(&msg(Value::Null), 0);
+        let signed = estimate_tokens(&msg(json!({ "google": { "thought_signature": "x".repeat(30_000) } })), 0);
+        assert!(signed <= plain + 2, "{signed} vs {plain}");
+    }
 
     #[test]
     fn format_wire_timestamp_handles_offsets_rollover_and_invalid() {

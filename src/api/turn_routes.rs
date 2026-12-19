@@ -82,6 +82,9 @@ pub(crate) async fn start_turn_ep(
         // and won't be until the turn ends (03 §3.1).
         let lock = state.session_locks.lock_for(&id);
         let _g = lock.lock().await;
+        if state.session_locks.is_deleted(&id) {
+            return Err(api_err(StatusCode::NOT_FOUND, "This chat was deleted"));
+        }
         state.controller.start_turn(&id, &turn_id, !cloud).map_err(|r| api_code(StatusCode::CONFLICT, r.code(), r.message()))?
     };
     state.bus.publish(
@@ -116,16 +119,17 @@ pub(crate) async fn start_turn_ep(
         };
         stream_chat_turn(ctx, &body.text, &body.mentions).await;
         // Deleted before this turn had ended: whatever it still wrote goes.
-        if let Some(folder) = st.session_locks.deleted_folder(&sid) {
-            let tmp = st.paths.scratch_tmp_dir().join(&sid);
-            let _ = tokio::task::spawn_blocking(move || crate::platform::paths::purge_dir(&folder) + crate::platform::paths::purge_dir(&tmp)).await;
-            st.requests.forget(&sid);
-            st.bus.forget(&sid);
-            return;
-        }
+        // Under the lock: a delete still at work has not decided yet.
         {
             let lock = st.session_locks.lock_for(&sid);
             let _g = lock.lock().await;
+            if let Some(folder) = st.session_locks.deleted_folder(&sid) {
+                let (paths, id) = (st.paths.clone(), sid.clone());
+                let _ = tokio::task::spawn_blocking(move || crate::library::purge_leftovers(&paths, &id, &folder)).await;
+                st.requests.forget(&sid);
+                st.bus.forget(&sid);
+                return;
+            }
             if !st.session_locks.is_deleted(&sid) && !st.controller.session_busy(&sid) {
                 let _ = finish_pending_rename(&st.paths, &sid);
             }

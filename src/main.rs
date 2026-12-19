@@ -290,7 +290,7 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    orchid::library::drop_unfinished_keeps(&paths);
+    orchid::library::drop_unfinished(&paths);
     orchid::library::retry_pending_renames(&paths);
     // Chat copies that earlier builds left (03-storage §3.3).
     match orchid::platform::old_copies::clean(&paths) {

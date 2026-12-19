@@ -22,7 +22,7 @@ pub use files::{
     delete_file, list_files, open_file_in_windows, read_file_bytes, write_file_bytes,
     write_file_text,
 };
-pub use keep::{drop_unfinished_keeps, keep_session, KeepError};
+pub use keep::{keep_session, KeepError};
 pub use locks::SessionLocks;
 pub use messages::{append_message, read_messages, rewrite_messages, truncate_messages};
 pub use recap::{read_recap, read_shared_recap, write_recap};
@@ -32,9 +32,9 @@ pub use schema::{
     StopReason, ToolCallRecord, ToolStatus, UserMessage,
 };
 pub use store::{
-    create_session, create_session_in, damaged_folders, delete_session, finish_pending_rename, get_meta, list_incognito,
+    create_session, create_session_in, damaged_folders, delete_session, drop_unfinished, finish_pending_rename, get_meta, list_incognito,
     list_sessions, locate,
-    reload_about_me, rename_folder_for_title, retry_pending_renames, save_meta, scan, update_meta,
+    reload_about_me, rename_folder_for_title, retry_pending_renames, purge_leftovers, save_meta, scan, update_meta,
     update_meta_with,
     NewSession,
 };

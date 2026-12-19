@@ -5,6 +5,7 @@
 use super::ids::{folder_base_name, unique_folder_name};
 use super::schema::SessionMeta;
 use super::store::{get_meta, locate, remember, KEEPING, SESSION_FILE, UNTITLED};
+use crate::platform::in_use;
 use crate::platform::paths::{purge_dir, write_json_atomic, RuntimePaths};
 use std::fs;
 use std::io;
@@ -29,6 +30,8 @@ pub fn keep_session(paths: &RuntimePaths, id: &str) -> Result<SessionMeta, KeepE
         return Err(KeepError::NotIncognito);
     }
     meta.incognito = false;
+    // Quitting waits for the copy.
+    let _keeping = paths.incognito.keeping();
     let sessions = paths.sessions_dir();
     let staging = sessions.join(format!("{KEEPING}{id}"));
     let target = (|| {
@@ -43,6 +46,12 @@ pub fn keep_session(paths: &RuntimePaths, id: &str) -> Result<SessionMeta, KeepE
         write_json_atomic(&staging.join(SESSION_FILE), &meta)?;
         let target = sessions.join(unique_folder_name(&sessions, &folder_base_name(&meta.created_at, &meta.title, UNTITLED)));
         rename_patiently(&staging, &target)?;
+        // Until the original is gone as a chat, it is the one Orchid finds:
+        // what is written next would go with it. So it goes, or nothing is kept.
+        if let Err(e) = patiently(|| fs::remove_file(from.join(SESSION_FILE))) {
+            purge_dir(&target);
+            return Err(in_use::explain(e, SESSION_FILE));
+        }
         Ok(target)
     })()
     .map_err(|e| {
@@ -50,19 +59,9 @@ pub fn keep_session(paths: &RuntimePaths, id: &str) -> Result<SessionMeta, KeepE
         KeepError::Copy(e)
     })?;
     // From here the copy in Sessions/ is the chat.
-    let _ = fs::remove_file(from.join(SESSION_FILE));
     purge_dir(&from);
     remember(paths, id, &target);
     Ok(meta)
-}
-
-/// Copies a crash left half done. Their chats were incognito, so they are
-/// gone as any other.
-pub fn drop_unfinished_keeps(paths: &RuntimePaths) {
-    let Ok(rd) = fs::read_dir(paths.sessions_dir()) else { return };
-    for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(KEEPING)) {
-        purge_dir(&e.path());
-    }
 }
 
 /// Copy `src` into `dst`; returns files and bytes. Anything that can't be
@@ -102,15 +101,21 @@ fn count_tree(dir: &Path) -> io::Result<(u64, u64)> {
     Ok(sum)
 }
 
-/// A virus scanner may hold a file it has just seen written for a moment.
 fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
-    let mut last = fs::rename(from, to);
+    patiently(|| fs::rename(from, to))
+}
+
+/// Try for about a second: a virus scanner may hold a file it has just seen
+/// written, or a command that was stopped is still letting go of it.
+pub(super) fn patiently(mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut last = act();
     for _ in 0..10 {
-        if last.is_ok() {
-            break;
+        match &last {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => break,
         }
         std::thread::sleep(Duration::from_millis(100));
-        last = fs::rename(from, to);
+        last = act();
     }
     last
 }

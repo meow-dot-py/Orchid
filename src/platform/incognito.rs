@@ -7,8 +7,8 @@ use super::paths::purge_dir;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Held while a run is made and while dead runs are claimed, so a sweep
@@ -18,11 +18,18 @@ const SWEEP_LOCK: &str = "sweep.lock";
 /// while deleting).
 const SWEEP_TRIES: u32 = 50;
 const SWEEP_WAIT: Duration = Duration::from_millis(100);
+/// How long quitting waits for a chat being kept; the exit watchdog
+/// (02-architecture §1) is longer.
+const KEEP_WAIT: Duration = Duration::from_secs(8);
 
 /// This process's run, made the first time a chat needs it. Shared by every
 /// clone of `RuntimePaths`.
 #[derive(Debug, Clone, Default)]
-pub struct IncognitoRun(Arc<Mutex<Option<Run>>>);
+pub struct IncognitoRun {
+    run: Arc<Mutex<Option<Run>>>,
+    /// Read while a chat is being kept: its source must outlive the copy.
+    keeping: Arc<RwLock<()>>,
+}
 
 #[derive(Debug)]
 struct Run {
@@ -52,13 +59,13 @@ fn take_sweep_lock(root: &Path) -> io::Result<File> {
 impl IncognitoRun {
     /// This run's folder, if a chat has needed one.
     pub fn dir(&self) -> Option<PathBuf> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dir.clone())
+        self.run.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dir.clone())
     }
 
     /// This run's folder, made and locked on first use. Without its lock
     /// another Orchid would delete it, so a lock that can't be had is an error.
     pub fn open(&self, root: &Path) -> io::Result<PathBuf> {
-        let mut run = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = run.as_ref() {
             return Ok(r.dir.clone());
         }
@@ -75,11 +82,20 @@ impl IncognitoRun {
         Ok(dir)
     }
 
+    /// Hold this while copying a chat out of the run.
+    pub fn keeping(&self) -> RwLockReadGuard<'_, ()> {
+        self.keeping.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Delete this run's chats. What another program still holds open keeps
     /// its lock file, now free, so the next start deletes it. Returns how
     /// many files are left.
     pub fn close(&self, tries: u32) -> usize {
-        let Some(run) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() else { return 0 };
+        let until = Instant::now() + KEEP_WAIT;
+        while matches!(self.keeping.try_write(), Err(std::sync::TryLockError::WouldBlock)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() else { return 0 };
         let mut left = purge_dir(&run.dir);
         for _ in 1..tries {
             if !run.dir.exists() {
@@ -191,15 +207,41 @@ mod tests {
         assert!(c.exists());
     }
 
-    /// A run that can't have its lock is refused, not opened unlocked.
+    /// Quitting waits for a chat that is being kept.
     #[test]
-    fn no_lock_no_run() {
+    fn closing_waits_for_a_keep() {
         let t = TempDir::new().unwrap();
         let root = t.path().join("incognito");
-        fs::write(&root, "a file where the folder should be").unwrap();
         let run = IncognitoRun::default();
-        assert!(run.open(&root).is_err());
-        assert_eq!(run.dir(), None);
+        let c = chat(&run.open(&root).unwrap(), "A");
+        let guard = run.keeping();
+        let closer = { let r = run.clone(); std::thread::spawn(move || r.close(1)) };
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(c.exists());
+        drop(guard);
+        assert_eq!(closer.join().unwrap(), 0);
+        assert!(!c.exists());
+    }
+
+    /// Read-only files and folders go too; a link's target stays.
+    #[test]
+    fn purge_takes_read_only_and_leaves_link_targets() {
+        let t = TempDir::new().unwrap();
+        let c = chat(t.path(), "A");
+        for p in [c.join("files").join("a.txt"), c.join("files")] {
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            if cfg!(windows) {
+                perms.set_readonly(true);
+                fs::set_permissions(&p, perms).unwrap();
+            }
+        }
+        let outside = chat(t.path(), "outside");
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(c.join("link")).arg(&outside).output().unwrap().status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, c.join("link")).unwrap();
+        assert_eq!(purge_dir(&c), 0);
+        assert!(!c.exists() && outside.join("files").join("a.txt").exists());
     }
 
     /// A file another program holds doesn't keep the others on disk.

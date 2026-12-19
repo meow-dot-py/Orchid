@@ -11,7 +11,7 @@ use super::schema::{
 use super::utc_now_iso;
 use crate::inference::Effort;
 use crate::platform::paths::{
-    purge_dir, read_json_file, remove_dir_all_force, to_slash_string, write_json_atomic, write_text_atomic,
+    purge_dir, read_json_file, to_slash_string, write_json_atomic, write_text_atomic,
     RuntimePaths,
 };
 use crate::profile::config::load_config;
@@ -43,9 +43,35 @@ fn index() -> &'static Mutex<Index> {
 
 /// A chat being kept, until its copy is complete (03-storage §3.2).
 pub(super) const KEEPING: &str = ".keeping-";
+/// A chat being deleted, out of the way of every list.
+const DELETING: &str = ".deleting-";
 
+/// `.keeping-<id>` or `.deleting-<id>`: ours, and not a chat.
 fn is_staging(folder: &Path) -> bool {
-    folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(KEEPING))
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    [KEEPING, DELETING].iter().any(|p| name.strip_prefix(p).is_some_and(super::ids::is_valid_id))
+}
+
+/// Startup pass: copies and deletions a crash left half done.
+pub fn drop_unfinished(paths: &RuntimePaths) {
+    let Ok(rd) = fs::read_dir(paths.sessions_dir()) else { return };
+    for folder in rd.flatten().map(|e| e.path()).filter(|p| is_staging(p)) {
+        purge_dir(&folder);
+    }
+}
+
+/// Held while a folder is being made into a chat, so that cleaning up after
+/// another chat that had the same name can't take it for leftovers.
+static MAKING: Mutex<()> = Mutex::new(());
+
+/// Delete what a turn wrote back after its chat `id` was deleted. The name
+/// may belong to a new chat by now: that one is left alone.
+pub fn purge_leftovers(paths: &RuntimePaths, id: &str, folder: &Path) {
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !folder.join(SESSION_FILE).exists() {
+        purge_dir(folder);
+    }
+    purge_dir(&paths.scratch_tmp_dir().join(id));
 }
 
 /// Every readable session folder with its metadata. Incognito chats are
@@ -168,6 +194,7 @@ pub fn create_session_in(paths: &RuntimePaths, req: NewSession<'_>, incognito: b
 
     let now = utc_now_iso();
     let id = new_ulid();
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     let folder = if incognito {
         paths.incognito.open(&paths.incognito_root()).map_err(|e| format!("Can't open an incognito chat: {e}"))?.join(&id)
     } else {
@@ -363,7 +390,9 @@ pub fn retry_pending_renames(paths: &RuntimePaths) -> usize {
 
 /// Delete a chat with its copies elsewhere (03-storage §3.3). An incognito
 /// chat goes as far as it can: returns how many of its files another program
-/// holds open (they go at exit or at the next start).
+/// holds open (they go at exit or at the next start). A normal one goes whole
+/// or not at all: its folder is first renamed, which Windows refuses while
+/// anything in it is open.
 pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<usize> {
     let folder = locate(paths, id)?;
     let tmp = paths.chat_tmp_dir(id);
@@ -372,8 +401,13 @@ pub fn delete_session(paths: &RuntimePaths, id: &str) -> io::Result<usize> {
         fs::remove_file(folder.join(SESSION_FILE))?;
         purge_dir(&folder)
     } else {
-        remove_dir_all_force(&folder)?;
-        0
+        let aside = folder.with_file_name(format!("{DELETING}{id}"));
+        super::keep::patiently(|| fs::rename(&folder, &aside)).map_err(|e| match e.kind() {
+            // What Windows answers for a folder with an open file in it.
+            io::ErrorKind::PermissionDenied => io::Error::new(io::ErrorKind::ResourceBusy, crate::platform::in_use::message("A file of this chat")),
+            _ => e,
+        })?;
+        purge_dir(&aside)
     };
     purge_dir(&tmp);
     forget(paths, id);

@@ -514,11 +514,16 @@ pub fn remove_dir_all_force(path: &Path) -> io::Result<()> {
 
 /// Delete a folder (or file) as far as possible: something another program
 /// holds open doesn't keep the rest on disk. Links are removed, never
-/// followed. Returns how many files are left.
+/// followed. Returns how many are left.
 pub fn purge_dir(path: &Path) -> usize {
     let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.permissions().readonly() && !meta.file_type().is_symlink() {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // as in clear_readonly_recursive
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
     if !meta.is_dir() {
-        clear_readonly_recursive(path);
         // A link to a folder is removed as a folder on Windows.
         return usize::from(fs::remove_file(path).is_err() && fs::remove_dir(path).is_err());
     }
@@ -528,7 +533,10 @@ pub fn purge_dir(path: &Path) -> usize {
             left += purge_dir(&e.path());
         }
     }
-    let _ = fs::remove_dir(path);
+    // A folder that stays counts too: its name may say something.
+    if fs::remove_dir(path).is_err() && left == 0 {
+        left = 1;
+    }
     left
 }
 

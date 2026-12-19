@@ -3038,8 +3038,11 @@ async fn test_keep_an_incognito_chat() {
     let boot = h.get("/bootstrap").await;
     assert_eq!((&boot["sessions"], &boot["damaged_sessions"]), (&json!([]), &json!([])));
     assert_eq!(h.get("/sessions?query=zebracorn").await["sessions"], json!([]));
-    orchid::library::drop_unfinished_keeps(&h.paths);
-    assert!(!staging.exists());
+    let mine = sessions.join(".keeping-my notes");
+    std::fs::create_dir_all(&mine).unwrap();
+    orchid::library::drop_unfinished(&h.paths);
+    assert!(!staging.exists() && mine.exists(), "only what Orchid made");
+    std::fs::remove_dir(&mine).unwrap();
 
     // Uploads during the copy wait for it and land in the kept chat.
     let up = |n: usize| {
@@ -3101,12 +3104,14 @@ async fn test_deleting_mid_command_leaves_no_folder() {
         }
         let started = Instant::now();
         let r = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap();
-        // Without the wait a normal delete may find its files in use; asked again, it goes.
+        // Without the wait a normal delete may find its files in use: then
+        // nothing of it is gone, and asked again it goes.
         if r.status() != 200 {
-            assert!(!incognito && wait == 0, "{}", r.text().await.unwrap());
+            assert!(!incognito && wait == 0 && r.status() == 409, "{}", r.text().await.unwrap());
             h.finished(&t).await;
-            let again = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status();
-            assert!(again == 200 || again == 404, "{again}");
+            assert!((0..300).all(|i| folder.join("files").join(format!("{i}.txt")).exists()));
+            assert_eq!(h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status(), 200);
         }
         assert!(started.elapsed() < Duration::from_secs(9), "the command was stopped, not waited out");
         h.finished(&t).await;
@@ -3143,12 +3148,64 @@ async fn test_closing_with_a_file_open_elsewhere() {
 
     let sid = new_chat(&h, false).await;
     let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    std::fs::write(folder.join("files").join("a.txt"), "x").unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("session.json")).unwrap();
     let r = h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap();
     assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"]["code"].as_str()), (409, Some("file_in_use")));
+    assert!(folder.join("files").join("a.txt").exists(), "whole, not half deleted");
     drop(held);
     assert_eq!(h.c.delete(h.url(&format!("/sessions/{sid}"))).send().await.unwrap().status(), 200);
     assert!(!folder.exists());
+
+    // Keep can't remove the original: it says so, and the chat is in one
+    // place only, still working.
+    let sid = new_chat(&h, true).await;
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("session.json")).unwrap();
+    assert_eq!(h.post(&format!("/sessions/{sid}/keep"), json!({})).await.status(), 500);
+    let l = h.get("/sessions").await;
+    assert_eq!((l["sessions"].as_array().unwrap().len(), l["incognito"].as_array().unwrap().len()), (0, 1));
+    drop(held);
+    assert_eq!(h.post(&format!("/sessions/{sid}/keep"), json!({})).await.status(), 200);
+    assert!(orchid::library::locate(&h.paths, &sid).unwrap().starts_with(h.paths.sessions_dir()));
+}
+
+/// A turn that outlives its chat cleans up after itself, but the folder name
+/// may be a new chat's by then.
+#[tokio::test]
+async fn test_late_cleanup_leaves_a_new_chat_with_the_same_name() {
+    let h = H::new().await;
+    let sid = new_chat(&h, false).await;
+    let folder = orchid::library::locate(&h.paths, &sid).unwrap();
+    orchid::library::delete_session(&h.paths, &sid).unwrap();
+    let next = new_chat(&h, false).await;
+    assert_eq!(orchid::library::locate(&h.paths, &next).unwrap(), folder, "the name is free again");
+    std::fs::write(folder.join("files").join("mine.txt"), "x").unwrap();
+    orchid::library::purge_leftovers(&h.paths, &sid, &folder);
+    assert!(folder.join("files").join("mine.txt").exists());
+    assert_eq!(h.get(&format!("/sessions/{next}")).await["session"]["id"], next.as_str());
+    // Real leftovers do go.
+    h.c.delete(h.url(&format!("/sessions/{next}"))).send().await.unwrap();
+    std::fs::create_dir_all(folder.join("checkpoints")).unwrap();
+    orchid::library::purge_leftovers(&h.paths, &next, &folder);
+    assert!(!folder.exists());
+}
+
+/// Without its lock another Orchid would delete the chat, so it is refused,
+/// and never saved as a normal one instead.
+#[tokio::test]
+async fn test_no_lock_no_incognito_chat() {
+    let h = H::new().await;
+    std::fs::create_dir_all(h.paths.incognito_root()).unwrap();
+    let other = std::fs::File::create(h.paths.incognito_root().join("sweep.lock")).unwrap();
+    other.try_lock().unwrap();
+    let r = h.post("/sessions", json!({ "incognito": true })).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("Can't open an incognito chat"));
+    let l = h.get("/sessions").await;
+    assert_eq!((&l["sessions"], &l["incognito"]), (&json!([]), &json!([])));
+    drop(other);
+    new_chat(&h, true).await;
 }
 
 #[tokio::test]

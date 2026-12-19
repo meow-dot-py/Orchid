@@ -248,11 +248,15 @@ pub(crate) async fn delete_session_ep(
 async fn delete(state: AppState, id: String) -> ApiResult<Json<Value>> {
     locate(&state.paths, &id).map_err(not_found)?;
     state.session_locks.mark_deleted(&id);
-    state.controller.cancel_session(&id);
     // A turn that is still ending could write its files back (03 §3.3).
     let wait = load_config(&state.paths).map(|c| c.limits.delete_wait_s).unwrap_or(0);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-    while state.controller.session_busy(&id) && std::time::Instant::now() < until {
+    // Cancelled each time round: one may have started just now.
+    while state.controller.session_busy(&id) {
+        state.controller.cancel_session(&id);
+        if std::time::Instant::now() >= until {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     let lock = state.session_locks.lock_for(&id);
@@ -266,9 +270,12 @@ async fn delete(state: AppState, id: String) -> ApiResult<Json<Value>> {
         Err(e) => Err(e),
     }
     .map_err(|e| {
-        // Still there: it must go on working as a chat.
-        state.session_locks.unmark_deleted(&id);
-        super::io_api_err(&crate::platform::in_use::explain(e, "this chat's folder"))
+        // Still there: it must go on working as a chat. (Not found: another
+        // request deleted it meanwhile, and that stays so.)
+        if e.kind() != std::io::ErrorKind::NotFound {
+            state.session_locks.unmark_deleted(&id);
+        }
+        super::io_api_err(&e)
     })?;
     state.requests.forget(&id);
     state.bus.forget(&id);

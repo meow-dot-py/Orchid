@@ -690,7 +690,8 @@ fn merge_tool_call_delta(calls: &mut Vec<Value>, slots: &mut HashMap<u64, usize>
     let index = tc.get("index").and_then(|v| v.as_u64());
     let known = id.and_then(|id| calls.iter().position(|c| c["id"] == id));
     let current = match index {
-        Some(i) => slots.get(&i).copied(),
+        // An unseen index on a nameless piece belongs to the last call.
+        Some(i) => slots.get(&i).copied().or_else(|| calls.len().checked_sub(1).filter(|_| id.is_none() && name.is_none())),
         None => known.or(calls.len().checked_sub(1)),
     };
     let starts_new = id.is_some() && name.is_some() && known.is_none();
@@ -760,6 +761,9 @@ mod tests {
         let c = join(json!([{ "id": "a", "function": f("x", "1") }, { "function": { "arguments": "2" } }, { "id": "a", "function": { "arguments": "3" } }, { "id": "z", "function": { "arguments": "4" } }]));
         assert_eq!(c.len(), 1);
         assert_eq!(c[0]["function"]["arguments"], "1234");
+        // The first piece without an index, the rest with one.
+        let c = join(json!([{ "id": "a", "function": f("x", "1") }, { "index": 0, "function": { "arguments": "2" } }]));
+        assert_eq!(brief(&c), ["a:x12"]);
         // The id may come after the name; a null or empty extra erases nothing.
         let c = join(json!([{ "index": 0, "function": f("x", "") }, { "index": 0, "id": "late", "extra_content": { "s": 1 } }, { "index": 0, "extra_content": null }, { "index": 0, "extra_content": {} }]));
         assert_eq!(brief(&c), ["late:x"]);

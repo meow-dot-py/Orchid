@@ -63,13 +63,16 @@ pub fn presets() -> Value {
     serde_json::from_str(&defaults::text("provider-presets.json")).unwrap_or(Value::Null)
 }
 
-/// `tool_call_extras` of the shipped preset for `kind` (04 §1.2).
-pub fn preset_tool_call_extras(kind: &str) -> Map<String, Value> {
-    presets()["presets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|p| p["kind"] == kind))
-        .and_then(|p| p["tool_call_extras"].as_object().cloned())
-        .unwrap_or_default()
+/// `tool_call_extras` of the shipped preset for `kind` (04 §1.2), without
+/// the stand-ins for a model `no_stand_in_for` names.
+pub fn preset_tool_call_extras(kind: &str, model: &str) -> Map<String, Value> {
+    let all = presets();
+    let Some(preset) = all["presets"].as_array().and_then(|a| a.iter().find(|p| p["kind"] == kind)) else { return Map::new() };
+    let mut extras = preset["tool_call_extras"].as_object().cloned().unwrap_or_default();
+    if preset["no_stand_in_for"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).any(|s| model.starts_with(s)) {
+        extras.values_mut().for_each(|v| *v = Value::Null);
+    }
+    extras
 }
 
 /// Keys of a wire tool call that every OpenAI-style provider knows.
@@ -273,7 +276,7 @@ pub fn provider_endpoint(p: &ProviderConfig, creds: &CredentialStore) -> Result<
         model_name: String::new(),
         headers: headers_for(p, &key)?,
         anthropic,
-        tool_call_extras: preset_tool_call_extras(&p.kind),
+        tool_call_extras: Map::new(),
         local_port: None,
     })
 }
@@ -307,6 +310,7 @@ pub fn endpoint_for(paths: &RuntimePaths, cfg: &AppConfig, creds: &CredentialSto
     }
     let mut ep = provider_endpoint(p, creds)?;
     ep.model_name = model.remote_model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| model.id.clone());
+    ep.tool_call_extras = preset_tool_call_extras(&p.kind, &ep.model_name);
     Ok(ep)
 }
 
@@ -345,4 +349,35 @@ pub fn http_error(ep: &Endpoint, status: u16, body: &str) -> ProviderError {
         _ => format!("{} HTTP {status}", ep.label),
     };
     ProviderError::new(code, if clipped.is_empty() { what } else { format!("{what} {clipped}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gemini's stand-in goes only on the first unsigned call of each step
+    /// in the current turn, and never to Gemini 2 (04 §1.2).
+    #[test]
+    fn stand_in_signature_only_where_gemini_checks() {
+        use serde_json::json;
+        let step = |sig: Value| json!({ "role": "assistant", "tool_calls": [
+            { "id": "a", "type": "function", "function": {}, "extra_content": sig, "other": 1 }, { "id": "b", "type": "function", "function": {} }] });
+        let mut unsigned = step(Value::Null);
+        unsigned["tool_calls"][0].as_object_mut().unwrap().remove("extra_content");
+        let body = json!({ "messages": [{ "role": "user" }, unsigned.clone(), { "role": "user" }, unsigned, step(json!("real"))] });
+        let sent = |kind: &str, model: &str| {
+            let mut b = body.clone();
+            fit_tool_call_extras(&mut b, &preset_tool_call_extras(kind, model));
+            [1, 3, 4].map(|i| b["messages"][i]["tool_calls"].clone())
+        };
+        let [old, now, signed] = sent("gemini", "gemini-3.5-flash");
+        assert!(old[0].get("extra_content").is_none(), "earlier turns aren't checked");
+        assert!(now[0]["extra_content"]["google"]["thought_signature"].is_string() && now[1].get("extra_content").is_none());
+        assert_eq!(signed[0]["extra_content"], "real");
+        assert!(signed[0].get("other").is_none());
+        let [_, now, signed] = sent("gemini", "gemini-2.5-flash");
+        assert!(now[0].get("extra_content").is_none() && signed[0]["extra_content"] == "real");
+        let [_, now, signed] = sent("openai", "gpt");
+        assert!(now[0].get("extra_content").is_none() && signed[0].get("extra_content").is_none());
+    }
 }

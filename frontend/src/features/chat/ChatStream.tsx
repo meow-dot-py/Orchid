@@ -19,6 +19,7 @@ import {
 import type { ChatMessage, FlavorData, ToolStep } from '../../api/types';
 import type { TurnAction } from '../../api/wire';
 import { MarkdownView } from './MarkdownView';
+import { SentChanges } from './SentChanges';
 import { SubAgentCard } from './SubAgentCard';
 import { QuestionCard, type QuestionAnswer } from './QuestionCard';
 import { OrchidIcon } from '../../ui/OrchidIcon';
@@ -308,6 +309,8 @@ function ToolStepCard({
               })}
             </div>
           ) : (
+            <>
+            {step.preview.changes && <SentChanges changes={step.preview.changes} />}
             <pre className="text-obsidian-text whitespace-pre-wrap">
               {step.preview.command
                 ? `PS> ${step.preview.command}`
@@ -316,6 +319,7 @@ function ToolStepCard({
 
 ` : ''}${JSON.stringify(step.preview.args ?? step.args, null, 2)}`}
             </pre>
+            </>
           )}
         </div>
 

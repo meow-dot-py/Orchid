@@ -96,7 +96,7 @@ fn seed_targets(paths: &RuntimePaths) -> Vec<(String, std::path::PathBuf)> {
         ("flavor.json".to_string(), paths.flavor_json_path()),
         ("families.json".to_string(), paths.families_json_path()),
     ];
-    for rel in defaults::list("presets").into_iter().chain(defaults::list("commands")) {
+    for rel in ["presets", "commands", "skills"].into_iter().flat_map(defaults::list) {
         let target = paths.profile_dir().join(&rel);
         out.push((rel, target));
     }
@@ -137,6 +137,15 @@ pub fn shipped_file_hashes(paths: &RuntimePaths) -> Vec<(String, String, Vec<Str
             (rel, now, past)
         })
         .collect()
+}
+
+/// Whether `text` is a version of the shipped file `rel`, today's or an
+/// earlier one: nobody edited it.
+pub fn is_shipped_text(rel: &str, text: &str) -> bool {
+    static KNOWN: OnceLock<serde_json::Value> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| serde_json::from_str(&defaults::text("shipped-files.json")).expect("defaults/shipped-files.json is valid JSON"));
+    let hash = text_hash(text);
+    known[rel].as_array().into_iter().flatten().any(|h| h == hash.as_str())
 }
 
 /// At startup: a copy nobody edited follows the shipped file; an edited one

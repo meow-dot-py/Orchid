@@ -237,7 +237,8 @@ export default function App() {
   useEffect(() => {
     if (settingsOpen) return;
     api.listSkills(activeSession?.id).then((r) => setSkills(r.skills)).catch(() => setSkills([]));
-  }, [activeSession?.id, settingsOpen]);
+    // A skill can need a permission this chat has off.
+  }, [activeSession?.id, activeSession?.permissions?.agents, settingsOpen]);
 
   const enterEmptyState = useCallback((incognito = false) => {
     setIncognitoDraft(incognito);

@@ -18,6 +18,8 @@ export interface AppConfig {
   engine_preference: string[];
   models_dir: string;
   default_model_id: string;
+  /** Marked for the model as the preferred reviewer (05 §14); empty = it picks. */
+  reviewer_model_id?: string;
   auto_load_on_startup: boolean;
   about_me_default: boolean;
   auto_title: boolean;
@@ -328,6 +330,8 @@ export interface ToolStep {
     /** Generic previews (e.g. delegate): one line on what happens. */
     note?: string;
     args?: Record<string, unknown>;
+    /** delegate with `changes`: the files whose diff goes along (05 §13). */
+    changes?: { scope: 'turn' | 'chat'; files: SentChange[] };
   };
   is_subprocess?: boolean;
   started_at?: number;
@@ -347,7 +351,18 @@ export interface ToolStep {
     finished?: boolean;
     rounds_used?: number;
     files_opened?: string[];
+    /** The changed files it was given. */
+    changes?: { scope: string; files: string[] };
   };
+}
+
+/** One changed file a sub-agent gets: its diff, or only its name and why. */
+export interface SentChange {
+  path: string;
+  status: 'new' | 'changed' | 'deleted';
+  added: number | null;
+  removed: number | null;
+  left_out: string | null;
 }
 
 export interface TurnTelemetry {
@@ -480,6 +495,9 @@ export interface SkillInfo {
   source: 'profile' | 'folder' | 'linked';
   folder: string;
   on: boolean;
+  /** Comes with Orchid, and whether the user edited their copy. */
+  shipped: boolean;
+  edited: boolean;
   extra: Record<string, string>;
   warnings: string[];
 }
@@ -523,9 +541,15 @@ export interface ChangedFile {
   binary?: boolean;
 }
 
+/** A file an undo, redo or rewind left alone: it belongs to `folder`, which
+ *  the chat is not linked to now (05 §7). */
+export type LeftFile = ChangedFile & { folder: string };
+
 export interface CheckpointTurn {
   turn_id: string;
   at: string;
+  /** Where its linked files are, when the chat is linked elsewhere now. */
+  folder?: string | null;
   files: ChangedFile[];
 }
 

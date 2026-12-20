@@ -7,8 +7,9 @@
 //! while the main model waits; a cloud main may lend the engine to one local
 //! sub-agent. Cloud sub-agents run in parallel.
 
+use super::changes::{self, Changes, Scope};
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
-use super::history::estimate_tokens;
+use super::history::{estimate_tokens, CHARS_PER_TOKEN};
 use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
@@ -63,6 +64,8 @@ pub(super) struct Plan {
     pub(super) groups: HashSet<String>,
     pub(super) files: Vec<String>,
     pub(super) cloud: bool,
+    /// The diff to review, built before the approval card.
+    pub(super) changes: Option<Changes>,
 }
 
 fn target_of(tc_or_args: &Value) -> String {
@@ -163,11 +166,12 @@ fn availability(
 pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint) -> String {
     let models = load_models(ctx.paths).map(|r| r.models).unwrap_or_default();
     let families = load_families(ctx.paths);
+    let reviewer = load_config(ctx.paths).map(|c| c.reviewer_model_id).unwrap_or_default();
     let list: Vec<Value> = models
         .iter()
         .map(|m| {
             let avail = availability(ctx, main, main_ep, m);
-            json!({
+            let mut v = json!({
                 "id": m.id,
                 "label": m.label,
                 "provider": m.provider,
@@ -180,7 +184,12 @@ pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep
                 "available": avail.is_ok(),
                 "reason": avail.err().map(|(_, reason, _)| reason),
                 "current": m.id == main.id,
-            })
+            });
+            // The user's preferred reviewer (05 §14); never the model itself.
+            if m.id == reviewer && m.id != main.id {
+                v["reviewer"] = json!(true);
+            }
+            v
         })
         .collect();
     serde_json::to_string_pretty(&json!({ "models": list })).unwrap_or_default()
@@ -223,6 +232,7 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
         .unwrap_or(raw_effort);
     Ok(Plan {
         cloud: is_cloud(&target),
+        changes: None,
         effort,
         instructions: args.get("instructions").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
         files: args.get("files").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
@@ -230,6 +240,41 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
         task,
         target,
     })
+}
+
+/// The context a sub-agent on `target` gets: a local one shares the loaded
+/// model when the main model is local too.
+fn context_of(ctx: &TurnCtx<'_>, main: &ModelProfile, target: &ModelProfile) -> u32 {
+    if is_cloud(target) || is_cloud(main) {
+        target.default_ctx
+    } else {
+        ctx.engine.status().ctx
+    }
+}
+
+/// Everything of a `delegate` call that comes before its approval card:
+/// whether it can run, and the diff it asks for with `changes`.
+pub(super) async fn prepare(
+    ctx: &TurnCtx<'_>,
+    main: &ModelProfile,
+    main_ep: &Endpoint,
+    args: &Value,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Changes>, String> {
+    let plan = plan(ctx, main, main_ep, args)?;
+    let Some(scope) = Scope::from_args(args)? else { return Ok(None) };
+    let cfg = load_config(ctx.paths).unwrap_or_default();
+    let half_context = context_of(ctx, main, &plan.target) as usize * CHARS_PER_TOKEN / 2;
+    let limits = changes::Limits {
+        max_bytes: cfg.limits.delegate_changes_max_chars.min(half_context),
+        per_file: Duration::from_secs(cfg.limits.delegate_diff_timeout_s.max(1)),
+    };
+    let (paths, session_id, turn_id) = (ctx.paths.clone(), ctx.session_id.to_string(), ctx.turn_id.clone());
+    let build = tokio::task::spawn_blocking(move || changes::build(&paths, &session_id, &turn_id, scope, &limits));
+    tokio::select! {
+        _ = stop.cancelled() => Err("Cancelled by user.".into()),
+        built = build => built.map_err(|e| format!("Error [changes_failed]: {e}"))?.map(Some),
+    }
 }
 
 /// Run every delegation of a round: cloud ones in parallel (bounded), local
@@ -295,10 +340,13 @@ fn child_emit(parent: &EmitFn, agent_id: &str) -> EmitFn {
 async fn run_one(ctx: &TurnCtx<'_>, main: &ModelProfile, round_idx: usize, mut rec: ToolCallRecord, plan: Plan) -> ToolCallRecord {
     let agent_id = new_ulid();
     rec.agent_id = Some(agent_id.clone());
-    let started = json!({
+    let mut started = json!({
         "agent_id": agent_id, "call_id": rec.call_id, "round": round_idx, "model_id": plan.target.id,
         "provider": plan.target.provider, "effort": plan.effort, "task": plan.task,
     });
+    if let Some(c) = &plan.changes {
+        started["changes"] = c.summary();
+    }
     ctx.send("agent.started", started).await;
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let timeout = Duration::from_secs(cfg.limits.subagent_timeout_s.max(10));
@@ -444,7 +492,6 @@ async fn run_agent(
     // cancellation also releases it).
     let mut _claim_guard: Option<ClaimGuard<'_>> = None;
     let ctx_len = if ep.local {
-        let st = ctx.engine.status();
         if is_cloud(main) {
             let claim = format!("agent-{agent_id}");
             if ctx.ctrl.start_turn(&claim, agent_id, true).is_err() {
@@ -460,10 +507,8 @@ async fn run_agent(
             if let Err(e) = ctx.engine.ensure_loaded(paths, &target.id, target.default_ctx, false, Some(stop)).await {
                 return (StopReason::Error, String::new(), Some(e), 0, Vec::new());
             }
-            target.default_ctx
-        } else {
-            st.ctx
         }
+        context_of(ctx, main, target)
     } else {
         target.default_ctx
     };
@@ -515,6 +560,7 @@ async fn agent_rounds(
         mode: TurnMode::Normal,
         stop: stop.clone(),
         emit: child_emit(&ctx.emit, agent_id),
+        wrote: ctx.wrote.clone(),
     };
 
     let started_at = utc_now_iso();
@@ -538,7 +584,8 @@ async fn agent_rounds(
     }
     let system = sys_parts.join("\n\n");
     let files = attachments(ctx, &plan.files);
-    let user_text = if files.is_empty() { plan.task.clone() } else { format!("{files}\n\n{}", plan.task) };
+    let changes = plan.changes.as_ref().map(|c| c.block.as_str()).unwrap_or_default();
+    let user_text = [files.as_str(), changes, plan.task.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
     let wire_user_text = match super::history::format_wire_timestamp(&started_at) {
         Some(stamp) => format!("{stamp}\n{user_text}"),
         None => user_text.clone(),
@@ -745,12 +792,15 @@ fn save_transcript(
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let header = json!({
+    let mut header = json!({
         "type": "agent", "id": agent_id, "at": started_at, "parent_turn_id": ctx.turn_id,
         "model": { "provider": plan.target.provider, "model_id": plan.target.id }, "effort": plan.effort,
         "task": plan.task, "instructions": plan.instructions, "tools": plan.groups.iter().collect::<Vec<_>>(), "files": plan.files,
         "rounds_used": rounds_used, "files_opened": files_opened,
     });
+    if let Some(c) = &plan.changes {
+        header["changes"] = c.summary();
+    }
     let user = MessageRecord::User(UserMessage { id: new_ulid(), at: started_at.to_string(), text: user_text.to_string(), mentions: Vec::new() });
     let assistant = MessageRecord::Assistant(AssistantMessage {
         id: new_ulid(),

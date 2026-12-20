@@ -15,6 +15,7 @@
 //! changes.
 
 use super::sandbox::{files_dir_for, session_root};
+use super::workspace::GitIgnore;
 use crate::platform::paths::{read_json_file, strip_verbatim, write_json_atomic, RuntimePaths};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -65,7 +66,30 @@ pub struct Manifest {
     /// `root:path` → blob. Folded into `entries` by `finish_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<BTreeMap<String, String>>,
+    /// The linked folder this turn worked in. Entries of root `linked` belong
+    /// to it and to no other, whatever the chat is linked to now. Missing in
+    /// manifests from before Phase 8.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<String>,
+    /// Blob with the `.gitignore` rules as they were when the turn started
+    /// changing files (`root` → rule files), so a turn that edits them can't
+    /// uncover what they kept private (05 §13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<String>,
 }
+
+impl Manifest {
+    /// The folder of an entry that belongs to a linked folder other than the
+    /// one in `roots`.
+    pub fn elsewhere(&self, e: &Entry, roots: &[(String, PathBuf)]) -> Option<&str> {
+        let mine = self.linked.as_deref().filter(|_| e.root == "linked")?;
+        (root_dir(roots, "linked").is_none_or(|now| now.as_path() != Path::new(mine))).then_some(mine)
+    }
+}
+
+/// Files an undo, redo or rewind left as they are, because they belong to
+/// another linked folder: `(folder, entry)`.
+pub type Left = Vec<(String, Entry)>;
 
 /// Workspace roots of a session: `files` always, `linked` when a linked
 /// folder is set and exists (spec 05 §6).
@@ -83,6 +107,26 @@ pub fn roots_for(paths: &RuntimePaths, session_id: &str) -> Vec<(String, PathBuf
         }
     }
     roots
+}
+
+/// The roots `turn_id` works in: as `roots_for`, but with the linked folder
+/// the turn started with, should the chat have been linked elsewhere since.
+pub fn turn_roots(paths: &RuntimePaths, session_id: &str, turn_id: &str) -> Vec<(String, PathBuf)> {
+    let mut roots = roots_for(paths, session_id);
+    if let Some(linked) = get(paths, session_id, turn_id).and_then(|m| m.linked).map(PathBuf::from) {
+        roots.retain(|(n, _)| n != "linked");
+        if linked.is_dir() {
+            roots.push(("linked".to_string(), linked));
+        }
+    }
+    roots
+}
+
+/// `.gitignore` exclusions of the linked folder in `roots`; `files/` has none
+/// for the whole-tree pass.
+pub fn ignored_in(roots: &[(String, PathBuf)]) -> impl Fn(&str, &str) -> bool {
+    let linked = root_dir(roots, "linked").map(|d| GitIgnore::load(d));
+    move |root: &str, rel: &str| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, false))
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -153,8 +197,28 @@ fn rel_key(root: &Path, file: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn new_manifest(turn_id: &str) -> Manifest {
-    Manifest { turn_id: turn_id.to_string(), at: super::utc_now_iso(), entries: Vec::new(), tree: None }
+/// The turn's manifest, made on its first change, before anything is written.
+fn open_manifest(paths: &RuntimePaths, session_id: &str, dir: &Path, turn_id: &str) -> io::Result<Manifest> {
+    if let Some(m) = load_manifest(dir, turn_id) {
+        return Ok(m);
+    }
+    let roots = roots_for(paths, session_id);
+    let rules: BTreeMap<&str, Vec<(String, String)>> = roots.iter().map(|(n, d)| (n.as_str(), GitIgnore::load(d).sources())).filter(|(_, r)| !r.is_empty()).collect();
+    let ignore = if rules.is_empty() { None } else { Some(store_blob(dir, &serde_json::to_vec(&rules)?)?) };
+    Ok(Manifest {
+        turn_id: turn_id.to_string(),
+        at: super::utc_now_iso(),
+        linked: root_dir(&roots, "linked").map(|p| p.to_string_lossy().into_owned()),
+        ignore,
+        ..Manifest::default()
+    })
+}
+
+/// The `.gitignore` rules a turn started with, per root.
+pub fn rules_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest) -> BTreeMap<String, GitIgnore> {
+    let rules: BTreeMap<String, Vec<(String, String)>> =
+        m.ignore.as_ref().and_then(|b| read_blob(paths, session_id, b).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    rules.into_iter().map(|(root, r)| (root, GitIgnore::from_sources(r))).collect()
 }
 
 /// Record a file's content before `turn_id` first changes it. `target` is
@@ -171,7 +235,11 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
     }) else {
         return Ok(());
     };
-    let mut m = load_manifest(&dir, turn_id).unwrap_or_else(|| new_manifest(turn_id));
+    let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
+    // Linked elsewhere in the middle of the turn: not this manifest's folder.
+    if root == "linked" && m.linked.as_deref().is_some_and(|l| Path::new(l) != root_dir) {
+        return Err(io::Error::other("the chat was linked to another folder during this turn"));
+    }
     if m.entries.iter().any(|e| e.root == root && e.path == path) {
         return Ok(());
     }
@@ -234,7 +302,7 @@ pub fn snapshot_tree(
     ignored: &dyn Fn(&str, &str) -> bool,
 ) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
-    let mut m = load_manifest(&dir, turn_id).unwrap_or_else(|| new_manifest(turn_id));
+    let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
     if m.tree.is_some() {
         return Ok(());
     }
@@ -257,6 +325,65 @@ pub fn snapshot_tree(
 
 fn root_dir<'a>(roots: &'a [(String, PathBuf)], root: &str) -> Option<&'a PathBuf> {
     roots.iter().find(|(n, _)| n == root).map(|(_, p)| p)
+}
+
+/// Whether `bytes` are what blob `name` holds, by its content name.
+fn is_blob(name: &str, bytes: &[u8]) -> bool {
+    name == format!("{}-{}", hash_hex(bytes), bytes.len())
+}
+
+/// What the running turn's commands changed so far: `(root, path, blob
+/// before)` of every file that no longer matches the turn's `tree`. Only
+/// reads, unlike `finish_turn`.
+pub fn changed_since_tree(m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, Option<String>)> {
+    let Some(tree) = &m.tree else { return Vec::new() };
+    let mut out = Vec::new();
+    for (key, blob) in tree {
+        let (root, path) = key.split_once(':').unwrap_or(("files", key));
+        if !matches!(file_now(roots, root, path), Now::Bytes(b) if is_blob(blob, &b)) {
+            out.push((root.to_string(), path.to_string(), Some(blob.clone())));
+        }
+    }
+    for (name, dir) in roots {
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files, &|rel| ignored(name, rel));
+        for rel in files.iter().filter_map(|f| rel_key(dir, f)) {
+            if !tree.contains_key(&format!("{name}:{rel}")) {
+                out.push((name.clone(), rel, None));
+            }
+        }
+    }
+    out
+}
+
+/// A workspace file as it is now.
+pub enum Now {
+    Absent,
+    Bytes(Vec<u8>),
+    /// There, but not to be read; with the reason.
+    Unreadable(&'static str),
+}
+
+/// Read `path` of a root for a diff: never through a link (it may lead out
+/// of the workspace), and nothing the whole-tree pass would skip for size.
+pub fn file_now(roots: &[(String, PathBuf)], root: &str, path: &str) -> Now {
+    let Some(target) = root_dir(roots, root).map(|d| d.join(path)) else { return Now::Absent };
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Now::Absent,
+        Err(_) => return Now::Unreadable("could not be read"),
+    };
+    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    if meta.file_type().is_symlink() || plain(&canon(&target)) != plain(&target) {
+        return Now::Unreadable("a link");
+    }
+    if !meta.is_file() {
+        return Now::Absent;
+    }
+    if meta.len() > TREE_MAX_FILE_BYTES {
+        return Now::Unreadable("over 20 MB");
+    }
+    fs::read(&target).map_or(Now::Unreadable("could not be read"), Now::Bytes)
 }
 
 /// After a turn: fill in the after-state, fold the whole-tree snapshot into
@@ -304,15 +431,22 @@ pub fn finish_turn(
     Ok(m.entries)
 }
 
-/// Every manifest of a session, oldest first (turn ids are ULIDs).
+/// Every finished manifest of a session, oldest first (turn ids are ULIDs).
 pub fn list(paths: &RuntimePaths, session_id: &str) -> Vec<Manifest> {
+    let mut all = list_all(paths, session_id);
+    all.retain(|m| m.tree.is_none());
+    all
+}
+
+/// `list`, with the running turn's and those a crash cut short (they still
+/// have their `tree`).
+pub fn list_all(paths: &RuntimePaths, session_id: &str) -> Vec<Manifest> {
     let Ok(dir) = cp_dir(paths, session_id) else { return Vec::new() };
     let Ok(rd) = fs::read_dir(&dir) else { return Vec::new() };
     let mut out: Vec<Manifest> = rd
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| read_json_file::<Manifest>(&e.path()).ok())
-        .filter(|m| m.tree.is_none())
         .collect();
     out.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     out
@@ -327,7 +461,7 @@ fn restore(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)], 
 }
 
 /// How a file is named in errors: `@/x` for the linked folder, `files/x`.
-fn shown(e: &Entry) -> String {
+pub fn shown(e: &Entry) -> String {
     if e.root == "linked" { format!("@/{}", e.path) } else { format!("{}/{}", e.root, e.path) }
 }
 
@@ -353,17 +487,21 @@ fn put_state(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)]
 }
 
 /// Undo a turn's changes (all files, or only `only` as `root:path` or
-/// `path`). Returns the restored entries.
-pub fn undo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<&[String]>) -> io::Result<Vec<Entry>> {
+/// `path`). Returns the restored entries, and those left alone.
+pub fn undo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<&[String]>) -> io::Result<(Vec<Entry>, Left)> {
     let dir = cp_dir(paths, session_id)?;
     let mut m = load_manifest(&dir, turn_id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No changes recorded for that turn"))?;
     let roots = roots_for(paths, session_id);
     let wanted = |e: &Entry| {
         only.is_none_or(|o| o.iter().any(|x| *x == e.path || *x == format!("{}:{}", e.root, e.path)))
     };
-    let mut done = Vec::new();
+    let (mut done, mut left) = (Vec::new(), Vec::new());
     let todo: Vec<usize> = (0..m.entries.len()).filter(|&i| !m.entries[i].undone && wanted(&m.entries[i])).collect();
     for i in todo {
+        if let Some(folder) = m.elsewhere(&m.entries[i], &roots) {
+            left.push((folder.to_string(), m.entries[i].clone()));
+            continue;
+        }
         if let Err(err) = restore(paths, session_id, &roots, &m.entries[i]) {
             // Keep what was put back, so Retry carries on from here.
             save_manifest(&dir, &m)?;
@@ -373,21 +511,26 @@ pub fn undo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
         done.push(m.entries[i].clone());
     }
     save_manifest(&dir, &m)?;
-    Ok(done)
+    Ok((done, left))
 }
 
 /// Redo an undone turn's changes (all, or only `only`): the files go back
-/// to how the turn left them. Returns the reapplied entries.
-pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<&[String]>) -> io::Result<Vec<Entry>> {
+/// to how the turn left them. Returns the reapplied entries, and those left
+/// alone.
+pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<&[String]>) -> io::Result<(Vec<Entry>, Left)> {
     let dir = cp_dir(paths, session_id)?;
     let mut m = load_manifest(&dir, turn_id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No changes recorded for that turn"))?;
     let roots = roots_for(paths, session_id);
     let wanted = |e: &Entry| {
         only.is_none_or(|o| o.iter().any(|x| *x == e.path || *x == format!("{}:{}", e.root, e.path)))
     };
-    let mut done = Vec::new();
+    let (mut done, mut left) = (Vec::new(), Vec::new());
     let todo: Vec<usize> = (0..m.entries.len()).filter(|&i| m.entries[i].undone && wanted(&m.entries[i])).collect();
     for i in todo {
+        if let Some(folder) = m.elsewhere(&m.entries[i], &roots) {
+            left.push((folder.to_string(), m.entries[i].clone()));
+            continue;
+        }
         let after = m.entries[i].after.clone();
         if let Err(err) = put_state(paths, session_id, &roots, &m.entries[i], &after) {
             save_manifest(&dir, &m)?;
@@ -397,20 +540,24 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
         done.push(m.entries[i].clone());
     }
     save_manifest(&dir, &m)?;
-    Ok(done)
+    Ok((done, left))
 }
 
 /// Rewind files: undo, newest first, every turn not in `keep`, and drop
-/// their manifests. Returns the restored entries.
-pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) -> io::Result<Vec<Entry>> {
+/// their manifests. Returns the restored entries, and those left alone.
+pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) -> io::Result<(Vec<Entry>, Left)> {
     let dir = cp_dir(paths, session_id)?;
     let roots = roots_for(paths, session_id);
     let mut dropped: Vec<Manifest> = list(paths, session_id).into_iter().filter(|m| !keep.contains(&m.turn_id)).collect();
     dropped.sort_by(|a, b| b.turn_id.cmp(&a.turn_id));
-    let mut restored = Vec::new();
+    let (mut restored, mut left) = (Vec::new(), Vec::new());
     for mut m in dropped {
         for i in 0..m.entries.len() {
             if m.entries[i].undone {
+                continue;
+            }
+            if let Some(folder) = m.elsewhere(&m.entries[i], &roots) {
+                left.push((folder.to_string(), m.entries[i].clone()));
                 continue;
             }
             if let Err(err) = restore(paths, session_id, &roots, &m.entries[i]) {
@@ -425,7 +572,7 @@ pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) ->
         let _ = fs::remove_file(manifest_path(&dir, &m.turn_id));
     }
     gc_blobs(paths, session_id)?;
-    Ok(restored)
+    Ok((restored, left))
 }
 
 /// Delete blobs no manifest refers to.
@@ -433,7 +580,7 @@ pub fn gc_blobs(paths: &RuntimePaths, session_id: &str) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
     let live: HashSet<String> = list(paths, session_id)
         .iter()
-        .flat_map(|m| m.entries.iter().flat_map(|e| [e.before.clone(), e.after.clone()]))
+        .flat_map(|m| m.entries.iter().flat_map(|e| [e.before.clone(), e.after.clone()]).chain([m.ignore.clone()]))
         .flatten()
         .collect();
     if let Ok(rd) = fs::read_dir(dir.join("blobs")) {
@@ -446,6 +593,13 @@ pub fn gc_blobs(paths: &RuntimePaths, session_id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Where `prune` notes that this chat's oldest changes are gone.
+const PRUNED_MARK: &str = "pruned";
+
+pub fn was_pruned(paths: &RuntimePaths, session_id: &str) -> bool {
+    cp_dir(paths, session_id).is_ok_and(|d| d.join(PRUNED_MARK).exists())
+}
+
 /// Retention (spec 05 §7 item 5): drop manifests older than `max_age_days`,
 /// then the oldest until blobs fit in `max_bytes`.
 pub fn prune(paths: &RuntimePaths, session_id: &str, max_age_days: u64, max_bytes: u64) -> io::Result<()> {
@@ -454,8 +608,8 @@ pub fn prune(paths: &RuntimePaths, session_id: &str, max_age_days: u64, max_byte
     let mut manifests = list(paths, session_id);
     for m in &manifests {
         let old = chrono::DateTime::parse_from_rfc3339(&m.at).map(|t| t < cutoff).unwrap_or(false);
-        if old {
-            let _ = fs::remove_file(manifest_path(&dir, &m.turn_id));
+        if old && fs::remove_file(manifest_path(&dir, &m.turn_id)).is_ok() {
+            let _ = fs::write(dir.join(PRUNED_MARK), "");
         }
     }
     gc_blobs(paths, session_id)?;
@@ -465,7 +619,9 @@ pub fn prune(paths: &RuntimePaths, session_id: &str, max_age_days: u64, max_byte
     manifests = list(paths, session_id);
     let mut i = 0;
     while blob_bytes(&dir) > max_bytes && i < manifests.len() {
-        let _ = fs::remove_file(manifest_path(&dir, &manifests[i].turn_id));
+        if fs::remove_file(manifest_path(&dir, &manifests[i].turn_id)).is_ok() {
+            let _ = fs::write(dir.join(PRUNED_MARK), "");
+        }
         gc_blobs(paths, session_id)?;
         i += 1;
     }

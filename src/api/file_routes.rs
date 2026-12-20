@@ -157,9 +157,10 @@ pub(crate) async fn tree_ep(
     let raw = format!("{prefix}{}", q.path.unwrap_or_default().trim_start_matches('/'));
     let w = workspace::resolve(&state.paths, &meta, &raw, true).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let ignore = if w.root == "linked" { workspace::GitIgnore::load(&w.root_dir) } else { workspace::GitIgnore::default() };
+    let roots = checkpoints::roots_for(&state.paths, &id);
     let changed: std::collections::HashSet<String> = checkpoints::list(&state.paths, &id)
         .iter()
-        .flat_map(|m| m.entries.iter().filter(|e| !e.undone).map(|e| format!("{}:{}", e.root, e.path)))
+        .flat_map(|m| m.entries.iter().filter(|e| !e.undone && m.elsewhere(e, &roots).is_none()).map(|e| format!("{}:{}", e.root, e.path)))
         .collect();
     let entries = workspace::list_dir(&w, &ignore).map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
     let out: Vec<Value> = entries

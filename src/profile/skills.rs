@@ -6,6 +6,7 @@
 use super::config::AppConfig;
 use super::presets::parse_frontmatter;
 use crate::library::SessionMeta;
+use crate::permissions::{effective_permission, PermissionLevel};
 use crate::platform::paths::{user_home_dir, RuntimePaths};
 use serde::Serialize;
 use serde_json::Value;
@@ -27,6 +28,14 @@ pub struct Skill {
     pub source: String,
     pub folder: PathBuf,
     pub on: bool,
+    /// Comes with Orchid (its copy in `Profile/skills/`), and whether the
+    /// user edited that copy.
+    pub shipped: bool,
+    pub edited: bool,
+    /// The permission group it can't work without (`orchid-needs` under
+    /// `metadata`): left out of a chat where that group is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
     /// Fields Orchid reads and shows but does not act on.
     pub extra: BTreeMap<String, String>,
     pub warnings: Vec<String>,
@@ -116,7 +125,21 @@ pub fn parse_skill(raw: &str, folder: &Path, source: &str) -> Result<Skill, Stri
     if extra.contains_key("allowed-tools") {
         warnings.push("allowed-tools is not used by Orchid: its own permissions apply".into());
     }
-    Ok(Skill { name, description, source: source.into(), folder: folder.to_path_buf(), on: true, extra, warnings })
+    let needs = meta.get("metadata").and_then(|m| m.get("orchid-needs")).and_then(yaml_text).filter(|s| !s.is_empty());
+    Ok(Skill { name, description, source: source.into(), folder: folder.to_path_buf(), on: true, shipped: false, edited: false, needs, extra, warnings })
+}
+
+/// For a folder that is a shipped skill's copy: whether the user edited it.
+/// Never on a portable Home, where nothing is copied or restored.
+fn shipped_copy(paths: &RuntimePaths, folder: &Path) -> Option<bool> {
+    let name = folder.strip_prefix(paths.skills_dir()).ok()?.to_str().filter(|_| !paths.portable)?;
+    let prefix = format!("skills/{name}");
+    let files = super::defaults::list(&prefix);
+    let edited = |rel: &String| {
+        let mine = rel.strip_prefix(&prefix).and_then(|r| fs::read_to_string(folder.join(r.trim_start_matches('/'))).ok());
+        !mine.is_some_and(|text| super::presets::is_shipped_text(rel, &text))
+    };
+    (!files.is_empty()).then(|| files.iter().any(edited))
 }
 
 /// Skill folders under `root`: `<root>/<name>/SKILL.md`, and one level of
@@ -157,10 +180,21 @@ pub fn find(paths: &RuntimePaths, cfg: &AppConfig, session: Option<&SessionMeta>
                 continue;
             }
             match read_skill(&folder, source) {
-                Ok(mut s) => match found.skills.iter().find(|x| x.name == s.name) {
+                Ok(mut s) => match found.skills.iter_mut().find(|x| x.name == s.name) {
+                    // The user's own wins over a shipped one they didn't edit;
+                    // a repository's must not (05 §15).
+                    Some(first) if first.shipped && !first.edited && source != "linked" => {
+                        s.on = first.on;
+                        let yours = format!("Yours with the same name is used instead, from {}", s.folder.display());
+                        let shipped = std::mem::replace(first, s);
+                        found.skipped.push(Skipped { folder: shipped.folder, reason: yours });
+                    }
                     Some(first) => found.skipped.push(Skipped { folder, reason: format!("A skill named \"{}\" comes first, from {}", s.name, first.folder.display()) }),
                     None => {
                         s.on = !cfg.skills_off.contains(&s.name);
+                        if let Some(edited) = shipped_copy(paths, &s.folder) {
+                            (s.shipped, s.edited) = (true, edited);
+                        }
                         found.skills.push(s);
                     }
                 },
@@ -171,13 +205,20 @@ pub fn find(paths: &RuntimePaths, cfg: &AppConfig, session: Option<&SessionMeta>
     found
 }
 
-/// The skills a chat offers: switched on, and in its preset's list if it has one.
+/// Whether `s` can work with this chat's permissions. Plan mode doesn't
+/// count: the catalog must stay the same when it is switched (05 §2).
+pub fn has_what_it_needs(s: &Skill, session: &SessionMeta) -> bool {
+    s.needs.as_deref().is_none_or(|g| effective_permission(g, &session.permissions, false) != PermissionLevel::Off)
+}
+
+/// The skills a chat offers: switched on, able to work with its permissions,
+/// and in its preset's list if it has one.
 pub fn for_chat(paths: &RuntimePaths, cfg: &AppConfig, session: &SessionMeta) -> Vec<Skill> {
     let allowed = crate::profile::presets::load_preset(paths, &session.preset).ok().and_then(|p| p.skills);
     let mut skills: Vec<Skill> = find(paths, cfg, Some(session))
         .skills
         .into_iter()
-        .filter(|s| s.on && allowed.as_ref().is_none_or(|a| a.contains(&s.name)))
+        .filter(|s| s.on && has_what_it_needs(s, session) && allowed.as_ref().is_none_or(|a| a.contains(&s.name)))
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
@@ -271,6 +312,9 @@ pub fn load_skill_tool(paths: &RuntimePaths, session_id: &str, args: &Value) -> 
     let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty());
     let skills = for_chat(paths, &cfg, &session);
     let Some(skill) = skills.iter().find(|s| s.name == name) else {
+        if let Some(group) = find(paths, &cfg, Some(&session)).skills.iter().find(|s| s.name == name && s.on && !has_what_it_needs(s, &session)).and_then(|s| s.needs.clone()) {
+            return Err(format!("The skill \"{name}\" needs the permission \"{group}\", which is off in this chat."));
+        }
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return Err(format!("No skill \"{name}\" in this chat. Available: {}.", if names.is_empty() { "none".into() } else { names.join(", ") }));
     };

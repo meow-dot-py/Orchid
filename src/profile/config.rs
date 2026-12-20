@@ -72,6 +72,7 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.subagent_max_rounds", 1, 100, Some("no limit"), false),
     r("limits.max_parallel_subagents", 1, 8, None, false),
     r("limits.subagent_timeout_s", 10, 7200, None, false),
+    r("limits.delegate_changes_max_chars", 2000, 500000, None, false),
     r("limits.run_python_timeout_s", 1, 3600, None, false),
     r("limits.run_command_timeout_s", 1, 3600, None, false),
     r("limits.web_timeout_s", 1, 120, None, false),
@@ -182,6 +183,10 @@ pub struct Limits {
     pub max_parallel_subagents: usize,
     pub subagent_max_rounds: usize,
     pub subagent_timeout_s: u64,
+    /// Size of the diff `delegate` attaches with `changes` (05 §13), and the
+    /// longest one file's diff may take.
+    pub delegate_changes_max_chars: usize,
+    pub delegate_diff_timeout_s: u64,
     /// Messages that can wait in one chat's queue (spec 07-ui §7).
     pub queue_max_per_chat: usize,
     /// How long deleting a chat waits for its running turn to end
@@ -247,6 +252,9 @@ pub struct AppConfig {
     /// Optional sessions split; empty = `Home/Sessions` (spec 03 §1).
     pub sessions_dir: String,
     pub default_model_id: String,
+    /// The model `list_models` marks as the user's preferred reviewer
+    /// (05 §14); empty = the model picks one.
+    pub reviewer_model_id: String,
     pub auto_load_on_startup: bool,
     pub about_me_default: bool,
     pub think_animation: String,

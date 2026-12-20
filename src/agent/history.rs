@@ -83,6 +83,9 @@ fn strip_tag_pair(input: &str, open: &str, close: &str) -> String {
     out
 }
 
+/// Characters one token is taken to be, where the real count isn't known.
+pub(crate) const CHARS_PER_TOKEN: usize = 3;
+
 /// Rough prompt size in tokens (about 3 characters per token), used until the
 /// server reports real counts. An image counts as `per_image`, never by the
 /// length of its base64 data (04-inference §4.3, decision 0043).
@@ -110,7 +113,7 @@ pub(crate) fn estimate_tokens(wire: &[Value], per_image: u32) -> u32 {
             }
         }
     }
-    ((chars / 3) as u32).saturating_add(images.saturating_mul(per_image))
+    ((chars / CHARS_PER_TOKEN) as u32).saturating_add(images.saturating_mul(per_image))
 }
 
 pub(crate) fn history_to_wire(

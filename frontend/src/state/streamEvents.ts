@@ -159,6 +159,7 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
             task: String(d.task || ''),
             status: 'starting…',
             text: '',
+            changes: d.changes as NonNullable<ToolStep['agent']>['changes'],
           },
         }),
       }));

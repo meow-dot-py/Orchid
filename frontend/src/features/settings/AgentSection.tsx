@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { api, type ConfigPatch } from '../../api/client';
-import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig } from '../../api/types';
+import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig, ModelProfile } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
 type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'fetch_github_raw' | 'strip_thinking_history';
@@ -15,7 +15,7 @@ interface NumberRow {
   hint?: string;
 }
 
-const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: Array<{ key: GuardFlag; label: string; on: string; off: string }> }> = [
+const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; reviewer?: boolean; flags?: Array<{ key: GuardFlag; label: string; on: string; off: string }> }> = [
   {
     title: 'Turn',
     rows: [
@@ -29,7 +29,7 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
     hint: 'Stops a model that keeps repeating itself. Empty thresholds use each model’s own (Settings → Models).',
     flags: [
       { key: 'loop_guard', label: 'Stop repeating answers', on: 'A repeating answer is stopped and can be retried with stronger anti-repetition.', off: 'Off: a repeating model runs until its token budget or until you press Stop.' },
-      { key: 'repeat_call_block', label: 'Block the same tool call made 3 times', on: 'The 4th identical call in a turn is not run, and the model is told why.', off: 'Off: a model stuck on one call repeats it until the round limit.' },
+      { key: 'repeat_call_block', label: 'Block the same tool call made 3 times', on: 'The 4th identical call in a turn is not run, and the model is told why. After a file edit the count starts again.', off: 'Off: a model stuck on one call repeats it until the round limit.' },
     ],
     rows: [
       { field: 'guards.loop_span_chars', label: 'Repeated span, characters', hint: 'How long a repeated piece must be to count.' },
@@ -78,10 +78,16 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; flags?: A
   },
   {
     title: 'Sub-agents',
+    reviewer: true,
     rows: [
       { field: 'limits.subagent_max_rounds', label: 'Rounds per sub-agent', hint: 'The sub-agent timeout still applies with no limit.' },
       { field: 'limits.max_parallel_subagents', label: 'Sub-agents at once' },
       { field: 'limits.subagent_timeout_s', label: 'Sub-agent timeout, seconds' },
+      {
+        field: 'limits.delegate_changes_max_chars',
+        label: 'Changes sent to a sub-agent, characters',
+        hint: 'For reviews. Never more than half of its context; files that don’t fit are only named.',
+      },
     ],
   },
   {
@@ -136,6 +142,41 @@ function check(text: string, r: AgentRange): { value: number | null } | { error:
 function patchFor(field: string, value: unknown): ConfigPatch {
   const [group, key] = field.split('.');
   return { [group]: { [key]: value } } as ConfigPatch;
+}
+
+/** The model a review goes to first (05 §14, the review-loop skill). */
+function ReviewerRow({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
+  const [models, setModels] = useState<ModelProfile[]>([]);
+  useEffect(() => {
+    api.getModels().then((r) => setModels(r.models)).catch((e) => onToast(String(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const saved = config.reviewer_model_id || '';
+  const pick = async (id: string) => {
+    try {
+      onConfigSaved(await api.saveConfig({ reviewer_model_id: id }));
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div className="grid grid-cols-[1fr_auto] items-start gap-3 rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
+      <div className="min-w-0">
+        <span className="block text-xs text-obsidian-text">Preferred reviewer</span>
+        <span className="block text-[11px] text-obsidian-muted">The model asked first when work is reviewed (/review-loop). Not used in a chat that runs on it.</span>
+      </div>
+      <select aria-label="Preferred reviewer" className={`${inputCls} w-56`} value={saved} onChange={(e) => void pick(e.target.value)}>
+        <option value="">The model picks</option>
+        {models.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.label || m.id}
+            {m.provider && m.provider !== 'local' ? ` · ${m.provider}` : ''}
+          </option>
+        ))}
+        {saved && models.length > 0 && !models.some((m) => m.id === saved) && <option value={saved}>{saved} (no longer in your models)</option>}
+      </select>
+    </div>
+  );
 }
 
 export function AgentSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
@@ -213,6 +254,7 @@ export function AgentSection({ config, onConfigSaved, onToast }: { config: AppCo
               <Toggle checked={guards[f.key]} onChange={(v) => void flip(f.key, v)} label={f.label} hint={guards[f.key] ? f.on : f.off} />
             </div>
           ))}
+          {g.reviewer && <ReviewerRow config={config} onConfigSaved={onConfigSaved} onToast={onToast} />}
           {g.rows.map((row) => {
             const r = ranges.get(row.field);
             if (!r) return null;

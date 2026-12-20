@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, RotateCcw, RotateCw } from 'lucide-react';
 import { api } from '../../api/client';
-import { withFileRetry } from '../../ui/retry';
+import { leftNote, withFileRetry } from '../../ui/retry';
 import type { ChangedFile, CheckpointTurn } from '../../api/types';
 
 const STATUS_COLOR: Record<string, string> = {
@@ -168,7 +168,9 @@ export function ChangesPanel({
   const undo = async (turnId: string, paths?: string[]) => {
     try {
       const r = await withFileRetry(() => api.undoCheckpoint(sessionId, turnId, paths));
-      setLastUndo({ turnId, paths, count: r.restored.length });
+      if (r.restored.length) setLastUndo({ turnId, paths, count: r.restored.length });
+      const left = leftNote(r.left);
+      if (left) onToast(left);
       setDiffs((x) => ({ ...x, [turnId]: undefined as unknown as ChangedFile[] }));
       await load();
       onChanged();
@@ -180,7 +182,7 @@ export function ChangesPanel({
     try {
       const r = await withFileRetry(() => api.redoCheckpoint(sessionId, turnId, paths));
       setLastUndo(null);
-      onToast(`Redid ${r.reapplied.length} file(s)`);
+      onToast(leftNote(r.left) ?? `Redid ${r.reapplied.length} file(s)`);
       setDiffs((x) => ({ ...x, [turnId]: undefined as unknown as ChangedFile[] }));
       await load();
       onChanged();
@@ -246,6 +248,11 @@ export function ChangesPanel({
               </button>
             </div>
             <div className="px-2.5 pb-2 space-y-1">
+              {t.folder && (
+                <div className="text-[10.5px] text-orchid-amber">
+                  Its @/ files are in {t.folder}. Link that folder again to undo them.
+                </div>
+              )}
               {(diffs[t.turn_id] || t.files).map((f) => (
                 <div key={label(f)} className="space-y-1">
                   <div className="flex items-center gap-2 font-mono text-[10.5px]">

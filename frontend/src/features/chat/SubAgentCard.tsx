@@ -1,11 +1,14 @@
 // Sub-agent card (spec 07-ui §4, 05 §13): under a `delegate` call, the model
 // and effort, the task, a live status while it runs, then its answer. The
 // full transcript loads on demand.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronRight, CornerDownRight } from 'lucide-react';
 import { api } from '../../api/client';
 import type { ToolStep } from '../../api/types';
 import { MarkdownView } from './MarkdownView';
+
+/** Changed files named on the card; the rest are counted. */
+const SHOWN_FILES = 12;
 
 export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: string | null }) {
   const live = step.agent;
@@ -28,7 +31,8 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
   const expanded = choice ?? Boolean(running);
   const [open, setOpen] = useState(false);
   const [transcript, setTranscript] = useState<string | null>(null);
-  const [transcriptMeta, setTranscriptMeta] = useState<{ rounds_used?: number; files_opened?: string[] } | null>(null);
+  const [transcriptMeta, setTranscriptMeta] = useState<{ rounds_used?: number; files_opened?: string[]; changes?: { files: string[] } } | null>(null);
+  const reviewed = live?.changes?.files ?? transcriptMeta?.changes?.files;
   const rounds = live?.rounds_used ?? step.agent_rounds ?? transcriptMeta?.rounds_used;
 
   const loadTranscript = async () => {
@@ -36,10 +40,10 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
     try {
       const t = await api.agentTranscript(sessionId, agentId);
       const savedRounds = (t.messages[1]?.rounds || []) as { content?: string; tool_calls?: { name: string; status: string; output: string }[] }[];
-      const hdr = (t.header || {}) as { rounds_used?: number; files_opened?: string[] };
+      const hdr = (t.header || {}) as { rounds_used?: number; files_opened?: string[]; changes?: { files: string[] } };
       const rUsed = typeof hdr.rounds_used === 'number' ? hdr.rounds_used : savedRounds.length;
       const files = Array.isArray(hdr.files_opened) ? hdr.files_opened : [];
-      setTranscriptMeta({ rounds_used: rUsed, files_opened: files });
+      setTranscriptMeta({ rounds_used: rUsed, files_opened: files, changes: hdr.changes });
       const metaLine = `Rounds: ${rUsed}${files.length ? ` · Files opened: ${files.join(', ')}` : ''}`;
       const lines = savedRounds.flatMap((r) => [
         ...(r.tool_calls || []).map((c) => `· ${c.name} (${c.status}): ${c.output.split('\n')[0].slice(0, 160)}`),
@@ -50,6 +54,13 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
       setTranscript(`Could not load the transcript: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
+
+  // A reopened chat: the names of the changes it was given are in its transcript.
+  const named = expanded && !running && Boolean(step.args.changes);
+  useEffect(() => {
+    if (named) void loadTranscript();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [named, agentId]);
 
   return (
     <div className="rounded-lg border border-violet-400/25 bg-violet-400/[0.04] px-3 py-2 space-y-1.5">
@@ -83,6 +94,12 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
       >
         {task}
       </div>
+      {expanded && Boolean(reviewed?.length) && (
+        <div className="text-[11px] text-obsidian-muted" data-testid="agent-changes">
+          Changes it was given: <span className="font-mono text-[10.5px] text-obsidian-text">{reviewed!.slice(0, SHOWN_FILES).join(', ')}</span>
+          {reviewed!.length > SHOWN_FILES ? ` and ${reviewed!.length - SHOWN_FILES} more` : ''}
+        </div>
+      )}
       {expanded && answer && (
         <div className="text-[12.5px] border-t border-violet-400/15 pt-1.5">
           <MarkdownView text={answer} />

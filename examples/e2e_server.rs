@@ -165,7 +165,15 @@ async fn mock_chat(Json(body): Json<Value>) -> Response {
     // files/note.txt, or update_tasks), then a short answer once the tool
     // result is in.
     let after_tool = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
-    let tool_call = if after_tool {
+    // "REVIEWME": write a file, then hand the real diff to a sub-agent.
+    let tools_since = body["messages"].as_array().map_or(0, |m| m.iter().rev().take_while(|x| x["role"] != "user").filter(|x| x["role"] == "tool").count());
+    let tool_call = if last_user.contains("REVIEWME") && tools_since < 2 {
+        let (name, args) = match tools_since {
+            0 => ("write_file", json!({ "path": "reviewed.txt", "content": "one\ntwo\n" })),
+            _ => ("delegate", json!({ "model_id": "e2e", "task": "Find what is wrong.", "changes": "turn" })),
+        };
+        Some(json!({ "index": 0, "id": format!("c_review_{tools_since}"), "function": { "name": name, "arguments": args.to_string() } }))
+    } else if after_tool {
         None
     } else if last_user.contains("WRITE") {
         Some(json!({ "index": 0, "id": "c_write", "function": { "name": "write_file",

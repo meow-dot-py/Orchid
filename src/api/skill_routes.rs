@@ -3,6 +3,7 @@
 
 use super::{api_code, api_err, ApiResult, AppState};
 use crate::platform::paths::write_text_atomic;
+use crate::platform::trash;
 use crate::profile::config::load_config;
 use crate::profile::skills::{self, SKILL_FILE};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -19,7 +20,17 @@ pub(crate) struct SkillsQuery {
 fn found(state: &AppState, session_id: Option<&str>) -> ApiResult<skills::Found> {
     let cfg = load_config(&state.paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let meta = session_id.and_then(|id| crate::library::get_meta(&state.paths, id).ok());
-    Ok(skills::find(&state.paths, &cfg, meta.as_ref()))
+    let mut f = skills::find(&state.paths, &cfg, meta.as_ref());
+    // For a chat: without the skills its permissions leave no use for.
+    if let Some(meta) = &meta {
+        let (able, unable): (Vec<_>, Vec<_>) = f.skills.into_iter().partition(|s| skills::has_what_it_needs(s, meta));
+        f.skills = able;
+        f.skipped.extend(unable.into_iter().map(|s| skills::Skipped {
+            reason: format!("Needs the permission \"{}\", which is off in this chat", s.needs.unwrap_or_default()),
+            folder: s.folder,
+        }));
+    }
+    Ok(f)
 }
 
 fn one(state: &AppState, name: &str) -> ApiResult<skills::Skill> {
@@ -70,14 +81,24 @@ pub(crate) async fn put_skill_ep(State(state): State<AppState>, AxumPath(name): 
     Ok(Json(json!({ "skill": one(&state, &name)? })))
 }
 
-/// Move a Profile skill's folder to the Recycle Bin.
+/// Move a Profile skill's folder to the Recycle Bin. One that comes with
+/// Orchid is there again at once, as shipped.
 pub(crate) async fn delete_skill_ep(State(state): State<AppState>, AxumPath(name): AxumPath<String>) -> ApiResult<Json<Value>> {
     let s = one(&state, &name)?;
     if s.source != "profile" {
         return Err(api_code(StatusCode::CONFLICT, "read_only", "Only skills in Profile/skills can be removed here"));
     }
-    crate::platform::trash::move_to_trash(&s.folder).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "removed": name })))
+    let recycle = state.use_recycle_bin;
+    let folder = s.folder.clone();
+    tokio::task::spawn_blocking(move || if recycle { trash::move_to_trash(&folder) } else { trash::remove_now(&folder) })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if s.shipped {
+        crate::profile::presets::ensure_defaults_seeded(&state.paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(Json(json!({ "removed": name, "restored": s.shipped })))
 }
 
 /// Open a skill's folder, or `Profile/skills/` with `_` as the name.

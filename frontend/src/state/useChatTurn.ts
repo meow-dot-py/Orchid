@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
-import { withFileRetry } from '../ui/retry';
+import { leftNote, withFileRetry } from '../ui/retry';
 import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
@@ -348,7 +348,7 @@ export function useChatTurn({
     try {
       const res = await withFileRetry(() => api.rewindSession(activeSession.id, target.id));
       setActiveSession(res.session);
-      showToast('Rewound conversation');
+      showToast(leftNote(res.left_files) ?? 'Rewound conversation');
     } catch (e) {
       showToast(String(e));
     }

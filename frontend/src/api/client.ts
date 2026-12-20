@@ -2,6 +2,7 @@
 import { recordToMessage, toPatch, toView } from './adapter';
 import type {
   SkillInfo,
+  LeftFile,
   AgentConfigInfo,
   AppConfig,
   BootstrapPayload,
@@ -78,18 +79,22 @@ interface SessionPayloadWire {
   recap: string;
   rules_file?: string | null;
   tasks?: TaskList;
+  left_files?: LeftFile[];
 }
 
 export interface SessionPayload {
   session: SessionDetail;
   files: SessionFileInfo[];
   recap: string;
+  /** After a rewind: files of another linked folder, left as they are. */
+  left_files?: LeftFile[];
 }
 
 const toPayload = (p: SessionPayloadWire): SessionPayload => ({
   session: { ...toView(p.session, p.messages), rules_file: p.rules_file ?? null, tasks: p.tasks },
   files: p.files,
   recap: p.recap,
+  left_files: p.left_files,
 });
 
 /** A settings change: top-level keys, objects with only the keys that
@@ -152,9 +157,9 @@ export const api = {
   getCheckpointDiff: (id: string, turnId: string) =>
     req<{ turn_id: string; files: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/diff`),
   undoCheckpoint: (id: string, turnId: string, paths?: string[]) =>
-    req<{ restored: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/undo`, post({ paths })),
+    req<{ restored: ChangedFile[]; left: LeftFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/undo`, post({ paths })),
   redoCheckpoint: (id: string, turnId: string, paths?: string[]) =>
-    req<{ reapplied: ChangedFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/redo`, post({ paths })),
+    req<{ reapplied: ChangedFile[]; left: LeftFile[] }>(`${sid(id)}/checkpoints/${encodeURIComponent(turnId)}/redo`, post({ paths })),
   searchWorkspace: (id: string, q: string) =>
     req<{ files: string[] }>(`/api/sessions/${encodeURIComponent(id)}/workspace/search?q=${encodeURIComponent(q)}`),
   getTree: (id: string, root: 'files' | 'linked', path = '') =>

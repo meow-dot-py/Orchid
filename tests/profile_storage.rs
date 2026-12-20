@@ -84,6 +84,7 @@ fn old_complete_files_keep_only_the_users_choices() {
         let cfg = load_config(&paths).unwrap();
         assert_eq!(cfg.limits.stream_idle_timeout_s, shipped.limits.stream_idle_timeout_s);
         assert_eq!(cfg.quota_exhausted_cues, shipped.quota_exhausted_cues);
+        assert_eq!((cfg.limits.subagent_max_rounds, cfg.limits.subagent_timeout_s), (shipped.limits.subagent_max_rounds, shipped.limits.subagent_timeout_s));
         assert_eq!((cfg.limits.max_tool_rounds, cfg.confirm_cloud), (36, false));
 
         tidy_config(&paths).unwrap();
@@ -109,6 +110,13 @@ fn old_complete_files_keep_only_the_users_choices() {
         assert_eq!(before["default_model_id"], "my-model");
         assert_eq!(before["limits"]["max_tool_rounds"], 36);
     }
+    // The rounds nobody chose follow the new default; in a file of today's
+    // form the same number is a choice.
+    let (_t, paths) = home(false);
+    fs::write(paths.config_path(), old_file(FROM_7_12, &json!({})).to_string()).unwrap();
+    assert_eq!(load_config(&paths).unwrap().limits.max_tool_rounds, shipped.limits.max_tool_rounds);
+    fs::write(paths.config_path(), json!({ "format": 2, "limits": { "max_tool_rounds": 12 } }).to_string()).unwrap();
+    assert_eq!(load_config(&paths).unwrap().limits.max_tool_rounds, 12);
     // A value the user did choose stays, even in a setting on the list.
     let (_t, paths) = home(false);
     fs::write(paths.config_path(), old_file(FROM_7_12, &json!({ "limits": { "stream_idle_timeout_s": 200 } })).to_string()).unwrap();

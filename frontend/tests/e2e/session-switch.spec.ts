@@ -300,6 +300,67 @@ test('a delegated sub-agent shows as a card with its answer and transcript', asy
   await expect(page.getByRole('button', { name: 'Transcript' })).toHaveCount(0);
 });
 
+test('a review card names the changes it sends, and so does the sub-agent card', async ({ page, request }) => {
+  const created = await (await request.post('/api/sessions', { data: { title: 'Review chat' } })).json();
+  await request.patch(`/api/sessions/${created.session.id}`, { data: { permissions: { files_write: 'auto', agents: 'ask' } } });
+  await page.goto('/');
+  await page.getByText('Review chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('REVIEWME');
+  await composer.press('Enter');
+  const sent = page.getByTestId('sent-changes');
+  await expect(sent).toContainText('Changes since your last message · 1 file', { timeout: 15_000 });
+  await expect(sent).toContainText('files/reviewed.txt');
+  await expect(sent).toContainText('+2 −0');
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
+
+  // Also in a chat opened later.
+  await page.reload();
+  await page.getByText('Review chat', { exact: true }).click();
+  await page.getByRole('button', { name: /Sub-agent/ }).click();
+  await expect(page.getByTestId('agent-changes')).toContainText('files/reviewed.txt');
+});
+
+test('the preferred reviewer is picked in Settings and survives a reload', async ({ page, request }) => {
+  const openAgent = async () => {
+    await page.goto('/');
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Agent', exact: true }).click();
+  };
+  await openAgent();
+  const pick = page.getByLabel('Preferred reviewer');
+  await expect(pick).toHaveValue('');
+  await pick.selectOption({ label: 'E2E Mock' });
+  const saved = async () => (await (await request.get('/api/config')).json()).reviewer_model_id;
+  await expect.poll(saved).toBe('e2e');
+  await openAgent();
+  await expect(pick).toHaveValue('e2e');
+  await pick.selectOption({ label: 'The model picks' });
+  await expect.poll(saved).toBe('');
+});
+
+test('a skill that comes with Orchid: labelled, edited and restored', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /Settings & Models/ }).click();
+  await page.getByRole('button', { name: 'Skills', exact: true }).click();
+  await expect(page.getByText('Comes with Orchid', { exact: true })).toBeVisible();
+  await expect(page.getByText(/32K or more is the practical minimum/)).toBeVisible();
+  await page.getByRole('button', { name: 'review-loop', exact: true }).click();
+  const editor = page.getByLabel('SKILL.md');
+  await expect(editor).toHaveValue(/name: review-loop/);
+  const shipped = await editor.inputValue();
+  const restore = page.getByRole('button', { name: 'Restore shipped version' });
+  await expect(restore).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
+  await editor.fill(`${shipped}\nMy own step.\n`);
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await restore.click();
+  await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect(editor).toHaveValue(shipped);
+  await expect(restore).toHaveCount(0);
+});
+
 test('model picker fits a small window and drills down into a searchable list', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 620 });
   await page.goto('/');
@@ -398,7 +459,8 @@ test('palette, pins, find, zoom and the shortcut list', async ({ page, request }
   // The shortcuts listen once the app has rendered (WebKit was quicker to the key).
   await expect(page.getByPlaceholder('Ask anything, @ to mention, / for commands')).toBeVisible();
 
-  // Ctrl+K: search a chat and open it.
+  // Ctrl+K: search a chat and open it, once the chats are loaded.
+  await expect(page.locator('aside').first().getByText('Palette target', { exact: true })).toBeVisible();
   await page.keyboard.press('Control+k');
   const palette = page.getByPlaceholder('Search chats, actions, settings, models');
   await palette.fill('palette target');
@@ -628,22 +690,22 @@ test('agent settings: shipped values, save, inline range error, reset, no-limit 
   await page.locator('nav').getByRole('button', { name: 'Agent', exact: true }).click();
 
   const rounds = page.getByLabel('Tool rounds per turn', { exact: true });
-  await expect(rounds).toHaveValue('12');
-  await expect(page.getByText('1–200, or 0 (no limit); default 12.')).toBeVisible();
+  await expect(rounds).toHaveValue('40');
+  await expect(page.getByText('1–200, or 0 (no limit); default 40.')).toBeVisible();
 
   // Out of range: shown at the field, nothing saved.
   await rounds.fill('500');
   await rounds.press('Enter');
   await expect(page.getByRole('alert')).toHaveText('Out of range: 1–200, or 0 (no limit)');
-  expect((await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(12);
+  expect((await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(40);
 
   // A valid value saves; Reset brings back the shipped one.
   await rounds.fill('30');
   await rounds.press('Enter');
   await expect.poll(async () => (await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(30);
   await page.getByRole('button', { name: 'Reset Tool rounds per turn to default' }).click();
-  await expect(rounds).toHaveValue('12');
-  await expect.poll(async () => (await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(12);
+  await expect(rounds).toHaveValue('40');
+  await expect.poll(async () => (await (await request.get('/api/config')).json()).limits.max_tool_rounds).toBe(40);
 
   // No limit + loop guard off: the warning says what that means; then undo both.
   await rounds.fill('0');

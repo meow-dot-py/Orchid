@@ -2,7 +2,7 @@
 // from and an on/off switch, warnings, the ones left out and why; new and
 // edit for the user's own (Profile/skills/); other folders, off by default.
 import { useEffect, useRef, useState } from 'react';
-import { FolderOpen, Plus, Trash2 } from 'lucide-react';
+import { FolderOpen, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { api, type ConfigPatch } from '../../api/client';
 import type { AppConfig, SkillInfo } from '../../api/types';
 import { confirmDialog } from '../../ui/dialog';
@@ -13,7 +13,7 @@ const SOURCE: Record<SkillInfo['source'], string> = { profile: 'Yours', folder: 
 export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppConfig; onConfigSaved: (c: AppConfig) => void; onToast: (m: string) => void }) {
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [skipped, setSkipped] = useState<{ folder: string; reason: string }[]>([]);
-  const [editing, setEditing] = useState<{ name: string; content: string; saved: string; editable: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ name: string; content: string; saved: string; editable: boolean; shipped: boolean; edited: boolean } | null>(null);
   const [newName, setNewName] = useState('');
   const [newFolder, setNewFolder] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +64,7 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
   };
   const open = async (name: string) => {
     const r = await api.getSkill(name);
-    setEditing({ name, content: r.content, saved: r.content, editable: r.editable });
+    setEditing({ name, content: r.content, saved: r.content, editable: r.editable, shipped: r.skill.shipped, edited: r.skill.edited });
     setError(null);
   };
   const create = async () => {
@@ -74,6 +74,28 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
       setNewName('');
       await reload();
       await open(name);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const remove = async (name: string) => {
+    if (!(await confirmDialog({ title: `Remove ${name}?`, body: 'Its folder goes to the Recycle Bin.', confirmLabel: 'Remove', danger: true }))) return;
+    try {
+      await api.deleteSkill(name);
+      setEditing(null);
+      void reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  // The edited copy goes to the Recycle Bin; the shipped one takes its place.
+  const restore = async (name: string) => {
+    const body = 'Your edited version goes to the Recycle Bin, and the one that comes with Orchid takes its place.';
+    if (!(await confirmDialog({ title: `Restore ${name}?`, body, confirmLabel: 'Restore', danger: true }))) return;
+    try {
+      await api.deleteSkill(name);
+      await open(name);
+      void reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -117,8 +139,8 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
                 disabled={editing.content === editing.saved}
                 onClick={async () => {
                   try {
-                    await api.saveSkill(editing.name, editing.content);
-                    setEditing({ ...editing, saved: editing.content });
+                    const { skill } = await api.saveSkill(editing.name, editing.content);
+                    setEditing({ ...editing, saved: editing.content, edited: skill.edited });
                     setError(null);
                     onToast(`Saved ${editing.name}`);
                     void reload();
@@ -132,18 +154,17 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
               <button type="button" className={btnCls} onClick={() => void api.openSkillFolder(editing.name)}>
                 <FolderOpen className="w-3.5 h-3.5" /> Open folder
               </button>
-              <button
-                type="button"
-                className={`${btnCls} ml-auto`}
-                onClick={async () => {
-                  if (!(await confirmDialog({ title: `Remove ${editing.name}?`, body: 'Its folder goes to the Recycle Bin.', confirmLabel: 'Remove', danger: true }))) return;
-                  await api.deleteSkill(editing.name);
-                  setEditing(null);
-                  void reload();
-                }}
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Remove
-              </button>
+              {editing.shipped ? (
+                editing.edited && (
+                  <button type="button" className={`${btnCls} ml-auto`} onClick={() => void restore(editing.name)}>
+                    <RotateCcw className="w-3.5 h-3.5" /> Restore shipped version
+                  </button>
+                )
+              ) : (
+                <button type="button" className={`${btnCls} ml-auto`} onClick={() => void remove(editing.name)}>
+                  <Trash2 className="w-3.5 h-3.5" /> Remove
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -158,11 +179,14 @@ export function SkillsSection({ config, onConfigSaved, onToast }: { config: AppC
                   <button type="button" onClick={() => void open(s.name)} className="font-mono text-xs text-obsidian-text hover:text-orchid-blue">
                     {s.name}
                   </button>
-                  <span className="px-1 rounded border border-obsidian-border font-mono text-[9.5px] text-obsidian-muted">{SOURCE[s.source]}</span>
+                  <span className="px-1 rounded border border-obsidian-border font-mono text-[9.5px] text-obsidian-muted">
+                    {s.shipped ? (s.edited ? 'Comes with Orchid, edited' : 'Comes with Orchid') : SOURCE[s.source]}
+                  </span>
                 </div>
                 <div className="text-[11.5px] text-obsidian-muted line-clamp-2" title={s.description}>
                   {s.description}
                 </div>
+                {s.extra.compatibility && <div className="text-[11px] text-obsidian-muted">{s.extra.compatibility}</div>}
                 {s.warnings.map((w) => (
                   <div key={w} className="text-[11px] text-orchid-amber">
                     {w}

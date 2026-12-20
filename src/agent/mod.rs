@@ -1,5 +1,6 @@
 //! Agent: turn loop, prompt assembly, mentions, history rebuild, compaction.
 
+mod changes;
 mod history;
 pub mod loop_guard;
 mod mentions;
@@ -22,6 +23,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+
+/// Whether a `delegate` call asks for the diff of the changes (05 §13).
+pub(crate) fn sends_changes(args: &Value) -> bool {
+    matches!(changes::Scope::from_args(args), Ok(Some(_)))
+}
 
 /// What a model call needs: the local engine and the provider keys.
 #[derive(Clone, Copy)]

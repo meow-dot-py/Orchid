@@ -301,7 +301,7 @@ pub(crate) async fn truncate_ep(
     Json(body): Json<TruncateReq>,
 ) -> ApiResult<Json<Value>> {
     ensure_idle(&state, false, &id)?;
-    let restored = {
+    let (restored, left) = {
         let lock = state.session_locks.lock_for(&id);
         let _g = lock.lock().await;
         let kept = truncate_messages(&state.paths, &id, body.keep_count).map_err(not_found)?;
@@ -309,13 +309,15 @@ pub(crate) async fn truncate_ep(
     };
     let mut payload = session_payload(&state, &id)?;
     payload["restored_files"] = json!(restored);
+    payload["left_files"] = json!(left);
     state.publish("session.updated", Some(&id), json!({ "session": payload["session"] }));
     Ok(Json(payload))
 }
 
 /// Files back to their state before the first dropped turn (spec 05 §7
-/// item 3): every turn not in `kept` is undone, newest first.
-fn rewind_files(state: &AppState, id: &str, kept: &[MessageRecord]) -> ApiResult<Vec<Value>> {
+/// item 3): every turn not in `kept` is undone, newest first. Returns the
+/// restored files, and those left alone in another linked folder.
+fn rewind_files(state: &AppState, id: &str, kept: &[MessageRecord]) -> ApiResult<(Vec<Value>, Vec<Value>)> {
     let keep: std::collections::HashSet<String> = kept
         .iter()
         .filter_map(|r| match r {
@@ -323,8 +325,9 @@ fn rewind_files(state: &AppState, id: &str, kept: &[MessageRecord]) -> ApiResult
             _ => None,
         })
         .collect();
-    let restored = crate::library::checkpoints::rewind(&state.paths, id, &keep).map_err(|e| super::io_api_err(&e))?;
-    Ok(restored.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect())
+    let (restored, left) = crate::library::checkpoints::rewind(&state.paths, id, &keep).map_err(|e| super::io_api_err(&e))?;
+    let restored = restored.iter().map(|e| json!({ "root": e.root, "path": e.path, "status": e.status() })).collect();
+    Ok((restored, super::checkpoint_routes::left_json(&left)))
 }
 
 /// Rewind to just after `message_id` (spec 05 §7): the conversation and the
@@ -335,7 +338,7 @@ pub(crate) async fn rewind_ep(
     Json(body): Json<RewindReq>,
 ) -> ApiResult<Json<Value>> {
     ensure_idle(&state, false, &id)?;
-    let restored = {
+    let (restored, left) = {
         let lock = state.session_locks.lock_for(&id);
         let _g = lock.lock().await;
         let records = read_messages(&state.paths, &id).map_err(not_found)?;
@@ -348,6 +351,7 @@ pub(crate) async fn rewind_ep(
     };
     let mut payload = session_payload(&state, &id)?;
     payload["restored_files"] = json!(restored);
+    payload["left_files"] = json!(left);
     state.publish("session.updated", Some(&id), json!({ "session": payload["session"] }));
     Ok(Json(payload))
 }

@@ -1,5 +1,14 @@
 {
-  "_comment": "Values earlier builds shipped for settings whose default changed since. Files from before decision 0044 hold every setting, so one of these in such a file was not the user's choice (03-storage §2.1). Closed: newer builds save only what the user changed, so this list never grows.",
+  "_comment": "Values earlier builds shipped for settings whose default changed since. Files from before decision 0044 hold every setting, so one of these in such a file was not the user's choice (03-storage §2.1). Add the old value here whenever a shipped one changes: a Home last opened before that decision still has such a file.",
+  "limits.max_tool_rounds": [
+    12
+  ],
+  "limits.subagent_max_rounds": [
+    6
+  ],
+  "limits.subagent_timeout_s": [
+    600
+  ],
   "limits.stream_idle_timeout_s": [
     120
   ],

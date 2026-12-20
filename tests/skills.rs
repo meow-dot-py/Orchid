@@ -3,7 +3,8 @@
 
 use orchid::library::{create_session, update_meta, NewSession};
 use orchid::platform::paths::RuntimePaths;
-use orchid::profile::config::{load_config, save_config, SkillFolder};
+use orchid::profile::config::{load_config, save_config, AppConfig, SkillFolder};
+use orchid::profile::presets::{ensure_defaults_seeded, refresh_unedited_copies};
 use orchid::profile::skills::{catalog, find, for_chat, load_skill_tool};
 use serde_json::json;
 use std::fs;
@@ -62,7 +63,7 @@ fn skills_are_found_checked_and_listed() {
     let only: Vec<String> = for_chat(&paths, &cfg, &narrow).into_iter().map(|s| s.name).collect();
     assert_eq!(only, ["advisor"]);
     cfg.skills_from.clear();
-    cfg.skills_off = vec!["advisor".into(), "renamed".into()];
+    cfg.skills_off = vec!["advisor".into(), "renamed".into(), "review-loop".into()];
     assert!(catalog(&for_chat(&paths, &cfg, &s)).is_none(), "no skills, no catalog");
 }
 
@@ -100,8 +101,70 @@ fn linked_folder_skills_only_with_the_switch() {
     let s = create_session(&paths, NewSession { title: Some("s"), preset: "general", model_id: None, ctx: None }).unwrap();
     let s = update_meta(&paths, &s.id, &json!({ "workspace": { "linked_folder": repo.to_string_lossy() } })).unwrap();
     let mut cfg = load_config(&paths).unwrap();
+    cfg.skills_off = vec!["review-loop".into()];
     assert!(for_chat(&paths, &cfg, &s).is_empty(), "off by default");
     cfg.skills_in_linked_folder = true;
     let got = for_chat(&paths, &cfg, &s);
     assert_eq!((got[0].name.as_str(), got[0].source.as_str()), ("repo-skill", "linked"));
+}
+
+/// Skills that come with Orchid (decision 0048): copied like presets; the
+/// user's own of the same name wins over an unedited copy, a repository's
+/// never does.
+#[test]
+fn shipped_skills_are_copied_and_give_way() {
+    let (tmp, paths) = home();
+    ensure_defaults_seeded(&paths).unwrap();
+    let copy = paths.skills_dir().join("review-loop/SKILL.md");
+    let shipped = fs::read_to_string(&copy).unwrap();
+    let (other, repo) = (tmp.path().join("other"), tmp.path().join("repo"));
+    for (root, text) in [(&other, "Mine."), (&repo.join(".agents/skills"), "Theirs.")] {
+        skill(root, "review-loop", &format!("name: review-loop\ndescription: {text}"), "x");
+    }
+    let s = create_session(&paths, NewSession { title: Some("s"), preset: "general", model_id: None, ctx: None }).unwrap();
+    let s = update_meta(&paths, &s.id, &json!({ "workspace": { "linked_folder": repo.to_string_lossy() } })).unwrap();
+    let mut cfg = load_config(&paths).unwrap();
+    cfg.skills_in_linked_folder = true;
+    let source = |cfg: &AppConfig| {
+        let f = find(&paths, cfg, Some(&s));
+        let one = f.skills.iter().find(|s| s.name == "review-loop").unwrap().clone();
+        assert_eq!(f.skills.iter().filter(|s| s.name == "review-loop").count(), 1);
+        (one.source, one.shipped, one.edited)
+    };
+    assert_eq!(source(&cfg), ("profile".into(), true, false), "a repository can't replace it");
+    cfg.skills_from = vec![SkillFolder { path: other.to_string_lossy().into(), on: true }];
+    assert_eq!(source(&cfg), ("folder".into(), false, false), "the user's own wins");
+    // Line endings aren't an edit; text is, and then the copy is theirs.
+    fs::write(&copy, shipped.replace('\n', "\r\n")).unwrap();
+    assert_eq!(source(&cfg).0, "folder");
+    fs::write(&copy, format!("{shipped}\nMore.")).unwrap();
+    assert_eq!(source(&cfg), ("profile".into(), true, true));
+    refresh_unedited_copies(&paths).unwrap();
+    ensure_defaults_seeded(&paths).unwrap();
+    assert!(fs::read_to_string(&copy).unwrap().ends_with("More."), "an edited copy stays");
+
+    // Another folder inside Profile/skills, found after it, wins too.
+    fs::write(&copy, &shipped).unwrap();
+    cfg.skills_from.clear();
+    skill(&paths.skills_dir(), "z-mine", "name: review-loop\ndescription: Mine.", "x");
+    assert_eq!(source(&cfg), ("profile".into(), false, false));
+
+    // Hidden where it can't work; Plan mode changes nothing.
+    fs::remove_dir_all(paths.skills_dir().join("z-mine")).unwrap();
+    for (agents, plan, offered) in [("off", false, false), ("ask", false, true), ("ask", true, true)] {
+        let s = update_meta(&paths, &s.id, &json!({ "permissions": { "agents": agents }, "plan_mode": plan })).unwrap();
+        assert_eq!(for_chat(&paths, &cfg, &s).iter().any(|s| s.name == "review-loop"), offered, "{agents} {plan}");
+    }
+    let off = update_meta(&paths, &s.id, &json!({ "permissions": { "agents": "off" } })).unwrap();
+    let why = load_skill_tool(&paths, &off.id, &json!({ "name": "review-loop" })).unwrap_err();
+    assert!(why.contains("needs the permission \"agents\""), "{why}");
+}
+
+#[test]
+fn nothing_is_copied_on_a_portable_home() {
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), true);
+    paths.ensure_dirs().unwrap();
+    ensure_defaults_seeded(&paths).unwrap();
+    assert!(!paths.skills_dir().join("review-loop").exists());
 }

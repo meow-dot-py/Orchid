@@ -547,15 +547,16 @@ pub fn run_write_file_mode(
         let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
         return Ok(json!({
             "output": format!("Appended {} lines to {} (now {size} bytes).", content.lines().count(), w.display()),
-            "artifacts_changed": true,
+            "artifacts_changed": !content.is_empty(),
         }));
     }
+    let same = fs::read(&w.abs).is_ok_and(|now| now == content.as_bytes());
     write_bytes(&w, content.as_bytes())?;
     let lines = content.lines().count();
     let size = fs::metadata(&w.abs).map(|m| m.len()).unwrap_or(0);
     Ok(json!({
         "output": format!("Wrote {} ({lines} lines, {size} bytes).", w.display()),
-        "artifacts_changed": true,
+        "artifacts_changed": !same,
     }))
 }
 

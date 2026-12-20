@@ -128,6 +128,8 @@ struct Rule {
 pub struct GitIgnore {
     /// (folder relative to the root, its rules)
     sets: Vec<(String, Vec<Rule>)>,
+    /// The same, as read: (folder, text of its `.gitignore`).
+    sources: Vec<(String, String)>,
 }
 
 /// Glob (`*`, `**`, `?`, `[...]`) to a regex body, matched on `/` paths.
@@ -195,7 +197,8 @@ fn parse_rules(text: &str) -> Vec<Rule> {
         let pat = pat.trim_start_matches('/');
         let body = glob_to_regex(pat);
         let re = if anchored { format!("^{body}$") } else { format!("^(?:.*/)?{body}$") };
-        if let Ok(re) = Regex::new(&re) {
+        // As git does on Windows: `.ENV` is `.env`.
+        if let Ok(re) = regex::RegexBuilder::new(&re).case_insensitive(cfg!(windows)).build() {
             rules.push(Rule { re, negate, dir_only });
         }
     }
@@ -211,10 +214,28 @@ impl GitIgnore {
         gi
     }
 
+    /// The rule files, to keep and read back with `from_sources`.
+    pub fn sources(self) -> Vec<(String, String)> {
+        self.sources
+    }
+
+    pub fn from_sources(sources: Vec<(String, String)>) -> Self {
+        let mut gi = GitIgnore::default();
+        for (rel, text) in sources {
+            gi.add(rel, text);
+        }
+        gi
+    }
+
+    fn add(&mut self, rel: String, text: String) {
+        self.sets.push((rel.clone(), parse_rules(&text)));
+        self.sources.push((rel, text));
+    }
+
     fn load_dir(&mut self, root: &Path, rel: &str) {
         let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
         if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
-            self.sets.push((rel.to_string(), parse_rules(&text)));
+            self.add(rel.to_string(), text);
         }
         let Ok(rd) = fs::read_dir(&dir) else { return };
         for e in rd.flatten() {
@@ -349,7 +370,7 @@ mod tests {
     use super::*;
 
     fn gi(text: &str) -> GitIgnore {
-        GitIgnore { sets: vec![(String::new(), parse_rules(text))] }
+        GitIgnore::from_sources(vec![(String::new(), text.to_string())])
     }
 
     #[test]
@@ -378,7 +399,7 @@ mod tests {
 
     #[test]
     fn nested_gitignore_is_relative_to_its_folder() {
-        let g = GitIgnore { sets: vec![("web".into(), parse_rules("dist/\n/cache\n"))] };
+        let g = GitIgnore::from_sources(vec![("web".into(), "dist/\n/cache\n".into())]);
         assert!(g.is_ignored("web/dist/app.js", false));
         assert!(g.is_ignored("web/cache", true));
         assert!(!g.is_ignored("dist/app.js", false));

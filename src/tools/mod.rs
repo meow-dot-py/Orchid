@@ -93,7 +93,7 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "list_models",
             group: "agents",
-            description: "List the models available for delegate: id, local or cloud, thinking, vision, context, and whether each can be used right now (with the reason if not).",
+            description: "List the models available for delegate: id, local or cloud, thinking, vision, context, and whether each can be used right now (with the reason if not). current: true is you; reviewer: true is the user's preferred reviewer.",
             is_subprocess: false,
         },
         ToolDef {
@@ -254,7 +254,8 @@ fn tool_parameters(name: &str) -> Value {
                 "effort": { "type": "string", "description": "Optional reasoning effort level supported by the target model (see list_models effort_levels)" },
                 "instructions": { "type": "string", "description": "Optional extra system prompt (role, style)" },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool groups it may use, e.g. [\"files_read\", \"calc\"]; default read-only. Never more than this chat allows." },
-                "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to attach: files/… or @/…" }
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to attach: files/… or @/…" },
+                "changes": { "type": "string", "enum": ["turn", "chat"], "description": "For a review: attaches the real diff, as Orchid recorded it. turn: since the user's last message. chat: everything this chat changed." }
             },
             "required": ["model_id", "task"]
         }),
@@ -424,7 +425,11 @@ pub fn build_approval_preview(
             let note = if provider.is_empty() || provider == crate::inference::providers::LOCAL {
                 "Runs on the local engine.".to_string()
             } else {
-                format!("Sends the task and attached files to the cloud provider '{provider}'.")
+                let what = match crate::agent::sends_changes(args) {
+                    true => "the task, attached files and the changes listed here, removed lines included,",
+                    false => "the task and attached files",
+                };
+                format!("Sends {what} to the cloud provider '{provider}'.")
             };
             json!({ "kind": "generic", "args": args, "note": note })
         }

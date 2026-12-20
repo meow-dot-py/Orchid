@@ -31,6 +31,8 @@ use crate::tools::{build_approval_preview, dispatch_tool, find_tool_def, get_act
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -70,6 +72,9 @@ pub struct TurnCtx<'a> {
     /// Claimed by the API with `ExecutionController::start_turn`.
     pub stop: CancellationToken,
     pub emit: EmitFn,
+    /// Set when a `files_write` tool of this turn, or of one of its
+    /// sub-agents, changed something (04 §4.4 item 3).
+    pub wrote: Arc<AtomicBool>,
 }
 
 impl TurnCtx<'_> {
@@ -314,6 +319,13 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let http = build_provider_client(&cfg, ep.local, None)?;
         let stream_policy = StreamPolicy::from_config(&cfg, &ep);
         let mut identical_calls: HashMap<String, usize> = HashMap::new();
+        // After an edit the same call can give another result. The writes
+        // themselves keep their count: one repeated over and over is a loop.
+        let recount = |calls: &mut HashMap<String, usize>| {
+            if ctx.wrote.swap(false, Ordering::Relaxed) {
+                calls.retain(|key, _| find_tool_def(key.split('\u{0}').next().unwrap_or("")).is_some_and(|d| d.group == "files_write"));
+            }
+        };
 
         // 3. Round loop. The final allowed round runs without tools so the
         // model can say where it stopped (spec 05 §1).
@@ -553,7 +565,14 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     continue;
                 }
                 let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-                let force_ask = (name == "delegate" && subagent::needs_cloud_confirmation(&ctx, tc)) || asks_for_install(&ctx, &cfg, tc);
+                if name == "delegate" {
+                    match authorize_delegate(&ctx, &model, &ep, tc, round_idx, &stop).await {
+                        Ok((rec, plan)) => delegations.push((i, rec, plan)),
+                        Err(rec) => slots[i] = Some(*rec),
+                    }
+                    continue;
+                }
+                let force_ask = asks_for_install(&ctx, &cfg, tc);
                 match authorize_tool(&ctx, tc, round_idx, &stop, force_ask).await {
                     Authorized::Finished(rec) => slots[i] = Some(rec),
                     Authorized::Ready(mut rec, def) => match def.name {
@@ -562,19 +581,6 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                             rec.status = ToolStatus::Done;
                             slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
                         }
-                        "delegate" => match subagent::plan(&ctx, &model, &ep, &rec.args) {
-                            Ok(plan) => {
-                                if force_ask {
-                                    subagent::remember_cloud_confirmation(&ctx, &plan).await;
-                                }
-                                delegations.push((i, rec, plan));
-                            }
-                            Err(e) => {
-                                rec.status = ToolStatus::Error;
-                                rec.output = e;
-                                slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
-                            }
-                        },
                         "ask_user" => slots[i] = Some(ask_user(&ctx, rec, round_idx, &stop).await),
                         // Earlier in this turn (earlier turns: load_skill_tool).
                         "load_skill" if rounds.iter().flat_map(|r| &r.tool_calls).any(|c| c.name == "load_skill" && c.status == ToolStatus::Done && c.args == rec.args) => {
@@ -582,13 +588,17 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                             rec.output = format!("Already loaded earlier in this chat: skill {}.", rec.args["name"].as_str().unwrap_or(""));
                             slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
                         }
-                        _ => slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await),
+                        _ => {
+                            slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await);
+                            recount(&mut identical_calls);
+                        }
                     },
                 }
             }
             for (i, rec) in subagent::run_all(&ctx, &model, round_idx, delegations).await {
                 slots[i] = Some(rec);
             }
+            recount(&mut identical_calls);
             let images = view_images(paths, ctx.session_id, slots.iter_mut().flatten(), vision);
             for rec in slots.into_iter().flatten() {
                 let tool_msg = json!({ "role": "tool", "tool_call_id": rec.call_id, "content": rec.output });
@@ -627,12 +637,12 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
     let error = error.map(|e| e.message);
 
     // Fold this turn's file changes into its checkpoint and apply retention.
-    let roots = checkpoints::roots_for(paths, ctx.session_id);
+    let roots = checkpoints::turn_roots(paths, ctx.session_id, &turn_id);
     // A deleted chat gets no new checkpoints: they would make its folder again.
     let changes = if ctx.locks.is_deleted(ctx.session_id) {
         Vec::new()
     } else {
-        checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &workspace_ignored(paths, ctx.session_id)).unwrap_or_default()
+        checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &checkpoints::ignored_in(&roots)).unwrap_or_default()
     };
     let _ = checkpoints::prune(paths, ctx.session_id, cfg.limits.checkpoint_max_age_days, cfg.limits.checkpoint_max_mb.saturating_mul(1024 * 1024));
 
@@ -700,7 +710,8 @@ fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
         }
         "copy_file" => snap(&arg("to")),
         "run_python" | "run_command" => {
-            checkpoints::snapshot_tree(ctx.paths, ctx.session_id, &ctx.turn_id, &roots, &workspace_ignored(ctx.paths, ctx.session_id)).is_ok()
+            let roots = checkpoints::turn_roots(ctx.paths, ctx.session_id, &ctx.turn_id);
+            checkpoints::snapshot_tree(ctx.paths, ctx.session_id, &ctx.turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok()
         }
         _ => false,
     }
@@ -741,13 +752,6 @@ pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl
         }
     }
     parts
-}
-
-/// `.gitignore` exclusions per root: the linked folder's rules; `files/`
-/// has none.
-fn workspace_ignored(paths: &RuntimePaths, session_id: &str) -> impl Fn(&str, &str) -> bool {
-    let linked = get_meta(paths, session_id).ok().as_ref().and_then(workspace::linked_dir).map(|d| workspace::GitIgnore::load(&d));
-    move |root: &str, rel: &str| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, false))
 }
 
 /// Arguments as compact JSON with sorted keys, so `{"a":1,"b":2}` and
@@ -887,6 +891,21 @@ pub(super) fn asks_for_install(ctx: &TurnCtx<'_>, cfg: &crate::profile::config::
 /// Permission step: fresh level check, and an approval card when the level
 /// is `ask` (or `force_ask`, e.g. a first cloud delegation).
 pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken, force_ask: bool) -> Authorized {
+    match check_tool(ctx, tc, round_idx).await {
+        Ok(checked) => approve_tool(ctx, checked, round_idx, stop, force_ask, None).await,
+        Err(rec) => Authorized::Finished(*rec),
+    }
+}
+
+/// A call whose arguments are readable and whose group is not off.
+struct Checked {
+    rec: ToolCallRecord,
+    def: crate::tools::ToolDef,
+    level: PermissionLevel,
+}
+
+/// The part of the permission step that needs no card. `Err`: refused.
+async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<Checked, Box<ToolCallRecord>> {
     let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
     let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
@@ -923,14 +942,14 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     if let Err(e) = &parsed {
         rec.status = ToolStatus::Error;
         rec.output = format!("The arguments for {name} were not valid JSON ({e}). Call it again with valid JSON arguments.");
-        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     }
     // Tool-call markup inside the arguments: several calls written into one
     // (seen live: a garbled PowerShell line was run). Refuse it.
     if cfg.guards.output_cleanup && has_markup(&args, &cfg.call_markup_markers) {
         rec.status = ToolStatus::Error;
         rec.output = format!("The arguments for {name} contain tool-call markup (several calls written into one), so it was not run. Make one call per tool, each with plain arguments.");
-        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     }
 
     let level = group_level(ctx, group);
@@ -942,8 +961,16 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         } else {
             format!("Blocked: tool '{name}' is OFF in current permissions.")
         };
-        return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     };
+    Ok(Checked { rec, def, level })
+}
+
+/// The approval card, when one is due. `preview`: fields added to the card's.
+async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, force_ask: bool, preview: Option<Value>) -> Authorized {
+    let Checked { mut rec, def, level } = checked;
+    let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group);
+    let cfg = load_config(ctx.paths).unwrap_or_default();
 
     // Always-allowed commands (05 §5, decision 0046): only on `ask`, only
     // for the command that would run, and never when something else asks.
@@ -962,6 +989,10 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
             ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
         }
         let approval_id = handle.approval_id.clone();
+        let mut card = build_approval_preview(ctx.paths, ctx.session_id, &name, &args);
+        if let Some(more) = preview {
+            crate::profile::defaults::merge_json(&mut card, more);
+        }
         ctx.send(
             "turn.approval_required",
             json!({
@@ -970,7 +1001,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
                 "call_id": call_id,
                 "name": name,
                 "args": args,
-                "preview": build_approval_preview(ctx.paths, ctx.session_id, &name, &args),
+                "preview": card,
                 "is_subprocess": def.is_subprocess,
             }),
         )
@@ -989,6 +1020,45 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         }
     }
     Authorized::Ready(rec, def)
+}
+
+/// `delegate`: a call that can't run, or has nothing to review, is refused
+/// before any card; the card then names what will be sent, and exactly that
+/// is sent (05 §13).
+async fn authorize_delegate(
+    ctx: &TurnCtx<'_>,
+    model: &ModelProfile,
+    ep: &Endpoint,
+    tc: &Value,
+    round_idx: usize,
+    stop: &CancellationToken,
+) -> Result<(ToolCallRecord, subagent::Plan), Box<ToolCallRecord>> {
+    let refused = |mut rec: ToolCallRecord, why: String| async move {
+        rec.status = if stop.is_cancelled() { ToolStatus::Cancelled } else { ToolStatus::Error };
+        rec.output = why;
+        Err(Box::new(finish_tool(ctx, round_idx, rec).await))
+    };
+    let checked = check_tool(ctx, tc, round_idx).await?;
+    let changes = match subagent::prepare(ctx, model, ep, &checked.rec.args, stop).await {
+        Ok(c) => c,
+        Err(e) => return refused(checked.rec, e).await,
+    };
+    let force_ask = subagent::needs_cloud_confirmation(ctx, tc);
+    let preview = changes.as_ref().map(|c| json!({ "changes": c.preview() }));
+    match approve_tool(ctx, checked, round_idx, stop, force_ask, preview).await {
+        Authorized::Finished(rec) => Err(Box::new(rec)),
+        // Checked again: a setting may have changed while the card waited.
+        Authorized::Ready(rec, _) => match subagent::plan(ctx, model, ep, &rec.args) {
+            Ok(mut plan) => {
+                if force_ask {
+                    subagent::remember_cloud_confirmation(ctx, &plan).await;
+                }
+                plan.changes = changes;
+                Ok((rec, plan))
+            }
+            Err(e) => refused(rec, e).await,
+        },
+    }
 }
 
 /// `ask_user` (05 §16): show the card and wait, with no time limit, for the
@@ -1057,6 +1127,9 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
     }
     rec.exit_code = result.get("exit_code").and_then(|v| v.as_i64());
     rec.artifacts_changed = result.get("artifacts_changed").and_then(|v| v.as_bool()).unwrap_or(false);
+    if def.group == "files_write" && rec.artifacts_changed {
+        ctx.wrote.store(true, Ordering::Relaxed);
+    }
     finish_tool(ctx, round_idx, rec).await
 }
 

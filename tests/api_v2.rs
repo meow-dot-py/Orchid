@@ -160,6 +160,9 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
                     { "index": 0, "id": "sub_r1", "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt" }).to_string() } },
                     { "index": 1, "id": "sub_c1", "function": { "name": "copy_file", "arguments": json!({ "from": "files/info.txt", "to": "files/info_copy.txt" }).to_string() } }
                 ] } }] })));
+            } else if let Some(name) = task.strip_prefix("PAR_WRITE ").filter(|_| !after_tool) {
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_p",
+                    "function": { "name": "write_file", "arguments": json!({ "path": name, "content": "after" }).to_string() } }] } }] })));
             } else if task.contains("RUN_ECHO") && !after_tool {
                 yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_e",
                     "function": { "name": "run_command", "arguments": json!({ "command": "echo sub" }).to_string() } }] } }] })));
@@ -3791,8 +3794,85 @@ async fn test_a_typed_skill_is_finished_or_the_user_is_told() {
     h.finished(&t).await;
     assert!(notices(&t).is_empty());
 
+    // Every attempt failed: no reminder, but the user is told.
+    let sid2 = h.new_session(json!({ "permissions": { "files_write": "auto", "agents": "auto" } })).await;
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "subagent_max_rounds": 1 } })).send().await.unwrap();
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "LOOP_READ" }) }, Script::Text("All done!")]);
+    let t = h.send(&sid2, "build it", json!(["skill:review-loop"])).await;
+    h.finished(&t).await;
+    assert!(notices(&t).len() == 1 && notices(&t)[0].contains("failed every time"), "{:?}", notices(&t));
+
+    // A call refused before it ran is no review either.
+    h.mock.script.lock().unwrap().extend([review("turn"), Script::Text("All done, reviewed."), Script::Text("Not reviewed.")]);
+    let t = h.send(&sid2, "build it", json!(["skill:review-loop"])).await;
+    h.finished(&t).await;
+    assert_eq!(notices(&t).len(), 2, "{:?}", notices(&t));
+
+    // Cut short and continued: still the same request.
+    h.mock.script.lock().unwrap().extend([Script::Length("Building, and then")]);
+    let t = h.send(&sid2, "build it", json!(["skill:review-loop"])).await;
+    h.finished(&t).await;
+    h.mock.script.lock().unwrap().extend([Script::Text("it is built."), Script::Text("Not reviewed.")]);
+    let r: Value = h.post(&format!("/sessions/{sid2}/turns"), json!({ "text": "", "mentions": [], "mode": "continue" })).await.json().await.unwrap();
+    let t = r["turn_id"].as_str().unwrap().to_string();
+    h.finished(&t).await;
+    assert_eq!(notices(&t).len(), 2, "{:?}", notices(&t));
+
     h.mock.script.lock().unwrap().extend([write("a.txt", "3"), Script::Text("Built.")]);
     let t = h.send(&sid, "build it without the skill", json!([])).await;
     h.finished(&t).await;
     assert!(notices(&t).is_empty());
+}
+
+/// Sub-agents of one round write at the same time, also while one runs a
+/// command: every file keeps its checkpoint and its content from before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parallel_sub_agents_keep_every_checkpoint() {
+    let h = H::new().await;
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "cl".into(), label: "Cl".into(), provider: "cl".into(), remote_model: Some("a".into()), ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    h.c.put(h.url("/providers")).json(&json!({ "providers": [{ "id": "cl", "kind": "openai", "label": "Cl", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
+    h.c.put(h.url("/providers/cl/key")).json(&json!({ "key": "k" })).send().await.unwrap();
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "shell": "auto", "agents": "auto" } })).await;
+    let files = || orchid::library::locate(&h.paths, &sid).unwrap().join("files");
+    for i in 0..300 {
+        std::fs::write(files().join(format!("f{i}.txt")), format!("{i}")).unwrap();
+    }
+    for turn in 0..6 {
+        for n in 0..3 {
+            std::fs::write(files().join(format!("par-{n}.txt")), "before").unwrap();
+        }
+        let mut calls: Vec<(&'static str, Value)> =
+            (0..3).map(|n| ("delegate", json!({ "model_id": "cl", "task": format!("PAR_WRITE par-{n}.txt"), "tools": ["files_write"] }))).collect();
+        if turn % 2 == 1 {
+            calls[0] = ("delegate", json!({ "model_id": "cl", "task": "RUN_ECHO", "tools": ["shell"] }));
+        }
+        let wrote = if turn % 2 == 1 { 1..3 } else { 0..3 };
+        h.mock.script.lock().unwrap().extend([Script::ToolCalls(calls), Script::Text("ok")]);
+        let t = h.send(&sid, "all at once", json!([])).await;
+        let fin = h.finished(&t).await;
+        let changed: Vec<&str> = fin["data"]["changes"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(changed, wrote.clone().map(|n| format!("par-{n}.txt")).collect::<Vec<_>>(), "turn {turn}: {fin}");
+        assert_eq!(h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await.status(), 200);
+        for n in wrote {
+            assert_eq!(std::fs::read_to_string(files().join(format!("par-{n}.txt"))).unwrap(), "before");
+        }
+    }
+}
+
+/// `files/` follows its own rules, not those of a repository the Home is in.
+#[tokio::test]
+async fn test_changes_in_files_ignore_the_repository_around_the_home() {
+    let h = H::new().await;
+    std::fs::create_dir_all(h._tmp.path().join(".git")).unwrap();
+    std::fs::write(h._tmp.path().join(".gitignore"), "*\n").unwrap();
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "agents": "auto" } })).await;
+    h.mock.script.lock().unwrap().extend([write("a.py", "x = 1\n"), write(".gitignore", ".env\n"), write(".env", "SECRET\n"), review("turn"), Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    let sent = sub_tasks(&h).pop().unwrap();
+    assert!(sent.contains("+x = 1") && sent.contains("files/.env (new, ignored by .gitignore)") && !sent.contains("SECRET"), "{sent}");
 }

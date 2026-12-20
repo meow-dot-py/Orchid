@@ -145,7 +145,7 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
     let in_scope = |m: &Manifest| scope == Scope::Chat || m.turn_id == turn_id || answered.as_ref().is_none_or(|a| m.turn_id > *a);
 
     let mut base: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
-    let mut rules: Vec<(String, GitIgnore)> = roots.iter().map(|(n, d)| (n.clone(), GitIgnore::load_with_repository(d))).collect();
+    let mut rules: Vec<(String, GitIgnore)> = roots.iter().map(|(n, d)| (n.clone(), GitIgnore::private_in(n, d))).collect();
     let mut elsewhere: BTreeSet<String> = BTreeSet::new();
     let (mut cut_short, mut commands, mut folder_unknown) = (false, false, false);
     for m in checkpoints::list_all(paths, session_id).into_iter().filter(|m| in_scope(m)) {
@@ -170,7 +170,8 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
         }
         if live && m.tree.is_some() {
             commands = true;
-            for (root, path, before) in checkpoints::changed_since_tree(paths, session_id, &m, &roots, &checkpoints::ignored_in(&roots)) {
+            let its = checkpoints::turn_roots(paths, session_id, turn_id);
+            for (root, path, before) in checkpoints::changed_since_tree(paths, session_id, &m, &its, &checkpoints::ignored_in(&its)) {
                 if here(&root) {
                     base.entry((root, path)).or_insert(before);
                 }

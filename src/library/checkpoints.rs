@@ -118,11 +118,13 @@ pub fn roots_for(paths: &RuntimePaths, session_id: &str) -> Vec<(String, PathBuf
 
 /// The roots `turn_id` works in: as `roots_for`, but with the linked folder
 /// the turn started with, should the chat have been linked elsewhere since.
+/// One that wasn't there then (a drive plugged in later) stays out: all its
+/// files would look new.
 pub fn turn_roots(paths: &RuntimePaths, session_id: &str, turn_id: &str) -> Vec<(String, PathBuf)> {
     let mut roots = roots_for(paths, session_id);
-    if let Some(linked) = get(paths, session_id, turn_id).and_then(|m| m.linked).map(PathBuf::from) {
+    if let Some(m) = get(paths, session_id, turn_id) {
         roots.retain(|(n, _)| n != "linked");
-        if linked.is_dir() {
+        if let Some(linked) = m.linked.map(PathBuf::from).filter(|d| d.is_dir()) {
             roots.push(("linked".to_string(), linked));
         }
     }
@@ -221,7 +223,7 @@ fn open_manifest(paths: &RuntimePaths, session_id: &str, dir: &Path, turn_id: &s
         return Ok(m);
     }
     let roots = roots_for(paths, session_id);
-    let ignore = store_rules(dir, roots.iter().map(|(n, d)| (n.clone(), GitIgnore::load_with_repository(d))))?;
+    let ignore = store_rules(dir, roots.iter().map(|(n, d)| (n.clone(), GitIgnore::private_in(n, d))))?;
     Ok(Manifest {
         turn_id: turn_id.to_string(),
         at: super::utc_now_iso(),
@@ -261,9 +263,14 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
     let dir = cp_dir(paths, session_id)?;
     let Some(path) = rel_key(root_dir, target) else { return Ok(()) };
     let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
-    // Linked elsewhere in the middle of the turn: not this manifest's folder.
-    if root == "linked" && m.linked.as_deref().is_some_and(|l| Path::new(l) != root_dir) {
-        return Err(io::Error::other("the chat was linked to another folder during this turn"));
+    if root == "linked" {
+        match m.linked.as_deref() {
+            Some(l) if Path::new(l) == root_dir => {}
+            // Not there when the turn started, and no whole-tree pass to
+            // mistake its files for new ones.
+            None if m.tree.is_none() => m.linked = Some(root_dir.to_string_lossy().into_owned()),
+            _ => return Err(io::Error::other("this turn started with another linked folder")),
+        }
     }
     if m.entries.iter().any(|e| e.root == root && e.path == path) {
         return Ok(());

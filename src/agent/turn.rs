@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -75,6 +75,9 @@ pub struct TurnCtx<'a> {
     /// Set when a `files_write` tool of this turn, or of one of its
     /// sub-agents, changed something (04 §4.4 item 3).
     pub wrote: Arc<AtomicBool>,
+    /// Held for every change to this turn's checkpoint, which its sub-agents
+    /// share: they run in parallel. `true` once the turn has closed it.
+    pub checkpoint: Arc<Mutex<bool>>,
 }
 
 impl TurnCtx<'_> {
@@ -300,7 +303,22 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let mut step_nudges = 0usize;
         // A typed skill that isn't done without one certain call (05 §15).
         // Plan mode can't get that far.
-        let must_call = if ctx.mode == TurnMode::Normal && !meta.plan_mode { crate::profile::skills::typed_finish(paths, &meta, mentions) } else { None };
+        // Continue goes on with the message before it, and what was done for it.
+        let asked = records.iter().rposition(|r| matches!(r, MessageRecord::User(_))).unwrap_or(0);
+        let typed = match records.get(asked) {
+            Some(MessageRecord::User(u)) if !meta.plan_mode => u.mentions.as_slice(),
+            _ => &[],
+        };
+        let must_call = crate::profile::skills::typed_finish(paths, &meta, typed);
+        // How the calls went that really started, or that the user declined.
+        let outcomes = |rounds: &[Round], tool: &str| -> Vec<ToolStatus> {
+            let earlier = records[asked..].iter().flat_map(|r| match r {
+                MessageRecord::Assistant(a) => a.rounds.as_slice(),
+                _ => &[],
+            });
+            let refused = |c: &ToolCallRecord| tool == "delegate" && c.agent_id.is_none() && matches!(c.status, ToolStatus::Error | ToolStatus::Blocked);
+            earlier.chain(rounds).flat_map(|r| &r.tool_calls).filter(|c| c.name == tool && !refused(c)).map(|c| c.status).collect()
+        };
         let mut skill_nudged = false;
         if ctx.mode == TurnMode::RetryAntiRepeat {
             resolved.samplers = anti_repeat(resolved.samplers);
@@ -531,7 +549,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     continue;
                 }
             }
-            let unfinished = must_call.as_ref().filter(|(_, tool)| !rounds.iter().flat_map(|r| &r.tool_calls).any(|c| c.name == *tool));
+            let unfinished = must_call.as_ref().filter(|(_, tool)| outcomes(&rounds, tool).is_empty());
             if let (Some((name, tool)), true) = (unfinished, res.tool_calls.is_empty() && !stop.is_cancelled()) {
                 if tools_allowed && !skill_nudged && cfg.limits.open_tasks_nudges > 0 {
                     skill_nudged = true;
@@ -549,6 +567,13 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     continue;
                 }
                 ctx.notice("skill_unfinished", &format!("/{name} was not finished: the model never got to its \"{tool}\" step."), None).await;
+            }
+            // Asked, but no call worked (a declined one is the user's answer).
+            if let (Some((name, tool)), true) = (&must_call, res.tool_calls.is_empty() && !stop.is_cancelled()) {
+                let made = outcomes(&rounds, tool);
+                if !made.is_empty() && !made.iter().any(|s| matches!(s, ToolStatus::Done | ToolStatus::Declined)) {
+                    ctx.notice("skill_unfinished", &format!("/{name} was not finished: its \"{tool}\" step failed every time."), None).await;
+                }
             }
             let round = &rounds[round_idx];
             if res.tool_calls.is_empty() || stop.is_cancelled() {
@@ -666,6 +691,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
     let changes = if ctx.locks.is_deleted(ctx.session_id) {
         Vec::new()
     } else {
+        let mut closed = ctx.checkpoint.lock().unwrap_or_else(PoisonError::into_inner);
+        *closed = true;
         checkpoints::finish_turn(paths, ctx.session_id, &turn_id, &roots, &checkpoints::ignored_in(&roots)).unwrap_or_default()
     };
     let _ = checkpoints::prune(paths, ctx.session_id, cfg.limits.checkpoint_max_age_days, cfg.limits.checkpoint_max_mb.saturating_mul(1024 * 1024));
@@ -719,8 +746,14 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 /// Off the async threads: it can walk and read the whole linked folder.
 async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
     let (paths, session_id, turn_id) = (ctx.paths.clone(), ctx.session_id.to_string(), ctx.turn_id.clone());
-    let (name, args) = (name.to_string(), args.clone());
-    tokio::task::spawn_blocking(move || checkpoint_call(&paths, &session_id, &turn_id, &name, &args)).await.unwrap_or(false)
+    let (name, args, open) = (name.to_string(), args.clone(), ctx.checkpoint.clone());
+    tokio::task::spawn_blocking(move || {
+        let closed = open.lock().unwrap_or_else(PoisonError::into_inner);
+        // A sub-agent dropped at its time limit can get here late.
+        !*closed && checkpoint_call(&paths, &session_id, &turn_id, &name, &args)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: &str, args: &Value) -> bool {

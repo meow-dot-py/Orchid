@@ -51,7 +51,7 @@ Call `delegate` once, with:
 
 **If the call itself is refused** (`no_changes`, `invalid_arg`, `not_found`), the model isn't the problem: do what the hint says and call again.
 
-**If the user declines the card,** stop asking for reviews. That is their answer, not a failure. Go to step 6.
+**If the user declines the card,** stop asking for reviews. That is their answer, not a failure. Mark tasks 2 and 3 as `dropped` and go to step 6. Do the same when no reviewer is left to try.
 
 ## 4. Judge each finding
 
@@ -67,6 +67,8 @@ Check it against the code. The reviewer can be wrong, and its answer is an opini
 If you fixed a blocker or an important finding, nobody has seen those fixes yet: repeat step 3, adding to `task` the earlier findings and what you did about each. Otherwise skip this step. Never more than 2 reviews.
 
 ## 6. Report
+
+Write it as your answer, not to a file:
 
 - If no review finished, the first line says that the work is **not reviewed**, and why.
 - What you built, and which model reviewed it. If fixes came after the last review, say that those were not reviewed.

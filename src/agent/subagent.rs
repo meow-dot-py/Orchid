@@ -559,6 +559,7 @@ async fn agent_rounds(
         stop: stop.clone(),
         emit: child_emit(&ctx.emit, agent_id),
         wrote: ctx.wrote.clone(),
+        checkpoint: ctx.checkpoint.clone(),
     };
 
     let started_at = utc_now_iso();

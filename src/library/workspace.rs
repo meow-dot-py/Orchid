@@ -235,7 +235,7 @@ impl GitIgnore {
     /// `load`, plus the rules that reach `root` from the repository it is
     /// inside of: the `.gitignore` files above it and `.git/info/exclude`.
     /// For deciding what must not leave this PC (05 §13).
-    pub fn load_with_repository(root: &Path) -> Self {
+    fn load_with_repository(root: &Path) -> Self {
         let mut gi = GitIgnore::default();
         let top = root.ancestors().find(|d| d.join(".git").exists());
         for dir in top.iter().flat_map(|top| root.ancestors().take_while(move |d| d.starts_with(top))).collect::<Vec<_>>().into_iter().rev() {
@@ -253,6 +253,13 @@ impl GitIgnore {
         }
         gi.load_dir(root, "");
         gi
+    }
+
+    /// What must not leave this PC from a workspace root: the linked folder
+    /// with its repository's rules; `files/` with its own only, whatever the
+    /// Home happens to sit in.
+    pub fn private_in(root: &str, dir: &Path) -> Self {
+        if root == "linked" { Self::load_with_repository(dir) } else { Self::load(dir) }
     }
 
     /// The rule files, to keep and read back with `from_files`.

@@ -116,6 +116,7 @@ pub(crate) async fn start_turn_ep(
             mode: body.mode,
             stop,
             wrote: Default::default(),
+            checkpoint: Default::default(),
             emit,
         };
         stream_chat_turn(ctx, &body.text, &body.mentions).await;

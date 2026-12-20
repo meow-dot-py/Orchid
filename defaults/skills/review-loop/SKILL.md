@@ -4,6 +4,7 @@ description: Build something, have a second model review the real diff, fix what
 compatibility: Needs sub-agents, a model that follows several steps, and room for them. A context of 32K or more is the practical minimum.
 metadata:
   orchid-needs: agents
+  orchid-finish: delegate
 ---
 
 # Review loop

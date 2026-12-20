@@ -36,6 +36,11 @@ pub struct Skill {
     /// `metadata`): left out of a chat where that group is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<String>,
+    /// The tool call it isn't finished without (`orchid-finish` under
+    /// `metadata`): a turn that typed the skill and never made it is reminded
+    /// once, and the user is told (05 §15).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
     /// Fields Orchid reads and shows but does not act on.
     pub extra: BTreeMap<String, String>,
     pub warnings: Vec<String>,
@@ -125,8 +130,9 @@ pub fn parse_skill(raw: &str, folder: &Path, source: &str) -> Result<Skill, Stri
     if extra.contains_key("allowed-tools") {
         warnings.push("allowed-tools is not used by Orchid: its own permissions apply".into());
     }
-    let needs = meta.get("metadata").and_then(|m| m.get("orchid-needs")).and_then(yaml_text).filter(|s| !s.is_empty());
-    Ok(Skill { name, description, source: source.into(), folder: folder.to_path_buf(), on: true, shipped: false, edited: false, needs, extra, warnings })
+    let ours = |k: &str| meta.get("metadata").and_then(|m| m.get(k)).and_then(yaml_text).filter(|s| !s.is_empty());
+    let (needs, finish) = (ours("orchid-needs"), ours("orchid-finish"));
+    Ok(Skill { name, description, source: source.into(), folder: folder.to_path_buf(), on: true, shipped: false, edited: false, needs, finish, extra, warnings })
 }
 
 /// For a folder that is a shipped skill's copy: whether the user edited it.
@@ -356,6 +362,15 @@ pub fn mention_reminder(mentions: &[String], inline: &str) -> Option<String> {
     let given = |name: &&str| inline.contains(&format!("<skill name=\"{name}\"")) || inline.contains(&loaded_note(name));
     let name = mentions.iter().filter_map(|m| m.strip_prefix("skill:")).rfind(given)?;
     Some(super::defaults::text("prompts/skill-mention.md").trim().replace("{name}", name))
+}
+
+/// The typed skill of these mentions that names a call it must end with:
+/// `(skill, tool)`.
+pub fn typed_finish(paths: &RuntimePaths, session: &SessionMeta, mentions: &[String]) -> Option<(String, String)> {
+    let name = mentions.iter().rev().find_map(|m| m.strip_prefix("skill:"))?;
+    let cfg = super::config::load_config(paths).ok()?;
+    let skill = for_chat(paths, &cfg, session).into_iter().find(|s| s.name == name)?;
+    skill.finish.filter(|t| crate::tools::find_tool_def(t).is_some()).map(|tool| (skill.name, tool))
 }
 
 /// The body to inline for a `skill:<name>` mention (`/name` in the composer).

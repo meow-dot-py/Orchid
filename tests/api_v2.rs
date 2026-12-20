@@ -3765,3 +3765,34 @@ async fn test_delegate_card_names_the_real_destination() {
     let sent = sub_tasks(&h).pop().unwrap();
     assert!(sent.contains("files/b.txt") && sent.contains("before this chat was forked"), "{sent}");
 }
+
+/// `/review-loop` isn't over without a `delegate` call: the model is reminded
+/// once, and if that doesn't help the user is told. A call that was made,
+/// also a declined one, is enough.
+#[tokio::test]
+async fn test_a_typed_skill_is_finished_or_the_user_is_told() {
+    let h = H::new().await;
+    let notices = |t: &str| h.events.lock().unwrap().iter().filter(|e| e["turn_id"] == t && e["data"]["code"] == "skill_unfinished").map(|e| e["data"]["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "agents": "ask" } })).await;
+
+    h.mock.script.lock().unwrap().extend([write("a.txt", "1"), Script::Text("Built."), Script::Text("Really, it is built.")]);
+    let t = h.send(&sid, "build it", json!(["skill:review-loop"])).await;
+    let fin = h.finished(&t).await;
+    assert_eq!(fin["data"]["message"]["rounds"].as_array().unwrap().len(), 3, "reminded once: {fin}");
+    let n = notices(&t);
+    assert!(n.len() == 2 && n[0].contains("asked it to carry on") && n[1].contains("was not finished"), "{n:?}");
+    let last = streamed(&h).pop().unwrap()["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last.contains("you have not called delegate yet"), "{last}");
+
+    h.mock.script.lock().unwrap().extend([write("a.txt", "2"), review("turn"), Script::Text("Not reviewed: you declined it.")]);
+    let t = h.send(&sid, "build it", json!(["skill:review-loop"])).await;
+    let card = h.approval(&t).await;
+    h.post(&format!("/turns/{t}/approvals/{}", card["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+    h.finished(&t).await;
+    assert!(notices(&t).is_empty());
+
+    h.mock.script.lock().unwrap().extend([write("a.txt", "3"), Script::Text("Built.")]);
+    let t = h.send(&sid, "build it without the skill", json!([])).await;
+    h.finished(&t).await;
+    assert!(notices(&t).is_empty());
+}

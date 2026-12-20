@@ -1,0 +1,1 @@
+The user typed /{name}, and that skill is not finished: you have not called {tool} yet. Go back to the skill {name} above and carry on from that step. If it cannot be done, say so in the first line of your report.

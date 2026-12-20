@@ -298,6 +298,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         let mut added_since: Vec<Value> = Vec::new();
         let mut nudges = 0usize;
         let mut step_nudges = 0usize;
+        // A typed skill that isn't done without one certain call (05 §15).
+        // Plan mode can't get that far.
+        let must_call = if ctx.mode == TurnMode::Normal && !meta.plan_mode { crate::profile::skills::typed_finish(paths, &meta, mentions) } else { None };
+        let mut skill_nudged = false;
         if ctx.mode == TurnMode::RetryAntiRepeat {
             resolved.samplers = anti_repeat(resolved.samplers);
         }
@@ -527,6 +531,26 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     continue;
                 }
             }
+            let unfinished = must_call.as_ref().filter(|(_, tool)| !rounds.iter().flat_map(|r| &r.tool_calls).any(|c| c.name == *tool));
+            if let (Some((name, tool)), true) = (unfinished, res.tool_calls.is_empty() && !stop.is_cancelled()) {
+                if tools_allowed && !skill_nudged && cfg.limits.open_tasks_nudges > 0 {
+                    skill_nudged = true;
+                    let round = &rounds[round_idx];
+                    let mut said = json!({ "role": "assistant", "content": wire_content_for(round) });
+                    if !round.signed_thinking.is_empty() {
+                        said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
+                    }
+                    let nudge = crate::profile::defaults::text("prompts/skill-unfinished.md").trim().replace("{name}", name).replace("{tool}", tool);
+                    for m in [said, json!({ "role": "user", "content": nudge })] {
+                        wire.push(m.clone());
+                        added_since.push(m);
+                    }
+                    ctx.send("turn.notice", json!({ "level": "info", "code": "skill_unfinished", "message": format!("The model stopped before finishing /{name}, so Orchid asked it to carry on.") })).await;
+                    continue;
+                }
+                ctx.notice("skill_unfinished", &format!("/{name} was not finished: the model never got to its \"{tool}\" step."), None).await;
+            }
+            let round = &rounds[round_idx];
             if res.tool_calls.is_empty() || stop.is_cancelled() {
                 if !tools_allowed {
                     stop_reason = StopReason::MaxRounds;

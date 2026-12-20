@@ -163,6 +163,8 @@ test('skills: Settings lists, switches off and makes one; /name loads it', async
   await composer.press('Enter');
   // The model got the skill's text before the message.
   await expect(page.getByText(/SAY-DEMO when used/)).toBeVisible({ timeout: 15_000 });
+  // After the message, the line that says to follow it; it also ends the answer.
+  await expect(page.getByText(/tell me something[\s\S]*following the skill demo-skill, every step of it, to the last one\./)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('/demo-skill', { exact: true })).toBeVisible();
   const sent = await (await request.get('/api/sessions')).json();
   const id = sent.sessions[0].id;

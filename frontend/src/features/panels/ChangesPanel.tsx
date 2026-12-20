@@ -250,7 +250,9 @@ export function ChangesPanel({
             <div className="px-2.5 pb-2 space-y-1">
               {t.folder && (
                 <div className="text-[10.5px] text-orchid-amber">
-                  Its @/ files are in {t.folder}. Link that folder again to undo them.
+                  {t.folder_exists
+                    ? `Its @/ files are in ${t.folder}. Link that folder again to undo them.`
+                    : `Its @/ files were in ${t.folder}, which is no longer there, so they can't be undone from here.`}
                 </div>
               )}
               {(diffs[t.turn_id] || t.files).map((f) => (

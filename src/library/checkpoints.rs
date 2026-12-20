@@ -15,7 +15,7 @@
 //! changes.
 
 use super::sandbox::{files_dir_for, session_root};
-use super::workspace::GitIgnore;
+use super::workspace::{GitIgnore, RuleFile};
 use crate::platform::paths::{read_json_file, strip_verbatim, write_json_atomic, RuntimePaths};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -76,6 +76,13 @@ pub struct Manifest {
     /// uncover what they kept private (05 §13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore: Option<String>,
+    /// With `tree`: blob with the `.gitignore` rules that pass followed, and
+    /// the files it saw but didn't save (too big, unreadable). A path it left
+    /// out was there before, so it is never taken for a new file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_ignore: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tree_left_out: Vec<String>,
 }
 
 impl Manifest {
@@ -191,8 +198,19 @@ pub fn read_blob(paths: &RuntimePaths, session_id: &str, name: &str) -> io::Resu
     fs::read(cp_dir(paths, session_id)?.join("blobs").join(name))
 }
 
+/// `canon`, also for a file that doesn't exist yet: the folders that do
+/// exist keep the names they have on disk, not the spelling they were given.
+fn canon_new(p: &Path) -> PathBuf {
+    for dir in p.ancestors() {
+        if let Ok(real) = fs::canonicalize(dir) {
+            return p.strip_prefix(dir).map_or_else(|_| p.to_path_buf(), |rest| strip_verbatim(&real).join(rest));
+        }
+    }
+    p.to_path_buf()
+}
+
 fn rel_key(root: &Path, file: &Path) -> Option<String> {
-    let rel = canon(file).strip_prefix(root).ok()?.to_path_buf();
+    let rel = canon_new(file).strip_prefix(root).ok()?.to_path_buf();
     let s = rel.to_string_lossy().replace('\\', "/");
     (!s.is_empty()).then_some(s)
 }
@@ -203,8 +221,7 @@ fn open_manifest(paths: &RuntimePaths, session_id: &str, dir: &Path, turn_id: &s
         return Ok(m);
     }
     let roots = roots_for(paths, session_id);
-    let rules: BTreeMap<&str, Vec<(String, String)>> = roots.iter().map(|(n, d)| (n.as_str(), GitIgnore::load(d).sources())).filter(|(_, r)| !r.is_empty()).collect();
-    let ignore = if rules.is_empty() { None } else { Some(store_blob(dir, &serde_json::to_vec(&rules)?)?) };
+    let ignore = store_rules(dir, roots.iter().map(|(n, d)| (n.clone(), GitIgnore::load_with_repository(d))))?;
     Ok(Manifest {
         turn_id: turn_id.to_string(),
         at: super::utc_now_iso(),
@@ -214,27 +231,35 @@ fn open_manifest(paths: &RuntimePaths, session_id: &str, dir: &Path, turn_id: &s
     })
 }
 
+fn store_rules(dir: &Path, rules: impl Iterator<Item = (String, GitIgnore)>) -> io::Result<Option<String>> {
+    let files: BTreeMap<String, Vec<RuleFile>> = rules.map(|(root, g)| (root, g.into_files())).filter(|(_, f)| !f.is_empty()).collect();
+    if files.is_empty() { Ok(None) } else { store_blob(dir, &serde_json::to_vec(&files)?).map(Some) }
+}
+
+fn read_rules(dir: &Path, blob: &Option<String>) -> BTreeMap<String, GitIgnore> {
+    let files: BTreeMap<String, Vec<RuleFile>> =
+        blob.as_ref().and_then(|b| fs::read(dir.join("blobs").join(b)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    files.into_iter().map(|(root, f)| (root, GitIgnore::from_files(f))).collect()
+}
+
 /// The `.gitignore` rules a turn started with, per root.
 pub fn rules_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest) -> BTreeMap<String, GitIgnore> {
-    let rules: BTreeMap<String, Vec<(String, String)>> =
-        m.ignore.as_ref().and_then(|b| read_blob(paths, session_id, b).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    rules.into_iter().map(|(root, r)| (root, GitIgnore::from_sources(r))).collect()
+    cp_dir(paths, session_id).map(|dir| read_rules(&dir, &m.ignore)).unwrap_or_default()
+}
+
+/// Whether the turn's whole-tree pass left `root:path` out although it was
+/// there.
+fn left_out_by(dir: &Path, m: &Manifest) -> impl Fn(&str, &str) -> bool {
+    let rules = read_rules(dir, &m.tree_ignore);
+    let seen: HashSet<String> = m.tree_left_out.iter().cloned().collect();
+    move |root: &str, path: &str| rules.get(root).is_some_and(|g| g.is_ignored(path, false)) || seen.contains(&format!("{root}:{path}"))
 }
 
 /// Record a file's content before `turn_id` first changes it. `target` is
 /// the resolved path inside `root_dir`. No-op if already recorded.
 pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root: &str, root_dir: &Path, target: &Path) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
-    let Some(path) = rel_key(root_dir, target).or_else(|| {
-        // A file that does not exist yet: canonicalize its parent.
-        let parent = target.parent()?;
-        let name = target.file_name()?;
-        rel_key(root_dir, parent).map(|p| format!("{p}/{}", name.to_string_lossy())).or_else(|| {
-            (canon(parent) == root_dir).then(|| name.to_string_lossy().into_owned())
-        })
-    }) else {
-        return Ok(());
-    };
+    let Some(path) = rel_key(root_dir, target) else { return Ok(()) };
     let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
     // Linked elsewhere in the middle of the turn: not this manifest's folder.
     if root == "linked" && m.linked.as_deref().is_some_and(|l| Path::new(l) != root_dir) {
@@ -257,7 +282,7 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
     save_manifest(&dir, &m)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, ignored: &dyn Fn(&str) -> bool) {
+fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, too_big: &mut Vec<PathBuf>, ignored: &dyn Fn(&str) -> bool) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -269,28 +294,31 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, ignored: &dyn Fn(&str) 
         }
         if ft.is_dir() {
             if !SKIP_DIRS.contains(&name.as_str()) {
-                walk(root, &p, out, ignored);
+                walk(root, &p, out, too_big, ignored);
             }
-        } else if ft.is_file() && e.metadata().map(|m| m.len() <= TREE_MAX_FILE_BYTES).unwrap_or(false) {
-            out.push(p);
+        } else if ft.is_file() {
+            if e.metadata().is_ok_and(|m| m.len() <= TREE_MAX_FILE_BYTES) { out.push(p) } else { too_big.push(p) }
         }
     }
 }
 
-/// Content of every tracked file of every root: `root:path` → blob.
-fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> io::Result<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
+/// Content of every tracked file of every root: `root:path` → blob, and the
+/// files that could not be saved.
+fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
+    let (mut map, mut left_out) = (BTreeMap::new(), Vec::new());
     for (name, root_dir) in roots {
-        let mut files = Vec::new();
-        walk(root_dir, root_dir, &mut files, &|rel| ignored(name, rel));
+        let (mut files, mut big) = (Vec::new(), Vec::new());
+        walk(root_dir, root_dir, &mut files, &mut big, &|rel| ignored(name, rel));
+        left_out.extend(big.iter().filter_map(|f| rel_key(root_dir, f)).map(|rel| format!("{name}:{rel}")));
         for f in files {
             let Some(rel) = rel_key(root_dir, &f) else { continue };
-            if let Ok(bytes) = fs::read(&f) {
-                map.insert(format!("{name}:{rel}"), store_blob(dir, &bytes)?);
+            match fs::read(&f) {
+                Ok(bytes) => drop(map.insert(format!("{name}:{rel}"), store_blob(dir, &bytes)?)),
+                Err(_) => left_out.push(format!("{name}:{rel}")),
             }
         }
     }
-    Ok(map)
+    Ok((map, left_out))
 }
 
 /// Before a subprocess tool: remember every tracked file once per turn.
@@ -306,7 +334,7 @@ pub fn snapshot_tree(
     if m.tree.is_some() {
         return Ok(());
     }
-    let mut tree = tree_state(&dir, roots, ignored)?;
+    let (mut tree, left_out) = tree_state(&dir, roots, ignored)?;
     // Files this turn already changed keep their recorded turn-start state.
     for e in &m.entries {
         let key = format!("{}:{}", e.root, e.path);
@@ -320,6 +348,11 @@ pub fn snapshot_tree(
         }
     }
     m.tree = Some(tree);
+    m.tree_left_out = left_out;
+    m.tree_ignore = match root_dir(roots, "linked") {
+        Some(d) => store_rules(&dir, std::iter::once(("linked".to_string(), GitIgnore::load(d))))?,
+        None => None,
+    };
     save_manifest(&dir, &m)
 }
 
@@ -335,8 +368,9 @@ fn is_blob(name: &str, bytes: &[u8]) -> bool {
 /// What the running turn's commands changed so far: `(root, path, blob
 /// before)` of every file that no longer matches the turn's `tree`. Only
 /// reads, unlike `finish_turn`.
-pub fn changed_since_tree(m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, Option<String>)> {
-    let Some(tree) = &m.tree else { return Vec::new() };
+pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, Option<String>)> {
+    let (Some(tree), Ok(dir)) = (&m.tree, cp_dir(paths, session_id)) else { return Vec::new() };
+    let was_there = left_out_by(&dir, m);
     let mut out = Vec::new();
     for (key, blob) in tree {
         let (root, path) = key.split_once(':').unwrap_or(("files", key));
@@ -346,9 +380,9 @@ pub fn changed_since_tree(m: &Manifest, roots: &[(String, PathBuf)], ignored: &d
     }
     for (name, dir) in roots {
         let mut files = Vec::new();
-        walk(dir, dir, &mut files, &|rel| ignored(name, rel));
+        walk(dir, dir, &mut files, &mut Vec::new(), &|rel| ignored(name, rel));
         for rel in files.iter().filter_map(|f| rel_key(dir, f)) {
-            if !tree.contains_key(&format!("{name}:{rel}")) {
+            if !tree.contains_key(&format!("{name}:{rel}")) && !was_there(name, &rel) {
                 out.push((name.clone(), rel, None));
             }
         }
@@ -400,18 +434,20 @@ pub fn finish_turn(
         return Ok(Vec::new());
     };
     if let Some(before) = m.tree.take() {
-        let now = tree_state(&dir, roots, ignored)?;
+        let (now, _) = tree_state(&dir, roots, ignored)?;
+        let was_there = left_out_by(&dir, &m);
         let keys: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
         for key in keys {
             let (root, path) = key.split_once(':').unwrap_or(("files", key));
             if m.entries.iter().any(|e| e.root == root && e.path == path) {
                 continue;
             }
-            if before.get(key) != now.get(key) {
+            if before.get(key) != now.get(key) && (before.contains_key(key) || !was_there(root, path)) {
                 m.entries.push(Entry { root: root.into(), path: path.into(), before: before.get(key).cloned(), after: None, undone: false });
             }
         }
     }
+    (m.tree_ignore, m.tree_left_out) = (None, Vec::new());
     for e in &mut m.entries {
         e.after = match root_dir(roots, &e.root).map(|d| d.join(&e.path)) {
             Some(p) => match fs::read(&p) {
@@ -580,7 +616,7 @@ pub fn gc_blobs(paths: &RuntimePaths, session_id: &str) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
     let live: HashSet<String> = list(paths, session_id)
         .iter()
-        .flat_map(|m| m.entries.iter().flat_map(|e| [e.before.clone(), e.after.clone()]).chain([m.ignore.clone()]))
+        .flat_map(|m| m.entries.iter().flat_map(|e| [e.before.clone(), e.after.clone()]).chain([m.ignore.clone(), m.tree_ignore.clone()]))
         .flatten()
         .collect();
     if let Ok(rd) = fs::read_dir(dir.join("blobs")) {

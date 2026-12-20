@@ -345,10 +345,23 @@ pub fn load_skill_tool(paths: &RuntimePaths, session_id: &str, args: &Value) -> 
     }
 }
 
+fn loaded_note(name: &str) -> String {
+    format!("[Skill {name} is loaded above in this chat.]")
+}
+
+/// What goes after the message of a user who typed `/name`, once its block
+/// is in `inline`. After, not before: small models act on what they read
+/// last, and took the skill for background (live runs, Phase 8.4).
+pub fn mention_reminder(mentions: &[String], inline: &str) -> Option<String> {
+    let given = |name: &&str| inline.contains(&format!("<skill name=\"{name}\"")) || inline.contains(&loaded_note(name));
+    let name = mentions.iter().filter_map(|m| m.strip_prefix("skill:")).rfind(given)?;
+    Some(super::defaults::text("prompts/skill-mention.md").trim().replace("{name}", name))
+}
+
 /// The body to inline for a `skill:<name>` mention (`/name` in the composer).
 pub fn mention_block(paths: &RuntimePaths, session_id: &str, name: &str) -> Result<String, String> {
     load_skill_tool(paths, session_id, &serde_json::json!({ "name": name }))
-        .map(|text| if text.starts_with("Already loaded") { format!("[Skill {name} is loaded above in this chat.]") } else { text })
+        .map(|text| if text.starts_with("Already loaded") { loaded_note(name) } else { text })
 }
 
 /// Skills a chat loaded in `records` (for the compaction summary).

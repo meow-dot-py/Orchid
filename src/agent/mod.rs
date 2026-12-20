@@ -24,6 +24,8 @@ use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
+pub(crate) use subagent::target_of as delegate_target;
+
 /// Whether a `delegate` call asks for the diff of the changes (05 §13).
 pub(crate) fn sends_changes(args: &Value) -> bool {
     matches!(changes::Scope::from_args(args), Ok(Some(_)))

@@ -2474,7 +2474,8 @@ async fn test_skills_in_a_turn() {
     let t = h.send(&sid2, "review this", json!(["skill:advisor"])).await;
     h.finished(&t).await;
     let user = streamed(&h).last().unwrap()["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap().to_string();
-    assert!(user.contains("STEP-ONE") && user.contains("review this"), "{user}");
+    let at = |s: &str| user.find(s).unwrap_or_else(|| panic!("{s}: {user}"));
+    assert!(at("STEP-ONE") < at("review this") && at("review this") < at("The user typed /advisor"), "{user}");
 
     // Sub-agents: no skills without the group, the catalog with it.
     h.mock.script.lock().unwrap().extend([
@@ -3634,4 +3635,133 @@ async fn test_shipped_skill_edit_restore_and_permission() {
     h.finished(&t).await;
     let note = h.wait("notice", |e| e["type"] == "turn.notice" && e["turn_id"] == t.as_str()).await;
     assert!(note["data"]["message"].as_str().unwrap().contains("needs the permission \"agents\""), "{note}");
+}
+
+/// The linked folder can't change under a running turn; everything else of
+/// the workspace can.
+#[tokio::test]
+async fn test_linked_folder_stays_while_a_turn_runs() {
+    let h = H::new().await;
+    let (one, two) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let sid = linked_chat(&h, one.path(), "ask").await;
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "x" }) }, Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    let card = h.approval(&t).await;
+    let patch = |ws: Value| h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "workspace": ws })).send();
+    for folder in [json!(two.path().to_string_lossy()), Value::Null] {
+        let r = patch(json!({ "linked_folder": folder })).await.unwrap();
+        assert_eq!(r.status(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "turn_active");
+    }
+    let linked = h.get(&format!("/sessions/{sid}")).await["session"]["workspace"]["linked_folder"].clone();
+    assert!(patch(json!({ "linked_folder": linked, "access": "read" })).await.unwrap().status().is_success());
+    h.post(&format!("/turns/{t}/approvals/{}", card["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+    h.finished(&t).await;
+    assert!(patch(json!({ "linked_folder": two.path().to_string_lossy() })).await.unwrap().status().is_success());
+}
+
+/// Rules git would follow are followed: a file that starts with a BOM, a
+/// folder spelled in another case, and the repository above a linked
+/// subfolder. An empty new file is named.
+#[tokio::test]
+async fn test_changes_hide_what_git_would_ignore() {
+    let h = H::new().await;
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("repo/app");
+    std::fs::create_dir_all(project.join("web")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("repo/.git/info")).unwrap();
+    std::fs::write(tmp.path().join("repo/.gitignore"), "app/keys.txt\n*.pem\n").unwrap();
+    std::fs::write(tmp.path().join("repo/.git/info/exclude"), "private/\n").unwrap();
+    std::fs::write(project.join(".gitignore"), "\u{feff}.env\n").unwrap();
+    std::fs::write(project.join("web/.gitignore"), "local.txt\n").unwrap();
+    let sid = linked_chat(&h, &project, "auto").await;
+    let nested = if cfg!(windows) { "@/Web/local.txt" } else { "@/web/local.txt" };
+    h.mock.script.lock().unwrap().extend([".env", "keys.txt", "web/a.pem", "private/x.txt"].map(|f| write(Box::leak(format!("@/{f}").into_boxed_str()), "SECRET\n")));
+    h.mock.script.lock().unwrap().extend([write(nested, "SECRET\n"), write("@/pkg/__init__.py", ""), write("@/ok.py", "fine = 1\n"), review("turn"), Script::Text("ok")]);
+    let t = h.send(&sid, "write", json!([])).await;
+    let fin = h.finished(&t).await;
+    let sent = sub_tasks(&h).pop().unwrap_or_else(|| panic!("{fin}"));
+    assert!(sent.contains("+fine = 1") && !sent.contains("SECRET"), "{sent}");
+    for f in ["@/.env", "@/keys.txt", "@/web/a.pem", "@/private/x.txt", "@/web/local.txt"] {
+        assert!(sent.contains(&format!("- {f} (new, ignored by .gitignore)")), "{f}: {sent}");
+    }
+    assert!(sent.contains("- @/pkg/__init__.py (new, empty file)"), "{sent}");
+}
+
+/// A file that was there but left out of the turn's snapshot is never taken
+/// for a new one: Undo must not delete it.
+#[tokio::test]
+async fn test_undo_keeps_a_file_the_turn_un_ignored() {
+    let h = H::new().await;
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    std::fs::write(p.join(".gitignore"), "secret.txt\n").unwrap();
+    std::fs::write(p.join("secret.txt"), "MY-TEXT\n").unwrap();
+    std::fs::write(p.join("big.log"), vec![b'x'; 21 * 1024 * 1024]).unwrap();
+    let sid = linked_chat(&h, p, "auto").await;
+    h.mock.script.lock().unwrap().extend([
+        shell("Set-Content made.txt new; Set-Content big.log small", "echo new > made.txt; echo small > big.log"),
+        write("@/.gitignore", "# none\n"),
+        review("turn"),
+        Script::Text("ok"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    let fin = h.finished(&t).await;
+    let changed: Vec<&str> = fin["data"]["changes"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(changed, [".gitignore", "made.txt"], "{fin}");
+    let sent = sub_tasks(&h).pop().unwrap();
+    assert!(sent.contains("@/made.txt") && !sent.contains("- @/secret.txt") && !sent.contains("MY-TEXT") && !sent.contains("big.log"), "{sent}");
+    assert_eq!(h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await.status(), 200);
+    assert!(p.join("secret.txt").exists() && p.join("big.log").exists() && !p.join("made.txt").exists());
+}
+
+/// The first delegation to a cloud provider asks however the model spells
+/// the id, and the card says where it goes; a sub-agent's edit starts the
+/// repeated-call count again; a fork says what it can't show.
+#[tokio::test]
+async fn test_delegate_card_names_the_real_destination() {
+    let h = H::new().await;
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    reg.models.push(ModelProfile { id: "far".into(), label: "Far".into(), provider: "faraway".into(), remote_model: Some("far".into()), ..ModelProfile::default() });
+    save_models(&h.paths, reg).unwrap();
+    std::fs::write(
+        h.paths.profile_dir().join("providers.json"),
+        json!({ "providers": [{ "id": "faraway", "label": "Far away", "base_url": "http://127.0.0.1:9/v1", "kind": "openai", "on_this_pc": false }] }).to_string(),
+    )
+    .unwrap();
+    let key = h.c.put(h.url("/providers/faraway/key")).json(&json!({ "key": "k" })).send().await.unwrap();
+    assert!(key.status().is_success(), "{}", key.text().await.unwrap());
+    let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "shell": "auto", "agents": "auto" } })).await;
+    for id in ["far ", "far</parameter>"] {
+        h.mock.script.lock().unwrap().extend([write("a.txt", id), Script::ToolCall { name: "delegate", args: json!({ "model_id": id, "task": "x", "changes": "turn" }) }, Script::Text("ok")]);
+        let t = h.send(&sid, "review", json!([])).await;
+        let card = h.approval(&t).await;
+        let note = card["data"]["preview"]["note"].as_str().unwrap().to_string();
+        assert!(note.contains("cloud provider 'faraway'") && note.contains("removed lines included"), "{note}");
+        h.post(&format!("/turns/{t}/approvals/{}", card["data"]["approval_id"].as_str().unwrap()), json!({ "approved": false })).await;
+        let fin = h.finished(&t).await;
+        assert_eq!(last_calls(&fin)[1]["status"], "declined", "{fin}");
+    }
+
+    {
+        let mut q = h.mock.script.lock().unwrap();
+        for _ in 0..3 {
+            q.push_back(shell("echo test", "echo test"));
+        }
+        q.push_back(Script::ToolCall { name: "delegate", args: json!({ "model_id": "m", "task": "WRITE please", "tools": ["files_write"] }) });
+        q.push_back(shell("echo test", "echo test"));
+        q.push_back(Script::Text("ok"));
+    }
+    let t = h.send(&sid, "go", json!([])).await;
+    let fin = h.finished(&t).await;
+    assert!(last_calls(&fin).iter().all(|c| c["status"] == "done"), "{fin}");
+
+    let last = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().last().unwrap()["id"].clone();
+    let fork: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": last })).await.json().await.unwrap();
+    let fid = fork["session"]["id"].as_str().unwrap().to_string();
+    h.mock.script.lock().unwrap().extend([write("b.txt", "b\n"), review("chat"), Script::Text("ok")]);
+    let t = h.send(&fid, "review", json!([])).await;
+    h.finished(&t).await;
+    let sent = sub_tasks(&h).pop().unwrap();
+    assert!(sent.contains("files/b.txt") && sent.contains("before this chat was forked"), "{sent}");
 }

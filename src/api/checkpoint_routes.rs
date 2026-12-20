@@ -34,7 +34,8 @@ pub(crate) async fn list_checkpoints_ep(State(state): State<AppState>, AxumPath(
             // `folder`: where its linked files are, when the chat is linked
             // elsewhere now.
             let folder = m.entries.iter().find_map(|e| m.elsewhere(e, &roots));
-            json!({ "turn_id": m.turn_id, "at": m.at, "folder": folder, "files": m.entries.iter().map(entry_json).collect::<Vec<_>>() })
+            let there = folder.map(|f| std::path::Path::new(f).is_dir());
+            json!({ "turn_id": m.turn_id, "at": m.at, "folder": folder, "folder_exists": there, "files": m.entries.iter().map(entry_json).collect::<Vec<_>>() })
         })
         .collect();
     Json(json!({ "turns": turns }))

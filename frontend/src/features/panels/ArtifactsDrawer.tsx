@@ -378,6 +378,7 @@ export function ArtifactsDrawer({
                 session={session}
                 rulesFile={session.rules_file ?? null}
                 refreshKey={refreshKey}
+                busy={busy}
                 onSessionUpdated={onSessionUpdated}
                 onToast={onToast}
               />

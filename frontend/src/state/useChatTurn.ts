@@ -312,6 +312,8 @@ export function useChatTurn({
     try {
       const res = await api.truncateSession(activeSession.id, keepCount);
       setActiveSession(res.session);
+      const left = leftNote(res.left_files);
+      if (left) showToast(left);
       await handleSend(text, mentionsToSend);
     } catch (e) {
       showToast(String(e));

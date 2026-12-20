@@ -692,14 +692,21 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 
 /// Snapshot what a tool may change before it runs (spec 05 §7). Returns
 /// whether a checkpoint covers this call.
-fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
-    let roots = checkpoints::roots_for(ctx.paths, ctx.session_id);
+/// Off the async threads: it can walk and read the whole linked folder.
+async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
+    let (paths, session_id, turn_id) = (ctx.paths.clone(), ctx.session_id.to_string(), ctx.turn_id.clone());
+    let (name, args) = (name.to_string(), args.clone());
+    tokio::task::spawn_blocking(move || checkpoint_call(&paths, &session_id, &turn_id, &name, &args)).await.unwrap_or(false)
+}
+
+fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: &str, args: &Value) -> bool {
+    let roots = checkpoints::roots_for(paths, session_id);
     // Every path the tool may change is snapshotted first (05 §7).
     let snap = |rel: &str| -> bool {
-        let Ok(meta) = get_meta(ctx.paths, ctx.session_id) else { return false };
-        let Ok(w) = workspace::resolve(ctx.paths, &meta, rel, false) else { return false };
+        let Ok(meta) = get_meta(paths, session_id) else { return false };
+        let Ok(w) = workspace::resolve(paths, &meta, rel, false) else { return false };
         let Some((root, dir)) = roots.iter().find(|(n, _)| n == w.root) else { return false };
-        checkpoints::snapshot_file(ctx.paths, ctx.session_id, &ctx.turn_id, root, dir, &w.abs).is_ok()
+        checkpoints::snapshot_file(paths, session_id, turn_id, root, dir, &w.abs).is_ok()
     };
     let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match name {
@@ -710,8 +717,8 @@ fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
         }
         "copy_file" => snap(&arg("to")),
         "run_python" | "run_command" => {
-            let roots = checkpoints::turn_roots(ctx.paths, ctx.session_id, &ctx.turn_id);
-            checkpoints::snapshot_tree(ctx.paths, ctx.session_id, &ctx.turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok()
+            let roots = checkpoints::turn_roots(paths, session_id, turn_id);
+            checkpoints::snapshot_tree(paths, session_id, turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok()
         }
         _ => false,
     }
@@ -1038,12 +1045,17 @@ async fn authorize_delegate(
         rec.output = why;
         Err(Box::new(finish_tool(ctx, round_idx, rec).await))
     };
-    let checked = check_tool(ctx, tc, round_idx).await?;
+    let mut checked = check_tool(ctx, tc, round_idx).await?;
     let changes = match subagent::prepare(ctx, model, ep, &checked.rec.args, stop).await {
         Ok(c) => c,
         Err(e) => return refused(checked.rec, e).await,
     };
-    let force_ask = subagent::needs_cloud_confirmation(ctx, tc);
+    // Read again: building the diff can take a while.
+    checked.level = group_level(ctx, checked.def.group);
+    if checked.level == PermissionLevel::Off {
+        return refused(checked.rec, "Permission revoked.".into()).await;
+    }
+    let force_ask = subagent::needs_cloud_confirmation(ctx, &checked.rec.args);
     let preview = changes.as_ref().map(|c| json!({ "changes": c.preview() }));
     match approve_tool(ctx, checked, round_idx, stop, force_ask, preview).await {
         Authorized::Finished(rec) => Err(Box::new(rec)),
@@ -1107,7 +1119,7 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
     let result = if stop.is_cancelled() || group_level(ctx, def.group) == PermissionLevel::Off {
         json!({ "error": true, "output": "Permission revoked." })
     } else {
-        if checkpoint_before(ctx, &name, &args) {
+        if checkpoint_before(ctx, &name, &args).await {
             rec.checkpoint = Some(ctx.turn_id.clone());
         }
         dispatch_tool(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl).await

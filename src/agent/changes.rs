@@ -145,9 +145,9 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
     let in_scope = |m: &Manifest| scope == Scope::Chat || m.turn_id == turn_id || answered.as_ref().is_none_or(|a| m.turn_id > *a);
 
     let mut base: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
-    let mut rules: Vec<(String, GitIgnore)> = roots.iter().map(|(n, d)| (n.clone(), GitIgnore::load(d))).collect();
+    let mut rules: Vec<(String, GitIgnore)> = roots.iter().map(|(n, d)| (n.clone(), GitIgnore::load_with_repository(d))).collect();
     let mut elsewhere: BTreeSet<String> = BTreeSet::new();
-    let (mut cut_short, mut commands) = (false, false);
+    let (mut cut_short, mut commands, mut folder_unknown) = (false, false, false);
     for m in checkpoints::list_all(paths, session_id).into_iter().filter(|m| in_scope(m)) {
         let live = m.turn_id == turn_id;
         if m.tree.is_some() && !live {
@@ -157,6 +157,11 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
         let here = |root: &str| root != "linked" || m.linked.as_deref().is_none_or(|l| roots.iter().any(|(n, d)| n == "linked" && d.as_path() == Path::new(l)));
         rules.extend(checkpoints::rules_at_start(paths, session_id, &m).into_iter().filter(|(root, _)| here(root)));
         for e in m.entries.iter().filter(|e| !e.undone) {
+            // From before Phase 8.4: it may be another folder's file.
+            if e.root == "linked" && m.linked.is_none() {
+                folder_unknown = true;
+                continue;
+            }
             if here(&e.root) {
                 base.entry((e.root.clone(), e.path.clone())).or_insert_with(|| e.before.clone());
             } else if let Some(name) = m.linked.as_deref().and_then(|l| Path::new(l).file_name()) {
@@ -165,7 +170,7 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
         }
         if live && m.tree.is_some() {
             commands = true;
-            for (root, path, before) in checkpoints::changed_since_tree(&m, &roots, &checkpoints::ignored_in(&roots)) {
+            for (root, path, before) in checkpoints::changed_since_tree(paths, session_id, &m, &roots, &checkpoints::ignored_in(&roots)) {
                 if here(&root) {
                     base.entry((root, path)).or_insert(before);
                 }
@@ -214,6 +219,9 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
     if cut_short {
         missing.push("changes of an answer that a crash cut short".into());
     }
+    if folder_unknown {
+        missing.push("changes in the linked folder from before Orchid noted which folder it was".into());
+    }
     if scope == Scope::Chat {
         if checkpoints::was_pruned(paths, session_id) {
             missing.push("changes of the oldest answers, whose undo data was already removed".into());
@@ -248,11 +256,16 @@ pub(super) fn build(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope
         if file.left_out.is_none() {
             match diff(&file.path, &f.before, &f.now, until.saturating_duration_since(Instant::now()).min(limits.per_file)) {
                 Ok((text, lines)) => {
+                    if text.is_empty() {
+                        file.left_out = Some("empty file");
+                        files.push(file);
+                        continue;
+                    }
                     file.lines = Some(lines);
-                    // One that can't fit isn't kept in memory meanwhile.
                     if text.len() <= limits.max_bytes {
                         diffs.push((i, text));
                     } else {
+                        // Not kept in memory meanwhile: it can't fit.
                         file.left_out = Some(TOO_BIG);
                     }
                 }

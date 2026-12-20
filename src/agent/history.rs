@@ -153,12 +153,14 @@ pub(crate) fn history_to_wire(
                 let (inline, images, _notices) =
                     resolve_mentions(paths, &session.id, &u.mentions, vision);
                 let mut text = Vec::new();
+                let reminder = crate::profile::skills::mention_reminder(&u.mentions, &inline);
                 if !inline.is_empty() {
                     text.push(inline);
                 }
                 if !u.text.trim().is_empty() {
                     text.push(u.text.trim().to_string());
                 }
+                text.extend(reminder);
                 let body = if text.is_empty() {
                     "(referenced files)".to_string()
                 } else {

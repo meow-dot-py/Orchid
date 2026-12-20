@@ -550,6 +550,7 @@ export interface CheckpointTurn {
   at: string;
   /** Where its linked files are, when the chat is linked elsewhere now. */
   folder?: string | null;
+  folder_exists?: boolean | null;
   files: ChangedFile[];
 }
 

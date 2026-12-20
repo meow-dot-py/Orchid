@@ -85,12 +85,15 @@ export function LinkedFolder({
   session,
   rulesFile,
   refreshKey,
+  busy,
   onSessionUpdated,
   onToast,
 }: {
   session: SessionDetail;
   rulesFile: string | null;
   refreshKey: number;
+  /** A turn runs here: its folder can't change under it. */
+  busy: boolean;
   onSessionUpdated: (s: SessionDetail) => void;
   onToast: (m: string) => void;
 }) {
@@ -143,7 +146,9 @@ export function LinkedFolder({
       <button
         type="button"
         onClick={link}
-        className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-dashed border-obsidian-border text-[11px] text-obsidian-muted hover:text-obsidian-text hover:border-orchid-blue/50 transition"
+        disabled={busy}
+        title={busy ? 'Wait for the answer to finish' : undefined}
+        className="disabled:opacity-40 disabled:pointer-events-none w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-dashed border-obsidian-border text-[11px] text-obsidian-muted hover:text-obsidian-text hover:border-orchid-blue/50 transition"
       >
         <Link2 className="w-3.5 h-3.5" /> Link a folder (e.g. a project)
       </button>
@@ -157,7 +162,13 @@ export function LinkedFolder({
         <span className="flex-1 font-mono text-[10.5px] text-obsidian-text truncate" title={linked}>
           @/ = {linked}
         </span>
-        <button type="button" title="Unlink" onClick={() => setWorkspace({ linked_folder: null })} className="text-obsidian-muted hover:text-orchid-crimson">
+        <button
+          type="button"
+          title={busy ? 'Unlink: wait for the answer to finish' : 'Unlink'}
+          disabled={busy}
+          onClick={() => setWorkspace({ linked_folder: null })}
+          className="text-obsidian-muted hover:text-orchid-crimson disabled:opacity-40"
+        >
           <Unlink className="w-3 h-3" />
         </button>
       </div>

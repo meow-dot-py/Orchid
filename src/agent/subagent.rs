@@ -68,12 +68,10 @@ pub(super) struct Plan {
     pub(super) changes: Option<Changes>,
 }
 
-fn target_of(tc_or_args: &Value) -> String {
-    let args = match tc_or_args.pointer("/function/arguments").and_then(|v| v.as_str()) {
-        Some(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
-        None => tc_or_args.clone(),
-    };
-    args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").to_string()
+/// The model a `delegate` call names, read the same way wherever it matters:
+/// the card, the cloud confirmation and the run.
+pub(crate) fn target_of(args: &Value) -> &str {
+    args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").trim()
 }
 
 fn confirmed_providers(ctx: &TurnCtx<'_>) -> Vec<String> {
@@ -86,12 +84,12 @@ fn confirmed_providers(ctx: &TurnCtx<'_>) -> Vec<String> {
 
 /// A delegation to a cloud provider other than the session's own, not yet
 /// confirmed in this session, asks once even when `agents` is `auto`.
-pub(super) fn needs_cloud_confirmation(ctx: &TurnCtx<'_>, tc: &Value) -> bool {
+pub(super) fn needs_cloud_confirmation(ctx: &TurnCtx<'_>, args: &Value) -> bool {
     // Settings → General can turn the confirmation off (decision 0027).
     if !crate::profile::config::load_config(ctx.paths).map(|c| c.confirm_cloud).unwrap_or(true) {
         return false;
     }
-    let Ok(Some(target)) = get_model_by_id(ctx.paths, &target_of(tc)) else { return false };
+    let Ok(Some(target)) = get_model_by_id(ctx.paths, target_of(args)) else { return false };
     if !leaves_pc(ctx.paths, &target) {
         return false;
     }
@@ -197,7 +195,7 @@ pub(super) fn list_models_output(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep
 
 /// Validate a `delegate` call against the engine rule and permissions.
 pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, args: &Value) -> Result<Plan, String> {
-    let model_id = args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model_id = target_of(args);
     let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if task.is_empty() {
         return Err("Error [invalid_arg]: delegate needs a task: say what to do and what to return. Hint: provide a clear, self-contained task string.".into());

@@ -420,7 +420,7 @@ pub fn build_approval_preview(
             v
         }
         "delegate" => {
-            let model_id = args.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+            let model_id = crate::agent::delegate_target(args);
             let provider = crate::profile::config::get_model_by_id(paths, model_id).ok().flatten().map(|m| m.provider).unwrap_or_default();
             let note = if provider.is_empty() || provider == crate::inference::providers::LOCAL {
                 "Runs on the local engine.".to_string()

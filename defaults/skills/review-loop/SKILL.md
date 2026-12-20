@@ -10,6 +10,15 @@ metadata:
 
 You build. A second model, which has not seen this conversation, reviews what changed. You check each finding yourself and fix what is right.
 
+**Working code is not the end.** You are done only after a reviewer has answered, or after your report says in its first line that the work is not reviewed.
+
+Before anything else, call `update_tasks` with these items, and keep it up to date as you go:
+
+1. Build it and check that it works
+2. Get the review from another model
+3. Judge the findings and fix what is right
+4. Report
+
 ## 1. Build
 
 Do what was asked and check that it works (run the tests or the program). If it is already built, go to step 2.
@@ -37,7 +46,9 @@ Call `delegate` once, with:
   - What you ran to check the work, and its output.
   - This text: "Find what is wrong, missing or risky in these changes. Open the files with your tools instead of trusting this message, and also open the files that use what changed: look for what breaks there. For each finding give its severity (blocker, important or minor), the file and line, a concrete case where it goes wrong, and the smallest fix. Then say what you checked and found right. Your first line must be OK or FIX."
 
-**If the reviewer fails** (an error, a timeout, no answer, no quota), try another model. Use at most 3 models over the whole loop.
+**If the reviewer fails** (a timeout, no answer, no quota, a model error), try another model. Use at most 3 models over the whole loop.
+
+**If the call itself is refused** (`no_changes`, `invalid_arg`, `not_found`), the model isn't the problem: do what the hint says and call again.
 
 **If the user declines the card,** stop asking for reviews. That is their answer, not a failure. Go to step 6.
 
@@ -52,12 +63,12 @@ Check it against the code. The reviewer can be wrong, and its answer is an opini
 
 ## 5. Review again, once
 
-Only if you fixed a blocker or an important finding: repeat step 3, adding to `task` the earlier findings and what you did about each. Never more than 2 reviews.
+If you fixed a blocker or an important finding, nobody has seen those fixes yet: repeat step 3, adding to `task` the earlier findings and what you did about each. Otherwise skip this step. Never more than 2 reviews.
 
 ## 6. Report
 
 - If no review finished, the first line says that the work is **not reviewed**, and why.
-- What you built, and which model reviewed it.
+- What you built, and which model reviewed it. If fixes came after the last review, say that those were not reviewed.
 - Each finding: fixed, declined (with the reason), or left for the user. Declined blockers and important ones come first.
 
 If you are running out of room or rounds before the review, stop and report the work as not reviewed. The user can type `/review-loop` again to have what is there reviewed.

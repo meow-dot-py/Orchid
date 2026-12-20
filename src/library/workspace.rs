@@ -7,6 +7,7 @@ use super::sandbox::files_dir_for;
 use super::SessionMeta;
 use crate::platform::paths::{strip_verbatim, RuntimePaths};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -126,10 +127,19 @@ struct Rule {
 /// trailing `/` (folders only) and a leading or inner `/` (anchored).
 #[derive(Default)]
 pub struct GitIgnore {
-    /// (folder relative to the root, its rules)
-    sets: Vec<(String, Vec<Rule>)>,
-    /// The same, as read: (folder, text of its `.gitignore`).
-    sources: Vec<(String, String)>,
+    sets: Vec<(RuleFile, Vec<Rule>)>,
+}
+
+/// One `.gitignore`, as read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleFile {
+    /// Where the root is inside this file's folder, when the file is above
+    /// the root: the repository a linked subfolder belongs to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    above: String,
+    /// The file's folder inside the root.
+    folder: String,
+    text: String,
 }
 
 /// Glob (`*`, `**`, `?`, `[...]`) to a regex body, matched on `/` paths.
@@ -179,7 +189,8 @@ pub fn glob_to_regex(glob: &str) -> String {
 
 fn parse_rules(text: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
-    for line in text.lines() {
+    // Some editors start the file with a BOM; git skips it.
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -205,6 +216,13 @@ fn parse_rules(text: &str) -> Vec<Rule> {
     rules
 }
 
+/// `rel` inside `folder`, whose name Windows takes in any case.
+fn below<'a>(rel: &'a str, folder: &str) -> Option<&'a str> {
+    let head = rel.get(..folder.len())?;
+    let same = if cfg!(windows) { head.to_lowercase() == folder.to_lowercase() } else { head == folder };
+    rel[folder.len()..].strip_prefix('/').filter(|_| same)
+}
+
 impl GitIgnore {
     /// Load every `.gitignore` under `root` (skipping folders the rules
     /// already exclude, and `.git`).
@@ -214,28 +232,49 @@ impl GitIgnore {
         gi
     }
 
-    /// The rule files, to keep and read back with `from_sources`.
-    pub fn sources(self) -> Vec<(String, String)> {
-        self.sources
-    }
-
-    pub fn from_sources(sources: Vec<(String, String)>) -> Self {
+    /// `load`, plus the rules that reach `root` from the repository it is
+    /// inside of: the `.gitignore` files above it and `.git/info/exclude`.
+    /// For deciding what must not leave this PC (05 §13).
+    pub fn load_with_repository(root: &Path) -> Self {
         let mut gi = GitIgnore::default();
-        for (rel, text) in sources {
-            gi.add(rel, text);
+        let top = root.ancestors().find(|d| d.join(".git").exists());
+        for dir in top.iter().flat_map(|top| root.ancestors().take_while(move |d| d.starts_with(top))).collect::<Vec<_>>().into_iter().rev() {
+            let above = root.strip_prefix(dir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            if Some(dir) == top {
+                if let Ok(text) = fs::read_to_string(dir.join(".git/info/exclude")) {
+                    gi.add(RuleFile { above: above.clone(), folder: String::new(), text });
+                }
+            }
+            if !above.is_empty() {
+                if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
+                    gi.add(RuleFile { above, folder: String::new(), text });
+                }
+            }
         }
+        gi.load_dir(root, "");
         gi
     }
 
-    fn add(&mut self, rel: String, text: String) {
-        self.sets.push((rel.clone(), parse_rules(&text)));
-        self.sources.push((rel, text));
+    /// The rule files, to keep and read back with `from_files`.
+    pub fn into_files(self) -> Vec<RuleFile> {
+        self.sets.into_iter().map(|(f, _)| f).collect()
+    }
+
+    pub fn from_files(files: Vec<RuleFile>) -> Self {
+        let mut gi = GitIgnore::default();
+        files.into_iter().for_each(|f| gi.add(f));
+        gi
+    }
+
+    fn add(&mut self, file: RuleFile) {
+        let rules = parse_rules(&file.text);
+        self.sets.push((file, rules));
     }
 
     fn load_dir(&mut self, root: &Path, rel: &str) {
         let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
         if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
-            self.add(rel.to_string(), text);
+            self.add(RuleFile { above: String::new(), folder: rel.to_string(), text });
         }
         let Ok(rd) = fs::read_dir(&dir) else { return };
         for e in rd.flatten() {
@@ -270,10 +309,14 @@ impl GitIgnore {
 
     fn matches(&self, rel: &str, is_dir: bool) -> bool {
         let mut ignored = false;
-        for (base, rules) in &self.sets {
-            let sub = if base.is_empty() {
+        for (file, rules) in &self.sets {
+            let full;
+            let sub = if !file.above.is_empty() {
+                full = format!("{}/{rel}", file.above);
+                full.as_str()
+            } else if file.folder.is_empty() {
                 rel
-            } else if let Some(s) = rel.strip_prefix(&format!("{base}/")) {
+            } else if let Some(s) = below(rel, &file.folder) {
                 s
             } else {
                 continue;
@@ -370,7 +413,7 @@ mod tests {
     use super::*;
 
     fn gi(text: &str) -> GitIgnore {
-        GitIgnore::from_sources(vec![(String::new(), text.to_string())])
+        GitIgnore::from_files(vec![RuleFile { above: String::new(), folder: String::new(), text: text.to_string() }])
     }
 
     #[test]
@@ -399,7 +442,7 @@ mod tests {
 
     #[test]
     fn nested_gitignore_is_relative_to_its_folder() {
-        let g = GitIgnore::from_sources(vec![("web".into(), "dist/\n/cache\n".into())]);
+        let g = GitIgnore::from_files(vec![RuleFile { above: String::new(), folder: "web".into(), text: "dist/\n/cache\n".into() }]);
         assert!(g.is_ignored("web/dist/app.js", false));
         assert!(g.is_ignored("web/cache", true));
         assert!(!g.is_ignored("dist/app.js", false));

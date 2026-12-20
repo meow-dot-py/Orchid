@@ -226,6 +226,13 @@ pub(crate) async fn patch_session_ep(
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
     let idle = !state.controller.session_busy(&id);
+    // Its checkpoints, Undo and tools belong to the folder the turn started in.
+    if let Some(folder) = body.pointer("/workspace/linked_folder").filter(|_| !idle) {
+        let now = get_meta(&state.paths, &id).map_err(not_found)?.workspace.linked_folder.unwrap_or_default();
+        if folder.as_str().unwrap_or_default() != now {
+            return Err(api_code(StatusCode::CONFLICT, "turn_active", "Wait for the answer to finish, or stop it, before changing the linked folder"));
+        }
+    }
     let meta = update_meta_with(&state.paths, &id, &body, idle).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => not_found(e),
         _ => api_err(StatusCode::BAD_REQUEST, e.to_string()),

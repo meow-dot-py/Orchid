@@ -672,11 +672,12 @@ pub fn run_edit_file_many(paths: &RuntimePaths, session_id: &str, rel_path: &str
     let (meta, w) = ws(paths, session_id, rel_path)?;
     check_writable(&meta, &w)?;
     let (updated, diff) = compute_edits_patch(paths, session_id, rel_path, edits)?;
+    let same = fs::read(&w.abs).is_ok_and(|now| now == updated.as_bytes());
     write_bytes(&w, updated.as_bytes())?;
     let what = if edits.len() > 1 { format!("{} edits", edits.len()) } else { "edit".to_string() };
     Ok(json!({
         "output": format!("Applied {what} to {}:\n{diff}", w.display()),
-        "artifacts_changed": true,
+        "artifacts_changed": !same,
     }))
 }
 

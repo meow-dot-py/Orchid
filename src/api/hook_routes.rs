@@ -37,7 +37,10 @@ pub(crate) struct HooksBody {
 
 /// Replace the list. This is the user's OK for every hook in it.
 pub(crate) async fn put_hooks_ep(State(state): State<AppState>, Json(body): Json<HooksBody>) -> ApiResult<Json<Value>> {
-    match hooks::save(&state.paths, body.was, body.now) {
+    // It looks up folders, which may be on a slow network drive.
+    let paths = state.paths.clone();
+    let saved = tokio::task::spawn_blocking(move || hooks::save(&paths, body.was, body.now)).await;
+    match saved.unwrap_or_else(|e| Err(SaveError::Io(e.to_string()))) {
         Ok(()) => Ok(list_hooks_ep(State(state)).await),
         Err(SaveError::Changed) => Err(api_code(StatusCode::CONFLICT, "list_changed", "The hooks changed since you opened this list. Look again, then save.")),
         Err(SaveError::Unsaved) => {

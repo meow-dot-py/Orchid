@@ -456,7 +456,7 @@ function HookForm({
           />
           <p className="text-[11px] text-obsidian-muted leading-relaxed">
             Commands run with your Windows account, without asking each time, and so does the code they start, including files the agent wrote. What they print is sent to the model. A program that fails before the last line doesn't count as a failure unless you check{' '}
-            <code>$LASTEXITCODE</code>. On Windows a file whose name has &amp;, ^ or % is not given to a command: that counts as a failure, because a .cmd program could run part of the name.
+            <code>$LASTEXITCODE</code>. On Windows a file whose name has &amp;, |, &lt;, &gt;, ^ or % is not given to a command: that counts as a failure, because a .cmd program could run part of the name.
           </p>
         </>
       )}

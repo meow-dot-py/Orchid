@@ -152,6 +152,19 @@ impl<'a> Subprocess<'a> {
     }
 }
 
+/// Ends a process and all it started when dropped, also when the run itself
+/// is dropped midway. Windows has the Job Object for that.
+#[cfg(unix)]
+struct ProcessGroup(u32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: it only sends a signal, to the group made for this process.
+        unsafe { libc::killpg(self.0 as i32, libc::SIGKILL) };
+    }
+}
+
 pub(crate) async fn exec_subprocess(
     paths: &RuntimePaths,
     run: Subprocess<'_>,
@@ -205,7 +218,7 @@ pub(crate) async fn exec_subprocess(
 
     let process = ctrl.register_process(session_id, job);
     #[cfg(unix)]
-    let group = child.id();
+    let group = child.id().map(ProcessGroup);
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // On its own: a program that never reads it must not hold this up.
         tokio::spawn(async move {
@@ -253,10 +266,7 @@ pub(crate) async fn exec_subprocess(
     // Ends whatever it left running, which could hold its pipes open.
     drop(process);
     #[cfg(unix)]
-    if let Some(id) = group {
-        // SAFETY: it only sends a signal, to the group made for this process.
-        unsafe { libc::killpg(id as i32, libc::SIGKILL) };
-    }
+    drop(group);
 
     let changed = snapshot().await != before;
 

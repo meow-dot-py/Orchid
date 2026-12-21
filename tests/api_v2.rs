@@ -4833,6 +4833,7 @@ async fn test_hooks_close_every_way_to_read() {
     let folder = h.get(&format!("/sessions/{sid}")).await["session"]["workspace"]["linked_folder"].clone();
     let closed = json!({ "tools": ["files_read"], "paths": ["@/secrets/**", "vault.txt"], "block": "Closed.", "folder": folder });
     set_hooks(&h, json!([hook("vault", "before_tool", closed)])).await;
+    assert_ne!(h.get("/hooks").await["hooks"][0]["folder"], folder, "saved as the real path");
     let mut ways = vec![
         call("read_file", json!({ "path": "@/secrets/k.txt" })),
         call("edit_file", json!({ "path": "@/secrets/k.txt", "old_text": "a\n", "new_text": "A\n" })),
@@ -4874,14 +4875,15 @@ async fn test_hooks_never_run_a_file_name() {
     let sid = chat_with(&h, "m", Some(dir.path())).await;
     let runs = |on: &str| json!([hook("fmt", on, json!({ "tools": ["files_write"], "timeout_s": 20, "command": ".\\fmt.cmd $env:ORCHID_HOOK_PATH" }))]);
     set_hooks(&h, runs("after_tool")).await;
-    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x&md,pwned&.js", "1"), write("@/plain.js", "1")], no()).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x&md,pwned&.js", "1"), write("@/plain.js", "1"), write("@/x|md,pwned", "1"), write("@/x>pwned", "1")], no()).await;
     let c = last_calls(&fin);
+    assert!(c[2..].iter().all(|c| c["hooks"][0]["state"] == "failed" && out_of(c).contains("could not start")), "{c:?}");
     assert!(c[0]["hooks"][0]["state"] == "failed" && out_of(&c[0]).contains("could not start"), "{}", c[0]);
     assert!(out_of(&c[1]).contains("formatted"), "{}", c[1]);
     // A guard that can't start says no.
     set_hooks(&h, runs("before_tool")).await;
-    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/y&md,pwned&.js", "1")], no()).await;
-    assert_eq!(last_calls(&fin)[0]["status"], "blocked");
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/y&md,pwned&.js", "1"), write("@/y|md,pwned", "1")], no()).await;
+    assert!(last_calls(&fin).iter().all(|c| c["status"] == "blocked"), "{fin}");
     assert!(!dir.path().join("pwned").exists() && !dir.path().join("y&md,pwned&.js").exists());
 }
 

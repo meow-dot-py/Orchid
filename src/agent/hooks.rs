@@ -62,14 +62,15 @@ struct Named {
 }
 
 /// Characters a `.cmd` or `.bat` acts on when PowerShell hands it a file's
-/// name: `x&calc.js` would start `calc`.
-const CMD_CHARS: &[char] = &['&', '^', '%'];
+/// name: `x&calc.js` would start `calc`. No file can be called `x|calc`, but
+/// a hook gets the name also when the call fails or hasn't run yet.
+const CMD_CHARS: &[char] = &['&', '|', '<', '>', '^', '%', '"'];
 
 impl Named {
     /// May a command get this file's name? Only the part inside the root
     /// counts: the user chose the rest.
     fn unsafe_name(&self) -> bool {
-        cfg!(windows) && self.names.last().is_some_and(|n| n.contains(CMD_CHARS))
+        cfg!(windows) && self.names.last().is_some_and(|n| n.contains(CMD_CHARS) || n.contains(char::is_control))
     }
 }
 
@@ -269,7 +270,7 @@ impl<'a> Moments<'a> {
         let result = match workspace_cwd(paths, ctx.session_id) {
             _ if self.stop.is_cancelled() => Ok((SubprocOutcome::Cancelled, String::new(), false)),
             _ if files.iter().any(Named::unsafe_name) => {
-                Err("a file name with &, ^ or % could run as a command. Use a name without them.".to_string())
+                Err("a file name with & | < > ^ or % could run as a command. Use a name without them.".to_string())
             }
             Err(e) => Err(e),
             Ok(cwd) => {

@@ -131,15 +131,7 @@ fn covers(tools: &[String], name: &str) -> bool {
 impl Hook {
     /// For a chat linked to `chat_folder`, and switched on.
     pub fn is_for(&self, on: Moment, chat_folder: &str) -> bool {
-        self.enabled && self.on == on && (folder_applies(&self.folder, chat_folder) || self.leads_to(chat_folder))
-    }
-
-    /// Its folder is another way to `chat_folder` (a link, a drive letter):
-    /// chats go by the real path.
-    fn leads_to(&self, chat_folder: &str) -> bool {
-        !self.folder.is_empty()
-            && !chat_folder.is_empty()
-            && fs::canonicalize(&self.folder).is_ok_and(|p| folder_applies(&strip_verbatim(&p).to_string_lossy(), chat_folder))
+        self.enabled && self.on == on && folder_applies(&self.folder, chat_folder)
     }
 
     pub fn covers(&self, tool: &str) -> bool {
@@ -178,6 +170,16 @@ impl Hook {
     pub fn closes(&self, tool: &str) -> bool {
         matches!(self.action, Action::Block(_)) && !self.paths.is_empty() && (self.covers("read_file") || self.covers(tool))
     }
+}
+
+/// Where `folder` leads, through a link or another drive letter: chats go by
+/// the real path. It can wait on a network drive, so it is looked up when a
+/// list is saved, not at each call.
+fn real_folder(folder: &str) -> Option<String> {
+    if matches!(folder.trim(), "" | "*") {
+        return None;
+    }
+    fs::canonicalize(folder.trim()).ok().map(|p| strip_verbatim(&p).to_string_lossy().into_owned())
 }
 
 fn pattern(raw: &str) -> Result<Pattern, String> {
@@ -415,7 +417,13 @@ pub fn in_force(paths: &RuntimePaths) -> InForce {
     let (mut hooks, mut problems) = (Vec::new(), Vec::new());
     for raw in &l.hooks {
         match check(raw) {
-            Ok(h) => hooks.push(h),
+            Ok(mut h) => {
+                // Not saved here yet, so its folder is still as written.
+                if !l.saved {
+                    h.folder = real_folder(&h.folder).unwrap_or(h.folder);
+                }
+                hooks.push(h);
+            }
             Err(p) => problems.push(p),
         }
     }
@@ -488,6 +496,12 @@ pub fn save(paths: &RuntimePaths, was: Vec<Value>, now: Vec<Value>) -> Result<()
     let known = |h: &Value| current.saved && was.iter().any(|w| same(std::slice::from_ref(w), std::slice::from_ref(h)));
     if let Some(p) = now.iter().filter(|h| !known(h)).find_map(|h| check(h).err()) {
         return Err(SaveError::Rule(p));
+    }
+    let changed: Vec<bool> = now.iter().map(|h| !known(h)).collect();
+    for (h, _) in now.iter_mut().zip(changed).filter(|(_, changed)| *changed) {
+        if let Some(real) = h["folder"].as_str().and_then(real_folder) {
+            h["folder"] = json!(real);
+        }
     }
     let mut seen = HashSet::new();
     for h in &mut now {

@@ -21,14 +21,17 @@ pub(super) struct Ask {
     pub(super) offers: Vec<&'static str>,
 }
 
+/// The chat can't be read, so nothing says which files are private.
+struct Blind;
+
 /// The checker of this chat, unless nothing leaves this PC or the guard is
 /// off.
-fn checker(ctx: &TurnCtx<'_>, providers: &[String]) -> Option<Checker> {
+fn checker(ctx: &TurnCtx<'_>, providers: &[String]) -> Result<Option<Checker>, Blind> {
     if providers.is_empty() || !load_config(ctx.paths).unwrap_or_default().guards.ask_on_private_files {
-        return None;
+        return Ok(None);
     }
-    let meta = get_meta(ctx.paths, ctx.session_id).ok()?;
-    Some(Checker::new(ctx.paths, &meta, &ctx.turn_id, providers))
+    let meta = get_meta(ctx.paths, ctx.session_id).map_err(|_| Blind)?;
+    Ok(Some(Checker::new(ctx.paths, &meta, &ctx.turn_id, providers)))
 }
 
 /// Which private files a call would send, and to whom. `args`: after their
@@ -36,16 +39,18 @@ fn checker(ctx: &TurnCtx<'_>, providers: &[String]) -> Option<Checker> {
 /// sub-agent also of the main one, which gets its answer.
 /// Stop ends the wait; the call is then cancelled, not run.
 pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, providers: &[String], stop: &CancellationToken) -> Option<Ask> {
-    let c = checker(ctx, providers)?;
+    // A check that broke asks: it can't say that nothing is private.
+    let unknown = || vec![PrivateFile { shown: "(Orchid could not check which files this reads)".into(), why: Why::Named, abs: None, is_dir: false, folder: None }];
+    let c = match checker(ctx, providers) {
+        Ok(c) => c?,
+        Err(Blind) => return Some(Ask { files: unknown(), providers: providers.to_vec(), offers: Vec::new() }),
+    };
     let (tool, args) = (name.to_string(), args.clone());
     // It reads rule files, and for a command looks for every word on disk.
     let looking = tokio::task::spawn_blocking(move || files_of(&c, &tool, &args));
     let files = tokio::select! {
         _ = stop.cancelled() => return None,
-        // A check that broke asks: it can't say that nothing is private.
-        found = looking => found.unwrap_or_else(|_| {
-            vec![PrivateFile { shown: "(Orchid could not check which files this reads)".into(), why: Why::Named, abs: None, is_dir: false, folder: None }]
-        }),
+        found = looking => found.unwrap_or_else(|_| unknown()),
     };
     if files.is_empty() {
         return None;
@@ -129,7 +134,7 @@ fn entries(path: &Path, folder: bool, providers: &[String]) -> Vec<Allowed> {
 /// A file the user mentions goes without asking, and is allowed from then on
 /// like **Allow in this chat**.
 pub(super) async fn allow_mentioned(ctx: &TurnCtx<'_>, mentions: &[String]) {
-    let Some(c) = checker(ctx, &ctx.model.sends_to) else { return };
+    let Ok(Some(c)) = checker(ctx, &ctx.model.sends_to) else { return };
     let mut more = Vec::new();
     for raw in mentions {
         let t = raw.trim().trim_start_matches('@').trim();
@@ -146,7 +151,7 @@ pub(super) async fn allow_mentioned(ctx: &TurnCtx<'_>, mentions: &[String]) {
 /// Files a search must not read: private ones for this model, and those a
 /// hook of the user's closes.
 pub(super) struct ClosedFiles {
-    private: Option<Checker>,
+    private: Result<Option<Checker>, Blind>,
     hooks: Vec<Hook>,
 }
 
@@ -160,13 +165,17 @@ const PRIVATE_LINE: &str = "Skipped {n} private {files}: {names}. Use read_file 
 
 impl crate::tools::files::Closed for ClosedFiles {
     fn in_root<'a>(&'a self, root: &'static str, dir: &Path) -> WhyClosed<'a> {
-        let private = self.private.as_ref().map(|c| c.for_root(root, dir));
+        let private = self.private.as_ref().map(|c| c.as_ref().map(|c| c.for_root(root, dir)));
         let prefix = if root == "linked" { "@" } else { root };
         Box::new(move |rel| {
             if let Some(h) = self.hooks.iter().find(|h| h.matches_file(&[format!("{prefix}/{rel}")])) {
                 return Some(format!("Skipped {{n}} {{files}} closed by the user's hook \"{}\": {{names}}.", h.name));
             }
-            private.as_ref().filter(|p| p.is_private(rel)).map(|_| PRIVATE_LINE.to_string())
+            let closed = match &private {
+                Ok(p) => p.as_ref().is_some_and(|p| p.is_private(rel)),
+                Err(Blind) => true,
+            };
+            closed.then(|| PRIVATE_LINE.to_string())
         })
     }
 }

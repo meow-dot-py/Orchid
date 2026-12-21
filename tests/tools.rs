@@ -528,3 +528,37 @@ async fn test_phase_7_12_run_command_typed_errors_and_fetch_arg_validation() {
     assert_eq!(bad_max["error"], true);
     assert!(bad_max["output"].as_str().unwrap().contains("Error [invalid_arg]:"), "{bad_max}");
 }
+
+/// `path` of list and search stays in the workspace, and a link inside it
+/// counts as the place it leads to.
+#[cfg(windows)]
+#[test]
+fn list_and_search_paths_follow_links_and_stay_inside() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (repo, outside) = (tmp.path().join("repo"), tmp.path().join("outside"));
+    for (f, text) in [(repo.join(".gitignore"), "docs/\n"), (repo.join("docs/a.txt"), "NEEDLE"), (repo.join("src/b.txt"), "NEEDLE"), (outside.join("c.txt"), "NEEDLE")] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+    for (link, to) in [("open", repo.join("docs")), ("code", repo.join("src")), ("out", outside.clone())] {
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(repo.join(link)).arg(to).output().unwrap().status.success());
+    }
+    let paths = RuntimePaths::for_test(&tmp.path().join("home"), false);
+    paths.ensure_dirs().unwrap();
+    let mut meta = orchid::library::create_session(&paths, NewSession { title: Some("t"), preset: "assistant", model_id: None, ctx: None }).unwrap();
+    meta.workspace.linked_folder = Some(repo.to_string_lossy().into_owned());
+    orchid::library::save_meta(&paths, &mut meta).unwrap();
+    let search = |path: &str| {
+        let o = orchid::tools::files::SearchOpts { root: Some("@"), path: Some(path), ..orchid::tools::files::SearchOpts::default() };
+        orchid::tools::files::run_search_files_opts(&paths, &meta.id, "NEEDLE", &o).map(|v| v["output"].as_str().unwrap().to_string())
+    };
+    let list = |path: &str| orchid::tools::files::run_list_files(&paths, &meta.id, Some("@"), None, Some(path), None).map(|v| v["output"].as_str().unwrap().to_string());
+    assert!(search("@/open").unwrap().starts_with("No matches"));
+    assert!(search("@/code").unwrap().contains("@/src/b.txt:1:"));
+    assert!(!list("@/open").unwrap().contains("a.txt (") && list("@/code").unwrap().contains("@/src/b.txt"));
+    let abs = outside.to_string_lossy().into_owned();
+    for path in ["@/out", abs.as_str(), "Z:/nowhere"] {
+        assert!(search(path).unwrap_err().contains("escapes"), "{path}");
+        assert!(list(path).unwrap_err().contains("escapes"), "{path}");
+    }
+}

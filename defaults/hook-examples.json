@@ -1,0 +1,17 @@
+{
+  "_comment": "Settings -> Hooks -> Start from an example (05 section 18). Nothing here runs until the user saves it.",
+  "windows": [
+    { "name": "Close a folder", "on": "before_tool", "tools": ["files_read", "files_write"], "paths": ["@/secrets/**"], "block": "That folder is off limits." },
+    { "name": "No force push", "on": "before_tool", "tools": ["run_command"], "command": "$call = [Console]::In.ReadToEnd() | ConvertFrom-Json; if ($call.tool.args.command -match 'push.*\\s(--force|-f)\\b') { 'Force pushes are off limits.'; exit 1 }" },
+    { "name": "Format Rust files", "on": "after_tool", "tools": ["write_file", "edit_file"], "paths": ["*.rs"], "command": "rustfmt --edition 2021 $env:ORCHID_HOOK_PATH", "timeout_s": 20 },
+    { "name": "Run the tests", "on": "turn_end", "paths": ["*.rs"], "command": "cargo test --quiet", "timeout_s": 600 },
+    { "name": "Start with git status", "on": "chat_start", "command": "git status --short --branch" }
+  ],
+  "unix": [
+    { "name": "Close a folder", "on": "before_tool", "tools": ["files_read", "files_write"], "paths": ["@/secrets/**"], "block": "That folder is off limits." },
+    { "name": "No force push", "on": "before_tool", "tools": ["run_command"], "command": "if grep -Eq 'push.*[[:space:]](--force|-f)'; then echo 'Force pushes are off limits.'; exit 1; fi" },
+    { "name": "Format Rust files", "on": "after_tool", "tools": ["write_file", "edit_file"], "paths": ["*.rs"], "command": "rustfmt --edition 2021 \"$ORCHID_HOOK_PATH\"", "timeout_s": 20 },
+    { "name": "Run the tests", "on": "turn_end", "paths": ["*.rs"], "command": "cargo test --quiet", "timeout_s": 600 },
+    { "name": "Start with git status", "on": "chat_start", "command": "git status --short --branch" }
+  ]
+}

@@ -59,6 +59,9 @@ pub fn fork_session(paths: &RuntimePaths, session_id: &str, message_id: &str) ->
     meta.plan_mode = src.plan_mode;
     meta.about_me = src.about_me.clone();
     meta.workspace = src.workspace.clone();
+    if let Some(text) = src.extra.get(crate::agent::HOOK_CONTEXT_KEY) {
+        meta.extra.insert(crate::agent::HOOK_CONTEXT_KEY.to_string(), text.clone());
+    }
     meta.fork = Some(Fork { from_session_id: src.id.clone(), from_message_id: message_id.to_string() });
     if src.compaction.through_message_id.as_deref().is_some_and(|c| kept.iter().any(|r| r.id() == c)) {
         meta.compaction = src.compaction.clone();

@@ -6,6 +6,8 @@ use super::turn::TurnCtx;
 use crate::library::private::{allow, Allowed, Checker, PrivateFile, Why};
 use crate::library::get_meta;
 use crate::profile::config::load_config;
+use crate::profile::hooks::Hook;
+use crate::tools::files::WhyClosed;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -132,22 +134,30 @@ pub(super) async fn allow_mentioned(ctx: &TurnCtx<'_>, mentions: &[String]) {
     }
 }
 
-/// Files a search must not read for this model.
+/// Files a search must not read: private ones for this model, and those a
+/// hook of the user's closes.
 pub(super) struct ClosedFiles {
     private: Option<Checker>,
+    hooks: Vec<Hook>,
 }
 
 impl ClosedFiles {
     pub(super) fn of(ctx: &TurnCtx<'_>) -> Self {
-        Self { private: checker(ctx, &ctx.model.sends_to) }
+        Self { private: checker(ctx, &ctx.model.sends_to), hooks: super::hooks::closing(ctx.paths, ctx.session_id, "search_files") }
     }
 }
 
 const PRIVATE_LINE: &str = "Skipped {n} private {files}: {names}. Use read_file to ask the user for one.";
 
 impl crate::tools::files::Closed for ClosedFiles {
-    fn in_root<'a>(&'a self, root: &'static str, dir: &Path) -> Box<dyn Fn(&str) -> Option<String> + 'a> {
+    fn in_root<'a>(&'a self, root: &'static str, dir: &Path) -> WhyClosed<'a> {
         let private = self.private.as_ref().map(|c| c.for_root(root, dir));
-        Box::new(move |rel| private.as_ref().filter(|p| p.is_private(rel)).map(|_| PRIVATE_LINE.to_string()))
+        let prefix = if root == "linked" { "@" } else { root };
+        Box::new(move |rel| {
+            if let Some(h) = self.hooks.iter().find(|h| h.matches_file(&[format!("{prefix}/{rel}")])) {
+                return Some(format!("Skipped {{n}} {{files}} closed by the user's hook \"{}\": {{names}}.", h.name));
+            }
+            private.as_ref().filter(|p| p.is_private(rel)).map(|_| PRIVATE_LINE.to_string())
+        })
     }
 }

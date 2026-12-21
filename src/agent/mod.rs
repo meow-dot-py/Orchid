@@ -2,6 +2,7 @@
 
 mod changes;
 mod history;
+mod hooks;
 pub mod loop_guard;
 mod mentions;
 mod private;
@@ -25,6 +26,7 @@ use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
+pub(crate) use hooks::CONTEXT_KEY as HOOK_CONTEXT_KEY;
 pub(crate) use subagent::target_of as delegate_target;
 
 /// Whether a `delegate` call asks for the diff of the changes (05 §13).

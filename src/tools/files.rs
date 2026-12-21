@@ -144,6 +144,18 @@ fn norm_start(path: Option<&str>) -> String {
     parts.join("/")
 }
 
+/// `start` as it is on disk: a link inside the root (or another way to
+/// write a folder) is followed first, so the rules see the real place, and
+/// one that leads out of the root is refused.
+fn real_start(root_dir: &Path, start: &str) -> Result<String, String> {
+    let Ok(real) = fs::canonicalize(root_dir.join(start)) else {
+        // Not there: nothing to walk. A drive letter must not get that far.
+        return if start.contains(':') { Err(format!("Path escapes the workspace: {start:?}")) } else { Ok(start.to_string()) };
+    };
+    let real = crate::platform::paths::strip_verbatim(&real);
+    real.strip_prefix(root_dir).map(crate::platform::paths::to_slash_string).map_err(|_| format!("Path escapes the workspace: {start:?}"))
+}
+
 /// Names of git-ignored entries directly in `start` (at most 20).
 fn ignored_here(root_dir: &std::path::Path, gi: &GitIgnore, start: &str) -> Vec<String> {
     let base = if start.is_empty() { root_dir.to_path_buf() } else { root_dir.join(start) };
@@ -187,6 +199,8 @@ pub fn run_list_files(
         if start.split('/').any(|p| p == "..") {
             return Err("path can't go above the root".into());
         }
+        let start = real_start(&dir, start)?;
+        let start = start.as_str();
         if prefix == "files" && glob_re.is_none() && start.is_empty() && max_depth.is_none() {
             // files/ keeps its mention tiers (inline / pointer / image).
             let files = session_list_files(paths, session_id)?;
@@ -842,8 +856,9 @@ pub fn run_search_files_opts(paths: &RuntimePaths, session_id: &str, pattern: &s
     let mut files_hit = 0;
     let mut left_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     'roots: for (prefix, dir, gi) in roots(paths, &meta).into_iter().filter(|(p, _, _)| want(p)) {
+        let start = real_start(&dir, start)?;
         let closed = o.closed.map(|c| c.in_root(if prefix == "@" { "linked" } else { "files" }, &dir));
-        for (rel, abs, size) in walk_filtered(&dir, &gi, 20_000, start, None, &keep) {
+        for (rel, abs, size) in walk_filtered(&dir, &gi, 20_000, &start, None, &keep) {
             if size > SEARCH_MAX_FILE {
                 continue;
             }

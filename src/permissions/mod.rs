@@ -168,8 +168,34 @@ struct QuestionEntry {
 }
 
 struct ActiveProcess {
+    session_id: String,
     job: Option<WindowsJobObject>,
     cancel: CancellationToken,
+}
+
+impl ActiveProcess {
+    fn kill(&mut self) -> bool {
+        self.cancel.cancel();
+        self.job.take().map(|mut job| job.close()).is_some()
+    }
+}
+
+/// A registered subprocess. Dropping it ends the process and everything it
+/// started, also when the call that waited for it is dropped.
+pub struct ProcessGuard {
+    ctrl: ExecutionController,
+    id: u64,
+    /// Cancelled when the user stops the chat.
+    pub cancel: CancellationToken,
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        let entry = self.ctrl.inner.lock().unwrap_or_else(|e| e.into_inner()).processes.remove(&self.id);
+        if let Some(mut p) = entry {
+            p.kill();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -181,7 +207,9 @@ struct ControllerState {
     engine_sessions: std::collections::HashSet<String>,
     approvals: HashMap<String, ApprovalEntry>,
     questions: HashMap<String, QuestionEntry>,
-    processes: HashMap<String, ActiveProcess>,
+    /// One entry per process: a chat can have several (parallel sub-agents).
+    processes: HashMap<u64, ActiveProcess>,
+    next_process: u64,
 }
 
 #[derive(Clone, Default)]
@@ -287,12 +315,9 @@ impl ExecutionController {
         guard.cancel_tokens.remove(session_id);
         guard.engine_sessions.remove(session_id);
         guard.turns.retain(|_, sid| sid != session_id);
-        if let Some(mut proc_entry) = guard.processes.remove(session_id) {
-            proc_entry.cancel.cancel();
-            if let Some(mut job) = proc_entry.job.take() {
-                job.close();
-            }
-        }
+        guard.processes.values_mut().filter(|p| p.session_id == session_id).for_each(|p| {
+            p.kill();
+        });
         let stale: Vec<String> = guard
             .approvals
             .iter()
@@ -410,26 +435,19 @@ impl ExecutionController {
         }
     }
 
-    pub fn register_process(&self, session_id: &str, job: WindowsJobObject) -> CancellationToken {
+    /// The process ends with the returned guard, on Stop, or at once if the
+    /// chat was stopped while it was starting.
+    pub fn register_process(&self, session_id: &str, job: WindowsJobObject) -> ProcessGuard {
         let mut guard = self.inner.lock().unwrap();
         let cancel = CancellationToken::new();
-        guard.processes.insert(
-            session_id.to_string(),
-            ActiveProcess {
-                job: Some(job),
-                cancel: cancel.clone(),
-            },
-        );
-        cancel
-    }
-
-    pub fn clear_process(&self, session_id: &str) {
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(mut proc_entry) = guard.processes.remove(session_id) {
-            if let Some(mut job) = proc_entry.job.take() {
-                job.close();
-            }
+        let mut entry = ActiveProcess { session_id: session_id.to_string(), job: Some(job), cancel: cancel.clone() };
+        if guard.cancel_tokens.get(session_id).is_some_and(|t| t.is_cancelled()) {
+            entry.kill();
         }
+        guard.next_process += 1;
+        let id = guard.next_process;
+        guard.processes.insert(id, entry);
+        ProcessGuard { ctrl: self.clone(), id, cancel }
     }
 
     /// Cancel every active turn, pending approval and tool subprocess.
@@ -439,7 +457,7 @@ impl ExecutionController {
             guard
                 .cancel_tokens
                 .keys()
-                .chain(guard.processes.keys())
+                .chain(guard.processes.values().map(|p| &p.session_id))
                 .chain(guard.approvals.values().map(|e| &e.session_id))
                 .cloned()
                 .collect()
@@ -457,12 +475,8 @@ impl ExecutionController {
             tok.cancel();
             hit = true;
         }
-        if let Some(proc_entry) = guard.processes.get_mut(session_id) {
-            proc_entry.cancel.cancel();
-            if let Some(mut job) = proc_entry.job.take() {
-                job.close();
-                hit = true;
-            }
+        for p in guard.processes.values_mut().filter(|p| p.session_id == session_id) {
+            hit |= p.kill();
         }
         for entry in guard.approvals.values_mut() {
             if entry.session_id == session_id {

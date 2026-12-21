@@ -91,6 +91,7 @@ pub(super) struct Limits {
 
 const IGNORED: &str = "ignored by .gitignore";
 const SECRET: &str = "named like a secret";
+const CLOSED: &str = "closed by a hook of the user's";
 const DELETED: &str = "deleted";
 const TOO_BIG: &str = "no room";
 const TOO_SLOW: &str = "too slow to compare";
@@ -184,16 +185,20 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
 
     // Files named like a secret too (05 §5.1).
     let secrets = load_config(paths).unwrap_or_default().guards.ask_on_private_files.then(|| Names::load(paths));
+    let closed = super::hooks::closing(paths, session_id, "read_file");
     let mut raw = Vec::new();
     for ((root, path), before) in base {
-        let hidden = if rules.iter().any(|(n, g)| *n == root && g.is_ignored(&path, false)) {
+        let shown = if root == "linked" { format!("@/{path}") } else { format!("{root}/{path}") };
+        let hidden = if closed.iter().any(|h| h.matches_file(std::slice::from_ref(&shown))) {
+            Some(CLOSED)
+        } else if rules.iter().any(|(n, g)| *n == root && g.is_ignored(&path, false)) {
             Some(IGNORED)
         } else {
             secrets.as_ref().filter(|s| s.is_secret(&path)).map(|_| SECRET)
         };
         let old = before.as_ref().map(|b| checkpoints::read_blob(paths, session_id, b));
         let mut f = Raw {
-            path: if root == "linked" { format!("@/{path}") } else { format!("{root}/{path}") },
+            path: shown,
             status: if before.is_some() { "changed" } else { "new" },
             before: Vec::new(),
             now: Vec::new(),
@@ -245,6 +250,32 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
         missing.push(format!("changes made in another folder the chat was linked to then ({})", elsewhere.into_iter().collect::<Vec<_>>().join(", ")));
     }
     Ok(Collected { raw, missing })
+}
+
+/// What this turn has changed so far: how tools write each file, and its
+/// status. For the `turn_end` hooks (05 §18).
+pub(super) fn of_turn(paths: &RuntimePaths, session_id: &str, turn_id: &str) -> Vec<(String, &'static str)> {
+    let Some(m) = checkpoints::get(paths, session_id, turn_id) else { return Vec::new() };
+    let roots = checkpoints::turn_roots(paths, session_id, turn_id);
+    let mut base: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    for e in m.entries.iter().filter(|e| !e.undone) {
+        base.entry((e.root.clone(), e.path.clone())).or_insert_with(|| e.before.clone());
+    }
+    for (root, path, before) in checkpoints::changed_since_tree(paths, session_id, &m, &roots, &checkpoints::ignored_in(&roots)) {
+        base.entry((root, path)).or_insert(before);
+    }
+    base.into_iter()
+        .filter_map(|((root, path), before)| {
+            let status = match (&before, checkpoints::file_now(&roots, &root, &path)) {
+                (None, Now::Absent) => return None,
+                (Some(_), Now::Absent) => DELETED,
+                (None, _) => "new",
+                (Some(b), Now::Bytes(now)) if checkpoints::read_blob(paths, session_id, b).is_ok_and(|old| old == now) => return None,
+                (Some(_), _) => "changed",
+            };
+            Some((if root == "linked" { format!("@/{path}") } else { format!("{root}/{path}") }, status))
+        })
+        .collect()
 }
 
 /// Build the block, or the typed error the model gets instead.

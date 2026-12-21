@@ -138,6 +138,9 @@ pub(crate) fn history_to_wire(
         .unwrap_or(0);
 
     let kept = &records[start..];
+    // What the user's hooks printed when the chat started goes in front of
+    // its first message (05 §18).
+    let mut hook_context = session.extra.get(super::hooks::CONTEXT_KEY).and_then(Value::as_str);
     for (i, record) in kept.iter().enumerate() {
         // A prompt whose answer failed with no output is left out, with that
         // answer, so it is never answered later by accident (05 §1 item 7).
@@ -152,7 +155,7 @@ pub(crate) fn history_to_wire(
             MessageRecord::User(u) => {
                 let (inline, images, _notices) =
                     resolve_mentions(paths, &session.id, &u.mentions, vision);
-                let mut text = Vec::new();
+                let mut text: Vec<String> = hook_context.take().map(str::to_string).into_iter().collect();
                 let reminder = crate::profile::skills::mention_reminder(&u.mentions, &inline);
                 if !inline.is_empty() {
                     text.push(inline);
@@ -513,6 +516,7 @@ mod tests {
                 telemetry: json!({}),
                 migrated: false,
                 continues: None,
+                hooks: Vec::new(),
             })
         };
 

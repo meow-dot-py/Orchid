@@ -280,6 +280,12 @@ async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> 
         .and_then(|m| m["content"].as_str())
         .map(without_stamps)
         .unwrap_or_default();
+    // "PRIVATE" opens a file named like a secret (05-agent §5.1).
+    if last_user.contains("PRIVATE") && body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] != "tool") {
+        let call = json!({ "index": 0, "id": "c_private", "function": { "name": "read_file", "arguments": json!({ "path": "files/.env" }).to_string() } });
+        let events = [sse(json!({ "choices": [{ "delta": { "tool_calls": [call] } }] })), "data: [DONE]\n\n".to_string()];
+        return Response::builder().header("Content-Type", "text/event-stream").body(Body::from(events.concat())).unwrap();
+    }
     let text = format!("Cloud answer to: {last_user}");
     // "CLOUDWAIT": a slow first token with no reasoning stream, like many APIs.
     let slow = last_user.contains("CLOUDWAIT");

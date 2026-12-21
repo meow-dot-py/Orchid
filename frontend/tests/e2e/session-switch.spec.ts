@@ -984,6 +984,34 @@ test('always-allowed commands: from the card and in Settings', async ({ page, re
   await expect(list.getByText('git version', { exact: true })).toHaveCount(0);
 });
 
+// Phase 8.5 gate (05-agent §5.1): a private file asks before a cloud model
+// sees it, says why and who gets it, and "in this chat" holds for later turns.
+test('a private file asks before a cloud model sees it', async ({ page, request }) => {
+  const made = await (await request.post('/api/sessions', { data: { title: 'Private chat', patch: { model: { model_id: 'mockcloud-m' }, cloud_confirmed: true, permissions: { files_read: 'auto' } } } })).json();
+  await request.post(`/api/sessions/${made.session.id}/files`, { multipart: { file: { name: '.env', mimeType: 'text/plain', buffer: Buffer.from('K=1') } } });
+  await page.goto('/');
+  await page.getByText('Private chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('PRIVATE one');
+  await composer.press('Enter');
+  const note = page.getByTestId('private-note');
+  await expect(note).toContainText('files/.env is named like a secret', { timeout: 20_000 });
+  await expect(note).toContainText('goes to Mock Cloud');
+  await expect(page.getByText('Private file', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Allow this folder in this chat' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Decline' }).click();
+  await expect(page.getByText('Cloud answer to: PRIVATE one')).toBeVisible({ timeout: 20_000 });
+
+  await composer.fill('PRIVATE two');
+  await composer.press('Enter');
+  await page.getByRole('button', { name: 'Allow in this chat' }).click();
+  await expect(page.getByText('Cloud answer to: PRIVATE two')).toBeVisible({ timeout: 20_000 });
+  await composer.fill('PRIVATE three');
+  await composer.press('Enter');
+  await expect(page.getByText('Cloud answer to: PRIVATE three')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('private-note')).toHaveCount(0);
+});
+
 // Settings saves send only what changed, so quick saves in a row and
 // changes made elsewhere while Settings is open (here over the API, like an
 // Always allow on a card) all persist.

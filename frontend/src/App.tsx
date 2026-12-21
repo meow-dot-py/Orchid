@@ -690,17 +690,17 @@ export default function App() {
             statusMessage={statusMessage}
             flavor={flavor}
             thinkAnimation={config?.think_animation || 'pulse'}
-            onApproveTool={async (aid, approved, alwaysAllow) => {
-              if (alwaysAllow) {
+            onApproveTool={async (aid, approved, extra) => {
+              if (extra?.alwaysAllow) {
                 // The entry may be refused: mark the card only once it is saved.
-                await chat.approve(aid, approved, alwaysAllow);
+                await chat.approve(aid, approved, extra);
                 setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
                 // The list changed on the server: Settings must not send the old one back.
                 refreshConfig();
                 return;
               }
               setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
-              await chat.approve(aid, approved);
+              await chat.approve(aid, approved, extra);
             }}
             onAnswerQuestion={async (qid, answer) => {
               setStreamingMsg((m) => (m ? applyQuestionAnswer(m, qid) : m));

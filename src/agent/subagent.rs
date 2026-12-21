@@ -10,7 +10,7 @@
 use super::changes::{self, Changes, Scope};
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::history::{estimate_tokens, CHARS_PER_TOKEN};
-use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
+use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode, TurnModel};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
 use crate::inference::providers::{endpoint_for, is_cloud, leaves_pc, load_providers, Endpoint};
@@ -72,6 +72,15 @@ pub(super) struct Plan {
 /// the card, the cloud confirmation and the run.
 pub(crate) fn target_of(args: &Value) -> &str {
     args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").trim()
+}
+
+/// Providers that would get what a `delegate` call sends: the sub-agent's,
+/// and the main model's, which gets its answer (05 §5.1).
+pub(super) fn sends_to(ctx: &TurnCtx<'_>, args: &Value) -> Vec<String> {
+    match get_model_by_id(ctx.paths, target_of(args)) {
+        Ok(Some(target)) => TurnModel::new(ctx.paths, &target, Some(&ctx.model)).sends_to,
+        _ => ctx.model.sends_to.clone(),
+    }
 }
 
 fn confirmed_providers(ctx: &TurnCtx<'_>) -> Vec<String> {
@@ -560,6 +569,7 @@ async fn agent_rounds(
         emit: child_emit(&ctx.emit, agent_id),
         wrote: ctx.wrote.clone(),
         checkpoint: ctx.checkpoint.clone(),
+        model: TurnModel::new(paths, target, Some(&ctx.model)),
     };
 
     let started_at = utc_now_iso();
@@ -735,7 +745,7 @@ async fn agent_rounds(
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await
             } else {
-                match authorize_tool(&child, tc, r, stop, super::turn::asks_for_install(&child, cfg, tc)).await {
+                match authorize_tool(&child, tc, r, stop).await {
                     Authorized::Finished(rec) => rec,
                     Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
                 }

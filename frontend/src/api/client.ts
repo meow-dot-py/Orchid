@@ -1,6 +1,7 @@
 // REST client for API v2 (spec 06) plus the event-stream subscription.
 import { recordToMessage, toPatch, toView } from './adapter';
 import type {
+  ApproveExtra,
   SkillInfo,
   LeftFile,
   AgentConfigInfo,
@@ -357,10 +358,10 @@ export const api = {
   saveSkill: (name: string, content?: string) => req<{ skill: SkillInfo }>(`/api/skills/${encodeURIComponent(name)}`, put({ content })),
   deleteSkill: (name: string) => req<{ removed: string }>(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   openSkillFolder: (name: string) => req<{ opened: string }>(`/api/skills/${encodeURIComponent(name)}/open-folder`, post()),
-  approveTool: (turnId: string, approvalId: string, approved: boolean, alwaysAllow?: string) =>
+  approveTool: (turnId: string, approvalId: string, approved: boolean, extra: ApproveExtra = {}) =>
     req<{ resolved: boolean }>(
       `/api/turns/${encodeURIComponent(turnId)}/approvals/${encodeURIComponent(approvalId)}`,
-      post(alwaysAllow ? { approved, always_allow: alwaysAllow } : { approved })
+      post({ approved, always_allow: extra.alwaysAllow, allow_in_chat: extra.inChat })
     ),
   alwaysAllowedInfo: () => req<{ suggestions: string[]; folders: string[] }>('/api/config/always-allowed'),
 };

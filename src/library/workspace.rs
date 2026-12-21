@@ -68,6 +68,10 @@ pub fn resolve(paths: &RuntimePaths, meta: &SessionMeta, raw: &str, allow_root: 
     if rest.starts_with('/') || first.contains(':') {
         return Err("Drive letters and absolute paths are not allowed: use files/… or @/…".into());
     }
+    // `.env::$DATA` is another way to open `.env` (05 §5.1).
+    if rest.contains(':') {
+        return Err("A path can't hold \":\" after its root: use the file's plain name.".into());
+    }
     let mut rel = PathBuf::new();
     for comp in Path::new(&rest).components() {
         match comp {
@@ -128,6 +132,8 @@ struct Rule {
 #[derive(Default)]
 pub struct GitIgnore {
     sets: Vec<(RuleFile, Vec<Rule>)>,
+    /// The rules above the root ignore the root itself, or a folder it is in.
+    all: bool,
 }
 
 /// One `.gitignore`, as read.
@@ -140,6 +146,13 @@ pub struct RuleFile {
     /// The file's folder inside the root.
     folder: String,
     text: String,
+}
+
+impl RuleFile {
+    /// Whether its rules can say anything about `rel`.
+    fn reaches(&self, rel: &str) -> bool {
+        self.folder.is_empty() || below(rel, &self.folder).is_some()
+    }
 }
 
 /// Glob (`*`, `**`, `?`, `[...]`) to a regex body, matched on `/` paths.
@@ -236,6 +249,13 @@ impl GitIgnore {
     /// inside of: the `.gitignore` files above it and `.git/info/exclude`.
     /// For deciding what must not leave this PC (05 §13).
     fn load_with_repository(root: &Path) -> Self {
+        let mut gi = Self::load_above(root);
+        gi.load_dir(root, "");
+        gi
+    }
+
+    /// The repository's rules from above `root` only.
+    fn load_above(root: &Path) -> Self {
         let mut gi = GitIgnore::default();
         let top = root.ancestors().find(|d| d.join(".git").exists());
         for dir in top.iter().flat_map(|top| root.ancestors().take_while(move |d| d.starts_with(top))).collect::<Vec<_>>().into_iter().rev() {
@@ -251,8 +271,29 @@ impl GitIgnore {
                 }
             }
         }
-        gi.load_dir(root, "");
+        gi.all = gi.ignores_root();
         gi
+    }
+
+    /// Whether a folder on the way down to the root, or the root itself, is
+    /// ignored by the files above it. Git never looks inside one of those.
+    fn ignores_root(&self) -> bool {
+        let depth = self.sets.iter().filter(|(f, _)| !f.above.is_empty()).map(|(f, _)| f.above.split('/').count()).max().unwrap_or(0);
+        // `up`: how many folders above the root.
+        (0..depth).rev().any(|up| {
+            let mut ignored = false;
+            for (file, rules) in &self.sets {
+                let parts: Vec<&str> = file.above.split('/').filter(|p| !p.is_empty()).collect();
+                if parts.len() <= up {
+                    continue;
+                }
+                let folder = parts[..parts.len() - up].join("/");
+                for r in rules.iter().filter(|r| r.re.is_match(&folder)) {
+                    ignored = !r.negate;
+                }
+            }
+            ignored
+        })
     }
 
     /// What must not leave this PC from a workspace root: the linked folder
@@ -260,6 +301,22 @@ impl GitIgnore {
     /// Home happens to sit in.
     pub fn private_in(root: &str, dir: &Path) -> Self {
         if root == "linked" { Self::load_with_repository(dir) } else { Self::load(dir) }
+    }
+
+    /// `private_in`, reading only the `.gitignore` files that reach `rel`, so
+    /// one path costs no walk of the folder.
+    pub fn private_for(root: &str, dir: &Path, rel: &str) -> Self {
+        let mut gi = if root == "linked" { Self::load_above(dir) } else { GitIgnore::default() };
+        let mut folder = String::new();
+        for part in std::iter::once("").chain(rel.split('/').take(rel.split('/').count().saturating_sub(1))) {
+            if !part.is_empty() {
+                folder = if folder.is_empty() { part.to_string() } else { format!("{folder}/{part}") };
+            }
+            if let Ok(text) = fs::read_to_string(dir.join(&folder).join(".gitignore")) {
+                gi.add(RuleFile { above: String::new(), folder: folder.clone(), text });
+            }
+        }
+        gi
     }
 
     /// The rule files, to keep and read back with `from_files`.
@@ -270,7 +327,13 @@ impl GitIgnore {
     pub fn from_files(files: Vec<RuleFile>) -> Self {
         let mut gi = GitIgnore::default();
         files.into_iter().for_each(|f| gi.add(f));
+        gi.all = gi.ignores_root();
         gi
+    }
+
+    /// `from_files`, keeping only the files whose rules reach `rel`.
+    pub fn from_files_for(files: Vec<RuleFile>, rel: &str) -> Self {
+        Self::from_files(files.into_iter().filter(|f| f.reaches(rel)).collect())
     }
 
     fn add(&mut self, file: RuleFile) {
@@ -300,7 +363,7 @@ impl GitIgnore {
     /// Whether `rel` (`/`-separated, relative to the root) is ignored. A path
     /// inside an ignored folder is ignored too.
     pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
-        if rel.split('/').any(|s| s == ".git") {
+        if self.all || rel.split('/').any(|s| s == ".git") {
             return true;
         }
         // Check each ancestor folder first: git never re-includes a file
@@ -312,6 +375,16 @@ impl GitIgnore {
             }
         }
         self.matches(rel, is_dir)
+    }
+
+    /// The outermost ignored folder `rel` is in, or `rel` itself when it is
+    /// an ignored folder; `""` when the whole root is ignored.
+    pub fn ignored_folder<'a>(&self, rel: &'a str, is_dir: bool) -> Option<&'a str> {
+        if self.all {
+            return Some("");
+        }
+        let ends = rel.match_indices('/').map(|(i, _)| i).chain(is_dir.then_some(rel.len()));
+        ends.map(|i| &rel[..i]).find(|f| f.rsplit('/').next() == Some(".git") || self.matches(f, true))
     }
 
     fn matches(&self, rel: &str, is_dir: bool) -> bool {

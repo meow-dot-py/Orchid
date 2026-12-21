@@ -38,6 +38,10 @@ pub(crate) struct ApproveReq {
     /// Always allow (05 §5): the entry to save before running.
     #[serde(default)]
     always_allow: Option<String>,
+    /// On a private-file card (05 §5.1): `file` or `folder`, remembered for
+    /// this chat.
+    #[serde(default)]
+    allow_in_chat: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +121,7 @@ pub(crate) async fn start_turn_ep(
             stop,
             wrote: Default::default(),
             checkpoint: Default::default(),
+            model: Default::default(),
             emit,
         };
         stream_chat_turn(ctx, &body.text, &body.mentions).await;
@@ -188,6 +193,13 @@ pub(crate) async fn approve_ep(
             return Err(api_code(StatusCode::BAD_REQUEST, "bad_request", "Always allow is only for run_command approvals"));
         };
         save_always_allowed(&state, &sid, &command, entry)?;
+    }
+    if let Some(what) = body.allow_in_chat.as_deref().filter(|_| body.approved) {
+        match state.controller.pick_in_chat(&turn_id, &approval_id, what) {
+            Some(true) => {}
+            Some(false) => return Err(api_code(StatusCode::BAD_REQUEST, "bad_request", "This card doesn't offer that")),
+            None => return Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending approval with that id for this turn")),
+        }
     }
     if state
         .controller

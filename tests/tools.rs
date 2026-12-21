@@ -394,7 +394,7 @@ fn test_multi_edit_append_and_scoped_search() {
     }
     std::fs::create_dir_all(fdir.join("sub")).unwrap();
     std::fs::write(fdir.join("sub/x.txt"), "before\nThe MATCH line\nafter\n").unwrap();
-    let o = |root: Option<&'static str>, path: Option<&'static str>, ci: bool, context: usize| SearchOpts { glob: None, root, path, case_insensitive: ci, context };
+    let o = |root: Option<&'static str>, path: Option<&'static str>, ci: bool, context: usize| SearchOpts { glob: None, root, path, case_insensitive: ci, context, closed: None };
     let out = run_search_files_opts(&paths, &sid, "DOCX-7731", &o(None, None, false, 0)).unwrap()["output"].as_str().unwrap().to_string();
     assert!(out.contains("files/notes.docx:1: Canary DOCX-7731 here"), "{out}");
     let out = run_search_files_opts(&paths, &sid, "match", &o(Some("files"), Some("sub"), true, 1)).unwrap()["output"].as_str().unwrap().to_string();

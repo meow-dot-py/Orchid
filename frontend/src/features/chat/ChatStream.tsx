@@ -16,7 +16,7 @@ import {
   Terminal,
   Undo2,
 } from 'lucide-react';
-import type { ChatMessage, FlavorData, ToolStep } from '../../api/types';
+import type { ApproveExtra, ChatMessage, FlavorData, PrivateAsk, ToolStep } from '../../api/types';
 import type { TurnAction } from '../../api/wire';
 import { MarkdownView } from './MarkdownView';
 import { SentChanges } from './SentChanges';
@@ -69,7 +69,7 @@ interface ChatStreamProps {
   statusMessage: string | null;
   flavor: FlavorData;
   thinkAnimation: 'pulse' | 'spin';
-  onApproveTool: (approvalId: string, approved: boolean, alwaysAllow?: string) => void | Promise<void>;
+  onApproveTool: (approvalId: string, approved: boolean, extra?: ApproveExtra) => void | Promise<void>;
   /** Answer a question card (05 §16). */
   onAnswerQuestion: (questionId: string, answer: QuestionAnswer) => void;
   onCancelRun: () => void;
@@ -196,7 +196,7 @@ function ToolStepCard({
   onCancel,
 }: {
   step: ToolStep;
-  onApprove: (id: string, ok: boolean, alwaysAllow?: string) => void | Promise<void>;
+  onApprove: (id: string, ok: boolean, extra?: ApproveExtra) => void | Promise<void>;
   onCancel: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -267,6 +267,11 @@ function ToolStepCard({
               {step.name} {step.preview.path ? `· ${step.preview.path}` : ''}
             </span>
             {step.is_subprocess && <p>Runs with your Windows account permissions, including access to files and the network.</p>}
+            {step.preview.private && (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-amber/20 text-orchid-amber border border-orchid-amber/30 shrink-0">
+                Private file
+              </span>
+            )}
             {/* Every flag the command matched (05-agent §5, decision 0038). */}
             {step.preview.installs && step.preview.installs.length > 0 && (
               <span
@@ -291,6 +296,7 @@ function ToolStepCard({
           </span>
         </div>
 
+        {step.preview.private && <PrivateNote ask={step.preview.private} />}
         <div className="p-3 bg-obsidian-bg font-mono text-[11.5px] leading-relaxed overflow-x-auto max-h-56 overflow-y-auto">
           {isDiff && step.preview.diff ? (
             <div className="space-y-0.5">
@@ -327,7 +333,7 @@ function ToolStepCard({
           <AlwaysAllowRow
             key={step.approval_id}
             suggestion={step.preview.always_allow}
-            onAllow={(entry) => onApprove(step.approval_id!, true, entry)}
+            onAllow={(entry) => onApprove(step.approval_id!, true, { alwaysAllow: entry })}
           />
         )}
 
@@ -357,15 +363,25 @@ function ToolStepCard({
                   onClick={() => onApprove(step.approval_id!, false)}
                   className="px-3 py-1 rounded-md bg-obsidian-elevated hover:bg-obsidian-border text-xs text-obsidian-muted hover:text-obsidian-text transition"
                 >
-                  Reject
+                  {step.preview.private ? 'Decline' : 'Reject'}
                 </button>
+                {(step.preview.private?.remember || []).map((what) => (
+                  <button
+                    key={what}
+                    type="button"
+                    onClick={() => onApprove(step.approval_id!, true, { inChat: what })}
+                    className="px-3 py-1 rounded-md bg-obsidian-elevated hover:bg-obsidian-border text-xs text-obsidian-text transition"
+                  >
+                    {what === 'folder' ? 'Allow this folder in this chat' : 'Allow in this chat'}
+                  </button>
+                ))}
                 <button
                   type="button"
                   onClick={() => onApprove(step.approval_id!, true)}
                   className="px-3 py-1 rounded-md bg-orchid-blue hover:bg-blue-500 text-xs font-medium text-white flex items-center gap-1.5 transition"
                 >
                   {isDiff ? <Check className="w-3.5 h-3.5" /> : <Play className="w-3 h-3" />}
-                  <span>{isDiff ? 'Approve Patch' : 'Run'}</span>
+                  <span>{step.preview.private ? 'Allow' : isDiff ? 'Approve Patch' : 'Run'}</span>
                 </button>
               </>
             )}
@@ -436,6 +452,21 @@ function ToolStepCard({
           {step.output || '(no output)'}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Which private files a call would send, and to whom (05 §5.1). */
+function PrivateNote({ ask }: { ask: PrivateAsk }) {
+  return (
+    <div data-testid="private-note" className="px-3.5 py-2 border-b border-obsidian-border bg-orchid-amber/5 text-[11.5px] text-obsidian-text space-y-0.5">
+      {ask.files.map((f) => (
+        <div key={f.path}>
+          <code className="font-mono">{f.path}</code>{' '}
+          <span className="text-obsidian-muted">{f.why === 'named' ? 'is named like a secret' : 'is ignored by git'}</span>
+        </div>
+      ))}
+      <div className="text-obsidian-muted">What the call returns goes to {ask.providers.join(' and ')}.</div>
     </div>
   );
 }

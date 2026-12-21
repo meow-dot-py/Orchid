@@ -5,9 +5,11 @@
 //! threads.
 
 use crate::library::checkpoints::{self, Manifest, Now};
+use crate::library::private::Names;
 use crate::library::workspace::GitIgnore;
 use crate::library::{get_meta, read_messages, MessageRecord, ToolCallRecord};
 use crate::platform::paths::RuntimePaths;
+use crate::profile::config::load_config;
 use crate::tools::find_tool_def;
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
@@ -88,6 +90,7 @@ pub(super) struct Limits {
 }
 
 const IGNORED: &str = "ignored by .gitignore";
+const SECRET: &str = "named like a secret";
 const DELETED: &str = "deleted";
 const TOO_BIG: &str = "no room";
 const TOO_SLOW: &str = "too slow to compare";
@@ -179,9 +182,15 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
         }
     }
 
+    // Files named like a secret too (05 §5.1).
+    let secrets = load_config(paths).unwrap_or_default().guards.ask_on_private_files.then(|| Names::load(paths));
     let mut raw = Vec::new();
     for ((root, path), before) in base {
-        let hidden = rules.iter().any(|(n, g)| *n == root && g.is_ignored(&path, false));
+        let hidden = if rules.iter().any(|(n, g)| *n == root && g.is_ignored(&path, false)) {
+            Some(IGNORED)
+        } else {
+            secrets.as_ref().filter(|s| s.is_secret(&path)).map(|_| SECRET)
+        };
         let old = before.as_ref().map(|b| checkpoints::read_blob(paths, session_id, b));
         let mut f = Raw {
             path: if root == "linked" { format!("@/{path}") } else { format!("{root}/{path}") },
@@ -204,8 +213,8 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
                 f.now = now;
             }
         }
-        if hidden {
-            (f.before, f.now, f.left_out) = (Vec::new(), Vec::new(), Some(IGNORED));
+        if hidden.is_some() {
+            (f.before, f.now, f.left_out) = (Vec::new(), Vec::new(), hidden);
         }
         raw.push(f);
     }

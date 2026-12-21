@@ -55,6 +55,8 @@ export interface AgentGuards {
   output_cleanup: boolean;
   /** Installs and downloads ask even on auto (05-agent §5). */
   ask_on_installs: boolean;
+  /** Private files ask before a cloud model sees them (05-agent §5.1). */
+  ask_on_private_files: boolean;
   /** Rewrite github.com /blob/ and /raw/ links to raw.githubusercontent.com (05-agent §9, §14). */
   fetch_github_raw: boolean;
   /** Strip reasoning / think blocks from history sent back to models (05-agent §3, §14). */
@@ -304,6 +306,21 @@ export interface AllowedCommand {
   folder: string;
 }
 
+/** Why a call waits: the private files in it, and who would get them. */
+export interface PrivateAsk {
+  files: { path: string; why: 'ignored' | 'named' }[];
+  providers: string[];
+  /** What can be allowed for the rest of the chat. */
+  remember: InChat[];
+}
+export type InChat = 'file' | 'folder';
+
+/** How a card is allowed: its command from now on, or its file in this chat. */
+export interface ApproveExtra {
+  alwaysAllow?: string;
+  inChat?: InChat;
+}
+
 export interface ToolStep {
   type: 'tool';
   call_id: string;
@@ -327,6 +344,8 @@ export interface ToolStep {
     installs?: string[];
     /** run_command: the entry Always allow would save, or null (05 §5). */
     always_allow?: { entry: string; folder: string } | null;
+    /** Private files that would go to a cloud model (05 §5.1). */
+    private?: PrivateAsk;
     /** Generic previews (e.g. delegate): one line on what happens. */
     note?: string;
     args?: Record<string, unknown>;

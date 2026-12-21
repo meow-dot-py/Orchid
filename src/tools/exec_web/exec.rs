@@ -52,15 +52,14 @@ pub fn detect_risky_command(command: &str) -> Vec<String> {
     flags_for(None, command).into_iter().map(|f| f.label).collect()
 }
 
-/// A `run_command` / `run_python` call (raw JSON arguments) that installs or
-/// downloads: it asks even on `auto` when `guards.ask_on_installs` is on.
-pub fn installs_flagged(paths: &RuntimePaths, name: &str, raw_args: &str) -> bool {
+/// A `run_command` / `run_python` call that installs or downloads: it asks
+/// even on `auto` when `guards.ask_on_installs` is on.
+pub fn installs_flagged(paths: &RuntimePaths, name: &str, args: &Value) -> bool {
     let key = match name {
         "run_command" => "command",
         "run_python" => "code",
         _ => return false,
     };
-    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
     let text = args.get(key).and_then(|v| v.as_str()).unwrap_or("");
     flags_for(Some(paths), text).iter().any(|f| f.kind == "install")
 }

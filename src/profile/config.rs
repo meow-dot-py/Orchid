@@ -35,6 +35,9 @@ pub struct Guards {
     /// A call flagged as installing or downloading asks even on `auto`
     /// (05-agent §5, decision 0038).
     pub ask_on_installs: bool,
+    /// Ask before a cloud model sees a private file (05-agent §5.1,
+    /// decision 0049).
+    pub ask_on_private_files: bool,
     /// Rewrite github.com `/blob/` and `/raw/` URLs to raw.githubusercontent.com
     /// in `fetch_url` (05-agent §9, §14).
     pub fetch_github_raw: bool,

@@ -8,6 +8,7 @@ use quick_xml::Reader as XmlReader;
 use regex::Regex;
 use serde_json::{json, Value};
 use similar::TextDiff;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -781,6 +782,37 @@ pub struct SearchOpts<'a> {
     pub case_insensitive: bool,
     /// Lines shown before and after each hit, 0–3.
     pub context: usize,
+    /// Files to leave out, for a model that must not see them.
+    pub closed: Option<&'a dyn Closed>,
+}
+
+/// Why a file (relative to its root) is left out, if it is.
+pub type WhyClosed<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
+
+/// Files `search_files` skips and names (05 §5.1).
+pub trait Closed: Send + Sync {
+    /// For the files of a root (`files` or `linked`): the line that says why
+    /// a file was skipped, or `None`. `{n}`, `{files}` and `{names}` are
+    /// filled in; files with the same line share it.
+    fn in_root<'a>(&'a self, root: &'static str, dir: &Path) -> WhyClosed<'a>;
+}
+
+/// How many skipped files are named.
+const CLOSED_NAMED: usize = 20;
+
+/// The last line about files that were left out, by reason.
+fn closed_note(closed: &BTreeMap<String, Vec<String>>) -> String {
+    let mut room = CLOSED_NAMED;
+    let mut out = String::new();
+    for (why, files) in closed {
+        let shown: Vec<String> = files.iter().take(room).map(|f| format!("`{f}`")).collect();
+        room -= shown.len();
+        let more = if shown.len() < files.len() { ", …" } else { "" };
+        let s = if files.len() == 1 { "" } else { "s" };
+        out.push('\n');
+        out.push_str(&why.replace("{files}", &format!("file{s}")).replace("{n}", &files.len().to_string()).replace("{names}", &format!("{}{more}", shown.join(", "))));
+    }
+    out
 }
 
 const DOC_EXTS: [&str; 4] = ["pdf", "docx", "pptx", "xlsx"];
@@ -808,12 +840,21 @@ pub fn run_search_files_opts(paths: &RuntimePaths, session_id: &str, pattern: &s
     let mut hits: Vec<String> = Vec::new();
     let mut matched = 0usize;
     let mut files_hit = 0;
+    let mut left_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     'roots: for (prefix, dir, gi) in roots(paths, &meta).into_iter().filter(|(p, _, _)| want(p)) {
+        let closed = o.closed.map(|c| c.in_root(if prefix == "@" { "linked" } else { "files" }, &dir));
         for (rel, abs, size) in walk_filtered(&dir, &gi, 20_000, start, None, &keep) {
             if size > SEARCH_MAX_FILE {
                 continue;
             }
             let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if let Some(why) = closed.as_ref().and_then(|c| c(&rel)) {
+                // Only what this search would have read is worth a word.
+                if DOC_EXTS.contains(&ext.as_str()) || !looks_binary(&abs) {
+                    left_out.entry(why).or_default().push(format!("{prefix}/{rel}"));
+                }
+                continue;
+            }
             let lines: Vec<String> = if DOC_EXTS.contains(&ext.as_str()) {
                 match extract_document_lines(&abs, 1, 100_000) {
                     Ok(l) => l,
@@ -853,8 +894,9 @@ pub fn run_search_files_opts(paths: &RuntimePaths, session_id: &str, pattern: &s
             files_hit += usize::from(any);
         }
     }
+    let note = closed_note(&left_out);
     if matched == 0 {
-        return Ok(json!({ "output": format!("No matches for /{pattern}/.") }));
+        return Ok(json!({ "output": format!("No matches for /{pattern}/."), "note": note }));
     }
-    Ok(json!({ "output": format!("{matched} matching lines in {files_hit} files:\n{}", hits.join("\n")) }))
+    Ok(json!({ "output": format!("{matched} matching lines in {files_hit} files:\n{}", hits.join("\n")), "note": note }))
 }

@@ -7,12 +7,13 @@ use super::history::{estimate_tokens, history_to_wire, sanitize_thinking_text, H
 use super::think_split::find_lone_close_tag;
 use super::subagent;
 use super::mentions::resolve_mentions;
+use super::private;
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
 use crate::inference::engine::{EngineState, LlamaEngine};
 use crate::inference::generation::{anti_repeat, apply_guards, apply_to_payload, resolve, GenerationPolicy, ResolveInput, Resolved};
-use crate::inference::providers::{endpoint_for, Endpoint, ProviderError};
+use crate::inference::providers::{endpoint_for, leaves_pc, Endpoint, ProviderError};
 use crate::platform::credentials::CredentialStore;
 use crate::library::checkpoints;
 use crate::library::ids::new_ulid;
@@ -27,7 +28,7 @@ use crate::permissions::{effective_permission, ExecutionController, PermissionLe
 use crate::platform::paths::RuntimePaths;
 use crate::profile::config::{get_model_by_id, load_config, ModelProfile};
 use crate::profile::families::load_families;
-use crate::tools::{build_approval_preview, dispatch_tool, find_tool_def, get_active_schemas};
+use crate::tools::{build_approval_preview, dispatch_tool_with, find_tool_def, get_active_schemas};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -58,6 +59,29 @@ pub enum TurnMode {
     RetryAntiRepeat,
 }
 
+/// The model that gets a call's result.
+#[derive(Debug, Clone, Default)]
+pub struct TurnModel {
+    pub id: String,
+    pub provider: String,
+    /// Providers outside this PC that the result goes to: the model's own,
+    /// and for a sub-agent also the main model's, which gets its answer.
+    /// Empty: nothing leaves this PC (05 §5.1).
+    pub sends_to: Vec<String>,
+}
+
+impl TurnModel {
+    pub(super) fn new(paths: &RuntimePaths, model: &ModelProfile, main: Option<&TurnModel>) -> Self {
+        let mut sends_to: Vec<String> = leaves_pc(paths, model).then(|| model.provider.clone()).into_iter().collect();
+        for p in main.map(|m| m.sends_to.as_slice()).unwrap_or_default() {
+            if !sends_to.contains(p) {
+                sends_to.push(p.clone());
+            }
+        }
+        Self { id: model.id.clone(), provider: model.provider.clone(), sends_to }
+    }
+}
+
 /// Everything a turn needs, shared by its helpers.
 pub struct TurnCtx<'a> {
     pub paths: &'a RuntimePaths,
@@ -78,6 +102,8 @@ pub struct TurnCtx<'a> {
     /// Held for every change to this turn's checkpoint, which its sub-agents
     /// share: they run in parallel. `true` once the turn has closed it.
     pub checkpoint: Arc<Mutex<bool>>,
+    /// Filled in once the turn knows its model.
+    pub model: TurnModel,
 }
 
 impl TurnCtx<'_> {
@@ -97,7 +123,7 @@ impl TurnCtx<'_> {
     }
 
     /// Run `f` on the session's metadata under its lock, unless deleted.
-    async fn with_meta(&self, f: impl FnOnce(&mut SessionMeta)) {
+    pub(super) async fn with_meta(&self, f: impl FnOnce(&mut SessionMeta)) {
         let lock = self.locks.lock_for(self.session_id);
         let _g = lock.lock().await;
         if self.locks.is_deleted(self.session_id) {
@@ -172,7 +198,7 @@ fn last_assistant(records: &[MessageRecord]) -> Option<&AssistantMessage> {
     }
 }
 
-pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[String]) {
+pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &[String]) {
     let paths = ctx.paths;
     let cfg = match load_config(paths) {
         Ok(c) => c,
@@ -186,6 +212,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         Ok(m) => m,
         Err(e) => return ctx.fail(e).await,
     };
+    ctx.model = TurnModel::new(paths, &model, None);
+    let ctx = ctx;
     let ctx_len = if meta.model.ctx > 0 { meta.model.ctx } else { model.default_ctx };
     let ep = match endpoint_for(paths, &cfg, ctx.creds, &model) {
         Ok(ep) => ep,
@@ -265,6 +293,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             }))
             .await?;
             user_saved = true;
+            private::allow_mentioned(&ctx, mentions).await;
         }
 
         let meta = get_meta(paths, ctx.session_id).map_err(|e| e.to_string())?;
@@ -621,8 +650,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     }
                     continue;
                 }
-                let force_ask = asks_for_install(&ctx, &cfg, tc);
-                match authorize_tool(&ctx, tc, round_idx, &stop, force_ask).await {
+                match authorize_tool(&ctx, tc, round_idx, &stop).await {
                     Authorized::Finished(rec) => slots[i] = Some(rec),
                     Authorized::Ready(mut rec, def) => match def.name {
                         "list_models" => {
@@ -945,22 +973,31 @@ fn has_markup(v: &Value, markers: &[String]) -> bool {
 /// With `guards.ask_on_installs`, a `run_command` / `run_python` call flagged
 /// as installing or downloading asks even when its group is `auto`
 /// (05-agent §5, decision 0038).
-pub(super) fn asks_for_install(ctx: &TurnCtx<'_>, cfg: &crate::profile::config::AppConfig, tc: &Value) -> bool {
-    if !cfg.guards.ask_on_installs {
-        return false;
-    }
-    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-    let raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-    crate::tools::exec_web::installs_flagged(ctx.paths, name, raw)
+fn asks_for_install(ctx: &TurnCtx<'_>, rec: &ToolCallRecord) -> bool {
+    load_config(ctx.paths).unwrap_or_default().guards.ask_on_installs && crate::tools::exec_web::installs_flagged(ctx.paths, &rec.name, &rec.args)
 }
 
 /// Permission step: fresh level check, and an approval card when the level
-/// is `ask` (or `force_ask`, e.g. a first cloud delegation).
-pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken, force_ask: bool) -> Authorized {
-    match check_tool(ctx, tc, round_idx).await {
-        Ok(checked) => approve_tool(ctx, checked, round_idx, stop, force_ask, None).await,
-        Err(rec) => Authorized::Finished(*rec),
-    }
+/// is `ask`, or when something in the call asks whatever the level is.
+pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken) -> Authorized {
+    let checked = match check_tool(ctx, tc, round_idx).await {
+        Ok(c) => c,
+        Err(rec) => return Authorized::Finished(*rec),
+    };
+    let private = private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to).await;
+    let force_ask = asks_for_install(ctx, &checked.rec);
+    approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await
+}
+
+/// What a call's approval card is about, beyond the call itself.
+#[derive(Default)]
+struct Card {
+    /// Shown even on `auto` (e.g. a first cloud delegation).
+    force_ask: bool,
+    /// Private files a cloud model would see: these always ask.
+    private: Option<private::Ask>,
+    /// More fields for the preview.
+    preview: Option<Value>,
 }
 
 /// A call whose arguments are readable and whose group is not off.
@@ -1032,8 +1069,10 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
     Ok(Checked { rec, def, level })
 }
 
-/// The approval card, when one is due. `preview`: fields added to the card's.
-async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, force_ask: bool, preview: Option<Value>) -> Authorized {
+/// The approval card, when one is due.
+async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, about: Card) -> Authorized {
+    let Card { force_ask, private, preview } = about;
+    let force_ask = force_ask || private.is_some();
     let Checked { mut rec, def, level } = checked;
     let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group);
     let cfg = load_config(ctx.paths).unwrap_or_default();
@@ -1056,7 +1095,10 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
         }
         let approval_id = handle.approval_id.clone();
         let mut card = build_approval_preview(ctx.paths, ctx.session_id, &name, &args);
-        if let Some(more) = preview {
+        if let Some(ask) = &private {
+            ctx.ctrl.set_approval_in_chat(&approval_id, &ask.offers);
+        }
+        for more in preview.into_iter().chain(private.as_ref().map(|a| a.preview(ctx))) {
             crate::profile::defaults::merge_json(&mut card, more);
         }
         ctx.send(
@@ -1073,7 +1115,7 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
         )
         .await;
         let approved = handle.rx.await.unwrap_or(false);
-        ctx.ctrl.pop_approval(&approval_id);
+        let in_chat = ctx.ctrl.pop_approval(&approval_id);
         if stop.is_cancelled() {
             rec.status = ToolStatus::Cancelled;
             rec.output = "Cancelled by user.".to_string();
@@ -1083,6 +1125,9 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
             rec.status = ToolStatus::Declined;
             rec.output = "The user declined this action. Don't try it again unless they ask.".to_string();
             return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        }
+        if let (Some(ask), Some(what)) = (&private, in_chat) {
+            ask.remember(ctx, &what).await;
         }
     }
     Authorized::Ready(rec, def)
@@ -1116,7 +1161,8 @@ async fn authorize_delegate(
     }
     let force_ask = subagent::needs_cloud_confirmation(ctx, &checked.rec.args);
     let preview = changes.as_ref().map(|c| json!({ "changes": c.preview() }));
-    match approve_tool(ctx, checked, round_idx, stop, force_ask, preview).await {
+    let private = private::ask_for(ctx, "delegate", &checked.rec.args, &subagent::sends_to(ctx, &checked.rec.args)).await;
+    match approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, preview }).await {
         Authorized::Finished(rec) => Err(Box::new(rec)),
         // Checked again: a setting may have changed while the card waited.
         Authorized::Ready(rec, _) => match subagent::plan(ctx, model, ep, &rec.args) {
@@ -1181,7 +1227,8 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
         if checkpoint_before(ctx, &name, &args).await {
             rec.checkpoint = Some(ctx.turn_id.clone());
         }
-        dispatch_tool(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl).await
+        let closed: Option<Arc<dyn crate::tools::files::Closed>> = if name == "search_files" { Some(Arc::new(private::ClosedFiles::of(ctx))) } else { None };
+        dispatch_tool_with(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl, closed).await
     };
     rec.status = if stop.is_cancelled() {
         ToolStatus::Cancelled

@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
 import { leftNote, withFileRetry } from '../ui/retry';
-import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
+import type { ApproveExtra, ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
 import { confirmDialog } from '../ui/dialog';
@@ -414,11 +414,11 @@ export function useChatTurn({
     await api.answerQuestion(turnId, questionId, answer);
   };
 
-  /** With `alwaysAllow`, saves that entry first (05 §5); a refusal throws. */
-  const approve = async (approvalId: string, approved: boolean, alwaysAllow?: string) => {
+  /** With `extra.alwaysAllow`, saves that entry first (05 §5); a refusal throws. */
+  const approve = async (approvalId: string, approved: boolean, extra?: ApproveExtra) => {
     const turnId = liveRef.current?.turnId;
     if (!turnId) return;
-    await api.approveTool(turnId, approvalId, approved, alwaysAllow);
+    await api.approveTool(turnId, approvalId, approved, extra);
   };
 
   /** Send the turn whose model failed to load again (after a fix). */

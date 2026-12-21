@@ -9,6 +9,7 @@ mod keep;
 mod locks;
 pub mod messages;
 pub mod migrate;
+pub mod private;
 mod recap;
 mod sandbox;
 pub mod schema;

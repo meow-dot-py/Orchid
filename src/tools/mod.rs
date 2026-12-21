@@ -444,6 +444,18 @@ pub async fn dispatch_tool(
     args: &Value,
     ctrl: &ExecutionController,
 ) -> Value {
+    dispatch_tool_with(paths, session_id, name, args, ctrl, None).await
+}
+
+/// `closed`: files `search_files` must leave out (05 §5.1).
+pub async fn dispatch_tool_with(
+    paths: &RuntimePaths,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+    ctrl: &ExecutionController,
+    closed: Option<std::sync::Arc<dyn files::Closed>>,
+) -> Value {
     let cfg = load_config(paths).unwrap_or_default();
     let limits = cfg.limits;
     let github_raw = cfg.guards.fetch_github_raw;
@@ -501,7 +513,7 @@ pub async fn dispatch_tool(
             let case_insensitive = args.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false);
             let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             tokio::task::spawn_blocking(move || {
-                let o = files::SearchOpts { glob: glob.as_deref(), root: root.as_deref(), path: path.as_deref(), case_insensitive, context };
+                let o = files::SearchOpts { glob: glob.as_deref(), root: root.as_deref(), path: path.as_deref(), case_insensitive, context, closed: closed.as_deref() };
                 files::run_search_files_opts(&p, &sid, &pattern, &o)
             })
                 .await
@@ -602,10 +614,12 @@ pub async fn dispatch_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // Said even when the rest was cut.
+            let note = val.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "output".to_string(),
-                    Value::String(truncate_output(&out, output_cap)),
+                    Value::String(truncate_output(&out, output_cap) + &note),
                 );
             }
             val

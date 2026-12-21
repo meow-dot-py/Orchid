@@ -148,6 +148,10 @@ struct ApprovalEntry {
     group: String,
     /// The command a `run_command` approval would run (for Always allow).
     command: Option<String>,
+    /// What "in this chat" can mean on a private-file card (05-agent §5.1).
+    in_chat: Vec<String>,
+    /// Which of those the user picked.
+    picked: Option<String>,
     tx: Option<oneshot::Sender<bool>>,
 }
 
@@ -328,6 +332,8 @@ impl ExecutionController {
                 session_id: session_id.to_string(),
                 group: group.to_string(),
                 command: None,
+                in_chat: Vec::new(),
+                picked: None,
                 tx: Some(tx),
             },
         );
@@ -352,6 +358,27 @@ impl ExecutionController {
         Some((sid.clone(), e.command.clone()))
     }
 
+    /// What the card offers to remember: `file`, `folder`.
+    pub fn set_approval_in_chat(&self, approval_id: &str, offers: &[&str]) {
+        if let Some(e) = self.inner.lock().unwrap().approvals.get_mut(approval_id) {
+            e.in_chat = offers.iter().map(|s| s.to_string()).collect();
+        }
+    }
+
+    /// Note the user's "in this chat" on an approval still waiting in
+    /// `turn_id`'s session. `None`: no such approval; `Some(false)`: its card
+    /// doesn't offer that.
+    pub fn pick_in_chat(&self, turn_id: &str, approval_id: &str, what: &str) -> Option<bool> {
+        let sid = self.session_of_turn(turn_id)?;
+        let mut guard = self.inner.lock().unwrap();
+        let e = guard.approvals.get_mut(approval_id).filter(|e| e.session_id == sid && e.tx.is_some())?;
+        let offered = e.in_chat.iter().any(|o| o == what);
+        if offered {
+            e.picked = Some(what.to_string());
+        }
+        Some(offered)
+    }
+
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
         let mut guard = self.inner.lock().unwrap();
         if let Some(entry) = guard.approvals.get_mut(approval_id) {
@@ -363,9 +390,10 @@ impl ExecutionController {
         false
     }
 
-    pub fn pop_approval(&self, approval_id: &str) {
+    /// Forget an answered approval; returns what the user asked to remember.
+    pub fn pop_approval(&self, approval_id: &str) -> Option<String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.approvals.remove(approval_id);
+        guard.approvals.remove(approval_id).and_then(|e| e.picked)
     }
 
     pub fn revoke_disabled(&self, session_id: &str, permissions: &PermissionMap, plan_mode: bool) {

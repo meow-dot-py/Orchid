@@ -4834,6 +4834,7 @@ async fn test_hooks_close_every_way_to_read() {
     let closed = json!({ "tools": ["files_read"], "paths": ["@/secrets/**", "vault.txt"], "block": "Closed.", "folder": folder });
     set_hooks(&h, json!([hook("vault", "before_tool", closed)])).await;
     assert_ne!(h.get("/hooks").await["hooks"][0]["folder"], folder, "saved as the real path");
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut ways = vec![
         call("read_file", json!({ "path": "@/secrets/k.txt" })),
         call("edit_file", json!({ "path": "@/secrets/k.txt", "old_text": "a\n", "new_text": "A\n" })),

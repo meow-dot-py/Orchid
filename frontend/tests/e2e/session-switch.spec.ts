@@ -1041,6 +1041,8 @@ test('hooks: make, order, see them work, settle a changed file', async ({ page, 
     await expect(field('Name')).toHaveValue('Close a folder');
     await expect(field('Where')).toHaveValue('');
     await field('Which files').fill('*.env, @/secrets/**');
+    await expect(form).toContainText('own line');
+    await field('Which files').fill('*.env\n@/secrets/**');
     await form.getByRole('button', { name: 'Save hook' }).click();
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toContainText('*.env, @/secrets/**');
@@ -1069,6 +1071,33 @@ test('hooks: make, order, see them work, settle a changed file', async ({ page, 
     await rows.first().getByRole('button', { name: 'Edit' }).click();
     await field('Name').fill('Final check');
     await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows.first()).toContainText('Final check');
+
+    // The list changes under an open form: the form keeps what was typed and
+    // saves over its own hook, or says that it is gone.
+    const list = async () => (await (await request.get('/api/hooks')).json()).hooks;
+    const names = async () => (await list()).map((h: { name: string }) => h.name);
+    await rows.first().getByRole('button', { name: 'Edit' }).click();
+    await field('Name').fill('Last check');
+    await page.getByRole('button', { name: 'Move Close a folder up' }).click();
+    await expect.poll(names).toEqual(['Close a folder', 'Final check']);
+    await expect(field('Name')).toHaveValue('Last check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toHaveCount(0);
+    expect(await names()).toEqual(['Close a folder', 'Last check']);
+    await rows.nth(1).getByRole('button', { name: 'Edit' }).click();
+    await field('Name').fill('Final check');
+    const both = await list();
+    await request.put('/api/hooks', { data: { was: both, now: [both[0]] } });
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(field('Name')).toHaveValue('Final check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toContainText('removed in the meantime');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(2);
+    expect(await names()).toEqual(['Close a folder', 'Final check']);
+    await page.getByRole('button', { name: 'Move Final check up' }).click();
     await expect(rows.first()).toContainText('Final check');
     await page.keyboard.press('Escape');
 
@@ -1115,6 +1144,20 @@ test('hooks: make, order, see them work, settle a changed file', async ({ page, 
     await expect(box.getByRole('button', { name: 'Use the file' })).toBeDisabled();
     await expect(rows).toHaveCount(0);
     await box.getByRole('button', { name: 'Remove them' }).click();
+    await expect(page.getByText('None yet.')).toBeVisible();
+
+    // Something that is no hook, and a saved copy that is broken: shown, and
+    // there is a way out.
+    await page.keyboard.press('Escape');
+    writeFileSync(file, '{"hooks":[null]}');
+    await openHooks();
+    await expect(box).toContainText('is not a hook');
+    await page.keyboard.press('Escape');
+    writeFileSync(file, '{"hooks":[]}');
+    writeFileSync(saved, '{');
+    await openHooks();
+    await expect(box).toContainText('no tool runs');
+    await box.getByRole('button', { name: 'Start without hooks' }).click();
     await expect(page.getByText('None yet.')).toBeVisible();
   } finally {
     rmSync(file, { force: true });

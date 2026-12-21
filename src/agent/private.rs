@@ -10,6 +10,7 @@ use crate::profile::hooks::Hook;
 use crate::tools::files::WhyClosed;
 use serde_json::{json, Value};
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 /// The private files of a call, not yet allowed in this chat.
 pub(super) struct Ask {
@@ -33,11 +34,19 @@ fn checker(ctx: &TurnCtx<'_>, providers: &[String]) -> Option<Checker> {
 /// Which private files a call would send, and to whom. `args`: after their
 /// cleanup. `providers`: of the model that gets the result, and for a
 /// sub-agent also of the main one, which gets its answer.
-pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, providers: &[String]) -> Option<Ask> {
+/// Stop ends the wait; the call is then cancelled, not run.
+pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, providers: &[String], stop: &CancellationToken) -> Option<Ask> {
     let c = checker(ctx, providers)?;
     let (tool, args) = (name.to_string(), args.clone());
     // It reads rule files, and for a command looks for every word on disk.
-    let files = tokio::task::spawn_blocking(move || files_of(&c, &tool, &args)).await.ok()?;
+    let looking = tokio::task::spawn_blocking(move || files_of(&c, &tool, &args));
+    let files = tokio::select! {
+        _ = stop.cancelled() => return None,
+        // A check that broke asks: it can't say that nothing is private.
+        found = looking => found.unwrap_or_else(|_| {
+            vec![PrivateFile { shown: "(Orchid could not check which files this reads)".into(), why: Why::Named, abs: None, is_dir: false, folder: None }]
+        }),
+    };
     if files.is_empty() {
         return None;
     }

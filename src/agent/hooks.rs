@@ -61,6 +61,18 @@ struct Named {
     abs: Option<PathBuf>,
 }
 
+/// Characters a `.cmd` or `.bat` acts on when PowerShell hands it a file's
+/// name: `x&calc.js` would start `calc`.
+const CMD_CHARS: &[char] = &['&', '^', '%'];
+
+impl Named {
+    /// May a command get this file's name? Only the part inside the root
+    /// counts: the user chose the rest.
+    fn unsafe_name(&self) -> bool {
+        cfg!(windows) && self.names.last().is_some_and(|n| n.contains(CMD_CHARS))
+    }
+}
+
 fn named(paths: &RuntimePaths, meta: &SessionMeta, raw: &str) -> Named {
     let clean = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').trim().replace('\\', "/");
     let written = if clean.starts_with("@/") || clean.starts_with("files/") { clean } else { format!("files/{clean}") };
@@ -92,6 +104,18 @@ fn real_path(abs: &Path) -> PathBuf {
         rest.push(if cfg!(windows) { name.trim_end_matches(['.', ' ']).to_string() } else { name.into_owned() });
         at = parent;
     }
+}
+
+/// What a call names, with the file a skill reads: that one can be in the
+/// linked folder.
+fn files_of(m: &Moments<'_>, rec: &ToolCallRecord) -> Vec<Named> {
+    let (paths, meta) = (m.ctx.paths, &m.meta);
+    if rec.name == "load_skill" {
+        let real = crate::profile::skills::file_asked_for(paths, meta, &rec.args).map(|p| strip_verbatim(&p));
+        let inside = real.and_then(|p| Some(p.strip_prefix(workspace::linked_dir(meta)?).ok()?.to_string_lossy().replace('\\', "/")));
+        return inside.into_iter().map(|rel| named(paths, meta, &format!("@/{rel}"))).collect();
+    }
+    files_in(&rec.name, &rec.args).iter().map(|raw| named(paths, meta, raw)).collect()
 }
 
 // ---- one hook -----------------------------------------------------------------
@@ -212,7 +236,7 @@ impl<'a> Moments<'a> {
     }
 
     /// Run a command hook. `more` joins the fields every hook gets.
-    async fn run(&self, h: &Hook, command: &str, more: &Value, path: Option<&Path>, on_failure: HookState) -> Ran {
+    async fn run(&self, h: &Hook, command: &str, more: &Value, files: &[Named], on_failure: HookState) -> Ran {
         let (ctx, paths) = (self.ctx, self.ctx.paths);
         self.say(&h.name, "running", None).await;
         // What it changes belongs to the turn, like a command of the model's.
@@ -234,6 +258,8 @@ impl<'a> Moments<'a> {
         for (k, v) in more.as_object().into_iter().flatten() {
             input[k] = v.clone();
         }
+        // For a move or a copy, the new name.
+        let path = files.last().and_then(|f| f.abs.as_deref());
         let env = vec![
             ("ORCHID_HOOK_EVENT", self.on.as_str().to_string()),
             ("ORCHID_HOOK_TOOL", more.pointer("/tool/name").and_then(Value::as_str).unwrap_or("").to_string()),
@@ -242,6 +268,9 @@ impl<'a> Moments<'a> {
         let started = Instant::now();
         let result = match workspace_cwd(paths, ctx.session_id) {
             _ if self.stop.is_cancelled() => Ok((SubprocOutcome::Cancelled, String::new(), false)),
+            _ if files.iter().any(Named::unsafe_name) => {
+                Err("a file name with &, ^ or % could run as a command. Use a name without them.".to_string())
+            }
             Err(e) => Err(e),
             Ok(cwd) => {
                 let (exe, args) = shell_call(&cwd, command, self.on == Moment::BeforeTool);
@@ -274,10 +303,6 @@ fn blocked_by(name: &str, why: &str) -> String {
 fn tool_input(rec: &ToolCallRecord, files: &[Named]) -> Value {
     let paths: Vec<_> = files.iter().filter_map(|f| f.abs.as_ref()).map(|p| p.to_string_lossy()).collect();
     json!({ "name": rec.name, "group": find_tool_def(&rec.name).map(|d| d.group), "args": rec.args, "paths": paths })
-}
-
-fn files_of(m: &Moments<'_>, rec: &ToolCallRecord) -> Vec<Named> {
-    files_in(&rec.name, &rec.args).iter().map(|raw| named(m.ctx.paths, &m.meta, raw)).collect()
 }
 
 /// `before_tool`: `Err` is what the model gets instead of a result.
@@ -315,9 +340,7 @@ pub(super) async fn before_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, sto
                 return Err(blocked_by(&h.name, why));
             }
             Action::Command(command) => {
-                // For a move or a copy, the new name.
-                let path = files.last().and_then(|f| f.abs.as_deref());
-                let ran = m.run(&h, command, &json!({ "tool": tool_input(rec, &files) }), path, HookState::Blocked).await;
+                let ran = m.run(&h, command, &json!({ "tool": tool_input(rec, &files) }), &files, HookState::Blocked).await;
                 rec.hooks.push(m.record(&h.name, ran.state(HookState::Blocked), ran.ms, None));
                 if !ran.ok() {
                     return Err(blocked_by(&h.name, &ran.why()));
@@ -341,6 +364,24 @@ async fn say_left_out(m: &Moments<'_>, h: &Hook) {
     }
 }
 
+/// A file as it was, to see whether a hook changed it: its text, or its
+/// size and time.
+#[derive(PartialEq)]
+enum Seen {
+    Text(Vec<u8>),
+    Stamp(u64, Option<std::time::SystemTime>),
+}
+
+impl Seen {
+    fn of(path: &Path, with_text: bool) -> Option<Self> {
+        if with_text {
+            return std::fs::read(path).ok().map(Self::Text);
+        }
+        let md = path.metadata().ok()?;
+        Some(Self::Stamp(md.len(), md.modified().ok()))
+    }
+}
+
 /// `after_tool`: the tool ran, whether it worked or not.
 pub(super) async fn after_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, stop: &CancellationToken) {
     if !matches!(rec.status, ToolStatus::Done | ToolStatus::Error | ToolStatus::Timeout) || stop.is_cancelled() {
@@ -357,15 +398,19 @@ pub(super) async fn after_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, stop
     if hooks.is_empty() {
         return;
     }
-    let path = files.last().and_then(|f| f.abs.clone());
     // A formatter would make the model's next edit miss.
-    let written = path.clone().filter(|_| find_tool_def(&rec.name).is_some_and(|d| d.group == "files_write"));
-    let content = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::read(p).ok());
-    let before = content(&written);
+    let written = files.last().and_then(|f| f.abs.clone()).filter(|_| find_tool_def(&rec.name).is_some_and(|d| d.group == "files_write"));
+    // A copy can be huge; what the model wrote is not.
+    let with_text = matches!(rec.name.as_str(), "write_file" | "edit_file");
+    let look = || {
+        let written = written.clone();
+        async move { tokio::task::spawn_blocking(move || Seen::of(&written?, with_text)).await.ok().flatten() }
+    };
+    let before = look().await;
     let input = json!({ "tool": tool_input(rec, &files), "result": { "status": rec.status, "exit_code": rec.exit_code, "output": rec.output } });
     for h in hooks {
         let Action::Command(command) = &h.action else { continue };
-        let ran = m.run(&h, command, &input, path.as_deref(), HookState::Failed).await;
+        let ran = m.run(&h, command, &input, &files, HookState::Failed).await;
         rec.hooks.push(m.record(&h.name, ran.state(HookState::Failed), ran.ms, None));
         if stop.is_cancelled() {
             break;
@@ -376,7 +421,7 @@ pub(super) async fn after_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, stop
             rec.hook_text.push_str(&format!("\n{}", block(&h.name, failed, &text)));
         }
     }
-    if before.is_some() && content(&written) != before {
+    if before.is_some() && look().await != before {
         rec.hook_text.push_str("\nThe hook changed this file: read it again before editing it.");
     }
 }
@@ -404,7 +449,7 @@ pub(super) async fn turn_end(ctx: &TurnCtx<'_>, at_limit: bool, again: bool, run
     let mut for_model = Vec::new();
     for h in hooks.iter().filter(|h| h.matches_file(&[]) || changed.iter().any(|(p, _)| h.matches_file(std::slice::from_ref(p)))) {
         let Action::Command(command) = &h.action else { continue };
-        let ran = m.run(h, command, &input, None, HookState::Failed).await;
+        let ran = m.run(h, command, &input, &[], HookState::Failed).await;
         let text = if ran.ok() { ran.out.clone() } else { ran.why() };
         runs.push(m.record(&h.name, ran.state(HookState::Failed), ran.ms, Some(text.clone())));
         if stop.is_cancelled() {
@@ -434,7 +479,7 @@ pub(super) async fn chat_start(ctx: &TurnCtx<'_>, runs: &mut Vec<HookRun>, stop:
     let mut said = Vec::new();
     for h in hooks {
         let Action::Command(command) = &h.action else { continue };
-        let ran = m.run(&h, command, &json!({}), None, HookState::Failed).await;
+        let ran = m.run(&h, command, &json!({}), &[], HookState::Failed).await;
         let text = if ran.ok() { ran.out.clone() } else { ran.why() };
         runs.push(m.record(&h.name, ran.state(HookState::Failed), ran.ms, Some(text.clone())));
         if stop.is_cancelled() {

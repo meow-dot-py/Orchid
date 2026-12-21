@@ -79,7 +79,9 @@ const blank = (folder: string): HookEntry => ({ name: '', on: 'before_tool', too
 
 export function HooksSection({ config, linkedFolder, onToast }: { config: AppConfig; linkedFolder: string; onToast: (m: string) => void }) {
   const [info, setInfo] = useState<HooksInfo | null>(null);
-  const [editing, setEditing] = useState<{ index: number | null; draft: HookEntry } | null>(null);
+  // `id`: the hook being edited, found again when it is saved, since the list
+  // can change meanwhile. `null`: a new one. `key`: one per opened form.
+  const [editing, setEditing] = useState<{ key: number; id: string | null; draft: HookEntry } | null>(null);
   const [problem, setProblem] = useState<{ field: string; reason: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -120,14 +122,24 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
     [next[i], next[i + by]] = [next[i + by], next[i]];
     void save(next);
   };
-  const open = (index: number | null, draft: HookEntry) => {
+  const open = (id: string | null, draft: HookEntry) => {
     setProblem(null);
-    setEditing({ index, draft });
+    setEditing((was) => ({ key: (was?.key ?? 0) + 1, id, draft }));
+  };
+  const saveForm = async (h: HookEntry) => {
+    if (!editing) return;
+    const at = editing.id === null ? info.hooks.length : info.hooks.findIndex((x) => x.id === editing.id);
+    if (at < 0) {
+      setEditing({ ...editing, id: null });
+      setProblem({ field: '', reason: 'This hook was removed in the meantime. Save again to add it as a new one.' });
+      return;
+    }
+    if (await save(editing.id === null ? [...info.hooks, h] : replaceAt(at, h), h)) setEditing(null);
   };
   const start = linkedFolder;
   const form = editing && (
     <HookForm
-      key={editing.draft.id || String(editing.index)}
+      key={`form-${editing.key}`}
       first={editing.draft}
       info={info}
       linkedFolder={linkedFolder}
@@ -135,9 +147,7 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
       problem={problem}
       busy={busy}
       onCancel={() => setEditing(null)}
-      onSave={async (h) => {
-        if (await save(editing.index === null ? [...info.hooks, h] : replaceAt(editing.index, h), h)) setEditing(null);
-      }}
+      onSave={saveForm}
     />
   );
 
@@ -152,10 +162,9 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
       {info.saved && (
         <div className="space-y-1.5">
           {info.hooks.length === 0 && !editing && <div className="px-2 text-[11px] text-obsidian-muted">None yet.</div>}
-          {info.hooks.map((h, i) =>
-            editing?.index === i ? (
-              form
-            ) : (
+          {/* One array, so the form keeps what was typed when its place changes. */}
+          {[
+            ...info.hooks.map((h, i) => editing && h.id === editing.id ? form : (
               <div key={h.id || i} data-testid="hook-row" className="flex items-start gap-2.5 rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
                 <input
                   type="checkbox"
@@ -179,7 +188,7 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
                   <button type="button" title="Later" aria-label={`Move ${h.name} down`} disabled={busy || i === info.hooks.length - 1} onClick={() => move(i, 1)} className="hover:text-obsidian-text disabled:opacity-30">
                     <ArrowDown className="w-3.5 h-3.5" />
                   </button>
-                  <button type="button" disabled={busy} onClick={() => open(i, h)} className="hover:text-obsidian-text">
+                  <button type="button" disabled={busy} onClick={() => open(h.id ?? null, h)} className="hover:text-obsidian-text">
                     Edit
                   </button>
                   <button
@@ -187,7 +196,7 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
                     disabled={busy}
                     onClick={async () => {
                       if (await confirmDialog({ title: `Remove "${h.name}"?`, body: 'It stops working now. You can also switch it off and keep it.', confirmLabel: 'Remove', danger: true })) {
-                        if (await save(info.hooks.filter((_, j) => j !== i))) setEditing(null);
+                        await save(info.hooks.filter((_, j) => j !== i));
                       }
                     }}
                     className="hover:text-orchid-crimson"
@@ -196,11 +205,10 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
                   </button>
                 </div>
               </div>
-            )
-          )}
-          {editing ? (
-            editing.index === null && form
-          ) : (
+            )),
+            editing && !info.hooks.some((h) => h.id === editing.id) ? form : null,
+          ]}
+          {!editing && (
             <div className="flex items-center gap-2 pt-1">
               <button type="button" onClick={() => open(null, blank(start))} className={btnCls}>
                 <Plus className="w-3.5 h-3.5" /> New hook
@@ -234,7 +242,7 @@ export function HooksSection({ config, linkedFolder, onToast }: { config: AppCon
 function SettleBox({ info, busy, onSave }: { info: HooksInfo; busy: boolean; onSave: (now: HookEntry[]) => void }) {
   const { file, saved, hooks, problems } = info;
   if (saved && !file && !problems.length) return null;
-  const wanted = saved ? file?.hooks : file ? undefined : hooks;
+  const wanted = saved ? file?.hooks : file && !hooks.length ? undefined : hooks;
   const words = { added: 'New in the file', removed: 'Not in the file', changed: 'Changed in the file' };
   const shown: Difference[] = saved
     ? file?.hooks
@@ -245,7 +253,7 @@ function SettleBox({ info, busy, onSave }: { info: HooksInfo; busy: boolean; onS
     <div data-testid="hooks-settle" className="mb-4 rounded-lg border border-orchid-amber/40 bg-orchid-amber/5 p-3 space-y-2 text-[11.5px] text-obsidian-text">
       <div>
         {file?.error
-          ? `The hooks file can't be read: ${file.error}. ${saved ? 'The hooks you saved stay in force.' : 'Until this is settled no tool runs.'}`
+          ? `The hooks can't be read: ${file.error}. ${saved ? 'The hooks you saved stay in force.' : 'Until this is settled no tool runs.'}`
           : !saved
             ? "These hooks come from the file, and nobody has saved them on this PC. The ones that block already work. Commands don't run until you say so, and the calls they would check are blocked."
             : file
@@ -278,7 +286,7 @@ function SettleBox({ info, busy, onSave }: { info: HooksInfo; busy: boolean; onS
             Use the file
           </button>
           <button type="button" disabled={busy} onClick={() => onSave(saved ? hooks : [])} className={btnCls}>
-            {saved ? 'Put back the saved ones' : 'Remove them'}
+            {saved ? 'Put back the saved ones' : hooks.length ? 'Remove them' : 'Start without hooks'}
           </button>
         </div>
       )}
@@ -306,7 +314,7 @@ function HookForm({
   onSave: (h: HookEntry) => Promise<void>;
 }) {
   const [h, setH] = useState<HookEntry>(first);
-  const [files, setFiles] = useState((first.paths || []).join(', '));
+  const [files, setFiles] = useState((first.paths || []).join('\n'));
   const [blocks, setBlocks] = useState(first.command === undefined || first.command === null);
   const set = (patch: Partial<HookEntry>) => setH((prev) => ({ ...prev, ...patch }));
   const err = (field: string) => (problem?.field === field ? problem.reason : null);
@@ -318,7 +326,7 @@ function HookForm({
   const command = h.command || '';
   const submit = () => {
     const out: HookEntry = { ...h, name: h.name.trim() };
-    const paths = files.split(/[,\n]/).map((p) => p.trim()).filter(Boolean);
+    const paths = files.split('\n').map((p) => p.trim()).filter(Boolean);
     delete out.state;
     delete out.tools;
     delete out.paths;
@@ -382,11 +390,16 @@ function HookForm({
           error={err('paths')}
           hint={
             h.on === 'turn_end'
-              ? 'Runs only if the answer changed one of these. Empty: always. For example *.rs, @/src/**'
-              : 'Empty: any call. *.rs is a file name, @/secrets/** a place in the linked folder, files/** the chat’s own files. Commands name no file, so they never match.'
+              ? 'One per line. Runs only if the answer changed one of these. Empty: always. For example *.rs or @/src/**'
+              : 'One per line. Empty: any call. *.rs is a file name, @/secrets/** a place in the linked folder, files/** the chat’s own files. Commands name no file, so they never match.' + (canBlock ? ' Reading a file also counts when it is copied, moved, edited or given to a sub-agent.' : '')
           }
         >
-          <input value={files} onChange={(e) => setFiles(e.target.value)} placeholder="*.rs, @/secrets/**" className={inputCls} />
+          <textarea rows={2} spellCheck={false} value={files} onChange={(e) => setFiles(e.target.value)} placeholder={'*.rs\n@/secrets/**'} className={box} />
+          {files.includes(',') && (
+            <div className="text-[11px] text-orchid-amber" role="note">
+              A line is one pattern, commas included. Put each pattern on its own line.
+            </div>
+          )}
         </Field>
       )}
       <Field label="Where" error={err('folder')}>
@@ -443,7 +456,7 @@ function HookForm({
           />
           <p className="text-[11px] text-obsidian-muted leading-relaxed">
             Commands run with your Windows account, without asking each time, and so does the code they start, including files the agent wrote. What they print is sent to the model. A program that fails before the last line doesn't count as a failure unless you check{' '}
-            <code>$LASTEXITCODE</code>.
+            <code>$LASTEXITCODE</code>. On Windows a file whose name has &amp;, ^ or % is not given to a command: that counts as a failure, because a .cmd program could run part of the name.
           </p>
         </>
       )}

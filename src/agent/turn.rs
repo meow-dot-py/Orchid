@@ -611,7 +611,9 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
             }
             // The user's checks at the end of an answer (05 §18).
             if res.tool_calls.is_empty() && !stop.is_cancelled() {
-                let again = tools_allowed && hook_continues < cfg.limits.hook_continues;
+                // Without tools left it could fix nothing.
+                let tools_next = round_idx + 1 - free_rounds < max_rounds;
+                let again = tools_next && hook_continues < cfg.limits.hook_continues;
                 let failed = hooks::turn_end(&ctx, !tools_allowed, again, &mut hook_runs, &stop).await;
                 if let Some(text) = failed.filter(|_| !stop.is_cancelled()) {
                     hook_continues += 1;
@@ -1024,7 +1026,7 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         Ok(c) => c,
         Err(rec) => return Authorized::Finished(*rec),
     };
-    let private = private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to).await;
+    let private = private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await;
     let force_ask = asks_for_install(ctx, &checked.rec);
     approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await
 }
@@ -1134,6 +1136,15 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
     let Checked { mut rec, def, level } = checked;
     let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group);
     let cfg = load_config(ctx.paths).unwrap_or_default();
+    let cancelled = |mut rec: ToolCallRecord| async move {
+        rec.status = ToolStatus::Cancelled;
+        rec.output = "Cancelled by user.".to_string();
+        Authorized::Finished(finish_tool(ctx, round_idx, rec).await)
+    };
+    // Stop came while the checks before this ran.
+    if stop.is_cancelled() {
+        return cancelled(rec).await;
+    }
 
     // Always-allowed commands (05 §5, decision 0046): only on `ask`, only
     // for the command that would run, and never when something else asks.
@@ -1172,12 +1183,14 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
             }),
         )
         .await;
-        let approved = handle.rx.await.unwrap_or(false);
+        // Stop also ends a card made just after it.
+        let approved = tokio::select! {
+            _ = stop.cancelled() => false,
+            a = handle.rx => a.unwrap_or(false),
+        };
         let in_chat = ctx.ctrl.pop_approval(&approval_id);
         if stop.is_cancelled() {
-            rec.status = ToolStatus::Cancelled;
-            rec.output = "Cancelled by user.".to_string();
-            return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+            return cancelled(rec).await;
         }
         if !approved {
             rec.status = ToolStatus::Declined;
@@ -1220,7 +1233,7 @@ async fn authorize_delegate(
     }
     let force_ask = subagent::needs_cloud_confirmation(ctx, &checked.rec.args);
     let preview = changes.as_ref().map(|c| json!({ "changes": c.preview() }));
-    let private = private::ask_for(ctx, "delegate", &checked.rec.args, &subagent::sends_to(ctx, &checked.rec.args)).await;
+    let private = private::ask_for(ctx, "delegate", &checked.rec.args, &subagent::sends_to(ctx, &checked.rec.args), stop).await;
     match approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, preview }).await {
         Authorized::Finished(rec) => Err(Box::new(rec)),
         // Checked again: a setting may have changed while the card waited.

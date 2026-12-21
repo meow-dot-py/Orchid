@@ -2891,6 +2891,9 @@ async fn test_a_closed_chat_leaves_nothing_on_disk() {
     for incognito in [true, false] {
         let h = H::new().await;
         let sid = new_chat(&h, incognito).await;
+        // What a hook gets and prints goes with the chat too.
+        let echo = pick("[Console]::In.ReadToEnd()", "cat");
+        set_hooks(&h, json!([hook("echo", "after_tool", json!({ "tools": ["write_file"], "command": echo, "incognito": true, "timeout_s": 30 }))])).await;
         let temp_file = if cfg!(windows) {
             format!("Set-Content \"$env:TEMP\\{CANARY}.tmp\" {CANARY}")
         } else {
@@ -2911,6 +2914,7 @@ async fn test_a_closed_chat_leaves_nothing_on_disk() {
         let fin = h.finished(&t).await;
         let calls = fin["data"]["message"]["rounds"][0]["tool_calls"].as_array().unwrap().clone();
         assert!(calls.iter().all(|c| c["status"] == "done"), "{calls:?}");
+        assert!(out_of(&calls[0]).contains("<hook name=\"echo\">"), "{}", calls[0]);
         h.wait("auto title", |e| e["type"] == "session.updated" && e["session_id"] == sid.as_str() && e["data"]["session"]["title_is_provisional"] == false).await;
         h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": format!("About {CANARY}") })).send().await.unwrap();
 
@@ -4653,12 +4657,18 @@ async fn test_hooks_when_a_chat_starts() {
     assert!(users(streamed(&h).last().unwrap())[0].contains("HELLO-"));
 
     let sid = chat_with(&h, "m", None).await;
-    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    turn_with(&h, &sid, json!([]), vec![], no()).await;
     let first = users(streamed(&h).last().unwrap());
     assert!(first[0].contains("<hook name=\\\"hello\\\">\\nHELLO-") && first[1..].iter().all(|u| !u.contains("HELLO-")), "{first:?}");
     turn_with(&h, &sid, json!([]), vec![], no()).await;
     assert_eq!(users(streamed(&h).last().unwrap())[0], first[0], "the same bytes");
-    let said = first[0].split("HELLO-").nth(1).unwrap().split("\\n").next().unwrap().to_string();
+    let word = |first: &str| first.split("HELLO-").nth(1).unwrap().split("\\n").next().unwrap().to_string();
+    let was = word(&first[0]);
+    // The first message edited and sent again: it runs again.
+    h.post(&format!("/sessions/{sid}/truncate"), json!({ "keep_count": 0 })).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    let said = word(&users(streamed(&h).last().unwrap())[0]);
+    assert_ne!(said, was);
 
     let id = fin["data"]["message"]["id"].as_str().unwrap();
     let f: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": id })).await.json().await.unwrap();
@@ -4705,6 +4715,7 @@ async fn test_hooks_file_changed_outside() {
     let outside = [
         weaker("enabled", json!(false)),
         weaker("tools", json!(["shell"])),
+        weaker("paths", json!(["*.x"])),
         json!({ "hooks": [block, hook("planted", "turn_end", json!({ "command": "exit 1" }))] }).to_string(),
         json!({ "hooks": [] }).to_string(),
         "{ broken".into(),
@@ -4789,4 +4800,178 @@ async fn test_hooks_in_incognito_chats() {
     turn_with(&h, &sid, json!([]), vec![calc("1+3")], no()).await;
     assert_eq!(logged(&log), ["after_tool calc"; 3]);
     assert_eq!(notices(&h, "hooks_left_out"), 1);
+}
+
+/// Another way to `to`, as a link on Windows and elsewhere.
+fn link_folder(at: &std::path::Path, to: &std::path::Path) {
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+/// A hook for the folder as the user linked it, through a link, is for the
+/// chat, and closing it to reading closes every way to its text.
+#[tokio::test]
+async fn test_hooks_close_every_way_to_read() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    for (f, text) in [
+        ("secrets/k.txt", "a\nNEEDLE\nb\n"),
+        ("open/a.txt", "fine\n"),
+        (".claude/skills/dep/SKILL.md", "---\nname: dep\ndescription: d\n---\n\nbody\n"),
+        (".claude/skills/dep/vault.txt", "NEEDLE\n"),
+    ] {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    let linked = dir.path().join("proj");
+    link_folder(&linked, &repo);
+    h.c.put(h.url("/config")).json(&json!({ "skills_in_linked_folder": true })).send().await.unwrap();
+    let sid = chat_with(&h, "m", Some(&linked)).await;
+    let folder = h.get(&format!("/sessions/{sid}")).await["session"]["workspace"]["linked_folder"].clone();
+    let closed = json!({ "tools": ["files_read"], "paths": ["@/secrets/**", "vault.txt"], "block": "Closed.", "folder": folder });
+    set_hooks(&h, json!([hook("vault", "before_tool", closed)])).await;
+    let mut ways = vec![
+        call("read_file", json!({ "path": "@/secrets/k.txt" })),
+        call("edit_file", json!({ "path": "@/secrets/k.txt", "old_text": "a\n", "new_text": "A\n" })),
+        call("copy_file", json!({ "from": "@/secrets/k.txt", "to": "@/copy.txt" })),
+        call("move_file", json!({ "from": "@/secrets/k.txt", "to": "@/moved.txt" })),
+        call("load_skill", json!({ "name": "dep", "file": "vault.txt" })),
+    ];
+    // The short name Windows may give it.
+    #[cfg(windows)]
+    {
+        std::fs::write(repo.join("secrets/a long name.txt"), "NEEDLE").unwrap();
+        let ask = format!("for %I in (\"{}\") do @echo %~nxsI", repo.join("secrets").join("a long name.txt").display());
+        let out = std::os::windows::process::CommandExt::raw_arg(std::process::Command::new("cmd").arg("/c"), ask).output().unwrap();
+        let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!short.is_empty());
+        let closed_name = json!({ "tools": ["read_file"], "paths": ["a long name.txt"], "block": "Closed." });
+        let now = json!([h.get("/hooks").await["hooks"][0], hook("name", "before_tool", closed_name)]);
+        set_hooks(&h, now).await;
+        ways.push(call("read_file", json!({ "path": format!("@/secrets/{short}") })));
+    }
+    for way in ways {
+        let (_, fin) = turn_with(&h, &sid, json!([]), vec![way], no()).await;
+        let c = last_calls(&fin).remove(0);
+        assert!(c["status"] == "blocked" && !fin.to_string().contains("NEEDLE"), "{c}");
+    }
+    assert!(!repo.join("copy.txt").exists() && repo.join("secrets/k.txt").is_file());
+    // What isn't closed still works, into the closed folder too.
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![call("copy_file", json!({ "from": "@/open/a.txt", "to": "@/secrets/a.txt" })), call("load_skill", json!({ "name": "dep" }))], no()).await;
+    assert!(last_calls(&fin).iter().all(|c| c["status"] == "done"), "{fin}");
+}
+
+/// A `.cmd` program would run part of such a name.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_hooks_never_run_a_file_name() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("fmt.cmd"), "@echo off\r\necho formatted %1\r\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let runs = |on: &str| json!([hook("fmt", on, json!({ "tools": ["files_write"], "timeout_s": 20, "command": ".\\fmt.cmd $env:ORCHID_HOOK_PATH" }))]);
+    set_hooks(&h, runs("after_tool")).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x&md,pwned&.js", "1"), write("@/plain.js", "1")], no()).await;
+    let c = last_calls(&fin);
+    assert!(c[0]["hooks"][0]["state"] == "failed" && out_of(&c[0]).contains("could not start"), "{}", c[0]);
+    assert!(out_of(&c[1]).contains("formatted"), "{}", c[1]);
+    // A guard that can't start says no.
+    set_hooks(&h, runs("before_tool")).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/y&md,pwned&.js", "1")], no()).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "blocked");
+    assert!(!dir.path().join("pwned").exists() && !dir.path().join("y&md,pwned&.js").exists());
+}
+
+/// A generated folder's name excuses a file only when that is why git
+/// ignores it.
+#[tokio::test]
+async fn test_private_folders_with_a_generated_name_inside() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    std::fs::write(repo.join(".gitignore"), "private/\nbuild/\n*.log\n").unwrap();
+    let files = [("private/build/plan.md", 1), ("build/private/a.md", 0), ("build/a.md", 0), ("a.log", 1), ("private/plan.md", 1)];
+    for (f, _) in files {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), "x").unwrap();
+    }
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    for (f, asks) in files {
+        let (cards, _) = turn_with(&h, &sid, json!([]), vec![call("read_file", json!({ "path": format!("@/{f}") }))], no()).await;
+        assert_eq!(cards.len(), asks, "{f}");
+    }
+}
+
+/// Stop while a long command is looked through for private files: no card
+/// comes after it, and the turn ends.
+#[tokio::test]
+async fn test_stop_while_a_command_is_checked() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "run_python": "ask" } })).send().await.unwrap();
+    let words: Vec<String> = (0..40_000).map(|i| format!("word{i}")).collect();
+    let code = format!("open('out.txt','w').write('''{}''')", words.join(" "));
+    h.mock.script.lock().unwrap().extend([call("run_python", json!({ "code": code })), Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.wait("the round", |e| e["type"] == "turn.round_started" && e["turn_id"] == t.as_str()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    let fin = tokio::time::timeout(Duration::from_secs(10), h.finished(&t)).await.expect("the turn ends");
+    assert_eq!(fin["data"]["stop_reason"], "user");
+    assert!(!repo.join("out.txt").exists());
+    let cards = h.events.lock().unwrap().iter().filter(|e| e["type"] == "turn.approval_required").count();
+    assert_eq!(cards, 0);
+}
+
+/// No check at the end after Stop or a cut answer, nor another try when the
+/// model could not use a tool.
+#[tokio::test]
+async fn test_hooks_at_an_end_that_is_none() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    set_hooks(&h, json!([hook("t", "turn_end", json!({ "command": "exit 1" }))])).await;
+    let ran = |fin: &Value| fin["data"]["message"]["hooks"].as_array().map_or(0, Vec::len);
+    h.mock.script.lock().unwrap().push_back(Script::Length("cut"));
+    let t = h.send(&sid, "go", json!([])).await;
+    assert_eq!(ran(&h.finished(&t).await), 0);
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let t = h.send(&sid, "go", json!([])).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    assert_eq!(ran(&h.finished(&t).await), 0);
+    h.mock.script.lock().unwrap().clear();
+
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "max_tool_rounds": 1 } })).send().await.unwrap();
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![Script::Text("done")], no()).await;
+    assert_eq!((ran(&fin), &fin["data"]["stop_reason"], notices(&h, "hook_failed")), (1, &json!("done"), 1), "{fin}");
+}
+
+/// Past its time a hook ends with all it started, even what it left behind
+/// holding its output.
+#[tokio::test]
+async fn test_a_hook_leaves_nothing_running() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let calc = || vec![call("calc", json!({ "expression": "1+1" }))];
+    let guard = |command: &str, timeout_s: u64| json!([hook("g", "before_tool", json!({ "tools": ["calc"], "timeout_s": timeout_s, "command": command }))]);
+    set_hooks(&h, guard(pick("cmd /c \"ping -n 7 127.0.0.1 >nul & echo x > late.txt\"", "sh -c 'sleep 6; echo x > late.txt'"), 3)).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), calc(), no()).await;
+    assert!(out_of(&last_calls(&fin)[0]).contains("timed out after 3 s"), "{fin}");
+    let start = Instant::now();
+    set_hooks(&h, guard(pick("Start-Process -NoNewWindow cmd -ArgumentList '/c','ping -n 30 127.0.0.1 & echo x > late.txt'; exit 0", "(sleep 30; echo x > late.txt) & exit 0"), 25)).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), calc(), no()).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "done", "{fin}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!dir.path().join("late.txt").exists());
+    let tmp = std::fs::read_dir(h.paths.chat_tmp_dir(&sid)).map_or(0, |d| d.count());
+    assert_eq!(tmp, 0, "nothing of it stays in the chat's temporary folder");
 }

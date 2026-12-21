@@ -197,12 +197,18 @@ impl Checker {
         None
     }
 
-    /// In a folder that tools generate: ignored for being big.
+    /// Ignored for being in a folder that tools generate: the outermost
+    /// ignored folder is one, or is inside one. `build/` in an ignored
+    /// `private/` is as private as the rest of it.
     fn generated(&self, root_dir: &Path, rel: &str, is_dir: bool, rules: &GitIgnore) -> bool {
-        let folders = if is_dir { rel } else { rel.rsplit_once('/').map_or("", |(f, _)| f) };
-        folders.split('/').any(|f| self.names.is_generated(f))
-            // The whole root is ignored, for being one of those or inside one.
-            || (rules.ignored_folder(rel, is_dir) == Some("") && root_dir.iter().any(|f| self.names.is_generated(&f.to_string_lossy())))
+        let any = |folders: &str| folders.split('/').any(|f| self.names.is_generated(f));
+        match rules.ignored_folder(rel, is_dir) {
+            // The whole root is ignored.
+            Some("") => root_dir.iter().any(|f| self.names.is_generated(&f.to_string_lossy())),
+            Some(folder) => any(folder),
+            // Only the file itself is.
+            None => any(rel.rsplit_once('/').map_or("", |(f, _)| f)),
+        }
     }
 
     pub fn is_allowed(&self, f: &PrivateFile) -> bool {
@@ -284,6 +290,29 @@ fn python_strings(code: &str) -> Vec<String> {
         .collect()
 }
 
+/// The chat's two roots, found once for all the words of a command.
+struct Roots {
+    linked: Option<PathBuf>,
+    files: Option<PathBuf>,
+}
+
+impl Roots {
+    fn of(c: &Checker) -> Self {
+        let files = workspace::resolve(&c.paths, &c.meta, "files/", true).ok().map(|w| w.root_dir);
+        Self { linked: workspace::linked_dir(&c.meta), files }
+    }
+
+    /// One look on disk: most words of a command are no file, and resolving
+    /// a path takes many.
+    fn has(&self, raw: &str) -> bool {
+        let (root, rel) = match raw.strip_prefix("@/") {
+            Some(rel) => (&self.linked, rel),
+            None => (&self.files, raw.strip_prefix("files/").unwrap_or(raw)),
+        };
+        !rel.starts_with('/') && root.as_ref().is_some_and(|r| r.join(rel.trim_matches(['"', '\'', '`'])).exists())
+    }
+}
+
 impl Checker {
     /// Private files a `run_command` or `run_python` text names (05 §5.1):
     /// words, not a parser of the language.
@@ -299,13 +328,14 @@ impl Checker {
             let parts = pieces(text, &mut words);
             words.extend(parts);
         }
+        let roots = Roots::of(self);
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<PrivateFile> = Vec::new();
         for w in words {
             if w.is_empty() || w.len() > 1024 || !seen.insert(w.clone()) {
                 continue;
             }
-            for f in self.named_by(&w) {
+            for f in self.named_by(&w, &roots) {
                 if !out.iter().any(|o| o.shown == f.shown) {
                     out.push(f);
                 }
@@ -314,7 +344,7 @@ impl Checker {
         out
     }
 
-    fn named_by(&self, word: &str) -> Vec<PrivateFile> {
+    fn named_by(&self, word: &str, roots: &Roots) -> Vec<PrivateFile> {
         let slashed = word.contains(['/', '\\']);
         if word.starts_with('$') && !slashed {
             return Vec::new();
@@ -326,15 +356,16 @@ impl Checker {
         let from_files = (slashed && first.eq_ignore_ascii_case("ORCHID_FILES")).then(|| path.split_once('/').map_or("", |(_, r)| r).to_string());
         let tried: Vec<String> = match (&from_files, full) {
             (Some(rel), _) => vec![format!("files/{rel}")],
-            (None, true) => self.tool_path(Path::new(word)).into_iter().collect(),
+            (None, true) if Path::new(word).exists() => self.tool_path(Path::new(word)).into_iter().collect(),
+            (None, true) => Vec::new(),
             (None, false) => {
                 let rel = path.trim_start_matches("./");
-                let linked = workspace::linked_dir(&self.meta).map(|_| format!("@/{rel}"));
+                let linked = roots.linked.as_ref().map(|_| format!("@/{rel}"));
                 linked.into_iter().chain([format!("files/{rel}")]).collect()
             }
         };
-        let (mut out, mut exists) = (Vec::new(), full && Path::new(word).exists() && !tried.is_empty());
-        for raw in tried {
+        let (mut out, mut exists) = (Vec::new(), full && !tried.is_empty());
+        for raw in tried.into_iter().filter(|raw| roots.has(raw)) {
             let Ok(w) = workspace::resolve(&self.paths, &self.meta, &raw, false) else { continue };
             let Ok(md) = w.abs.metadata() else { continue };
             exists = true;

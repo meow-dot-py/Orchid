@@ -186,6 +186,10 @@ pub(crate) async fn exec_subprocess(
         cmd.stdin(Stdio::piped());
     }
 
+    // Windows: the Job Object below ends it with all it started. Unix: its
+    // own process group.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Error [spawn]: Failed spawning {exe}: {e}. Hint: verify the shell/executable is installed and on PATH."))?;
@@ -200,6 +204,8 @@ pub(crate) async fn exec_subprocess(
     }
 
     let process = ctrl.register_process(session_id, job);
+    #[cfg(unix)]
+    let group = child.id();
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // On its own: a program that never reads it must not hold this up.
         tokio::spawn(async move {
@@ -230,7 +236,7 @@ pub(crate) async fn exec_subprocess(
         }
         res = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait()) => {
             match res {
-                Ok(Ok(status)) => Ok(SubprocOutcome::Exited(status.code().unwrap_or(0))),
+                Ok(Ok(status)) => Ok(SubprocOutcome::Exited(status.code().unwrap_or(-1))),
                 Ok(Err(e)) => {
                     let _ = child.start_kill();
                     Err(format!("Error [subprocess]: Subprocess error: {e}"))
@@ -246,28 +252,34 @@ pub(crate) async fn exec_subprocess(
 
     // Ends whatever it left running, which could hold its pipes open.
     drop(process);
+    #[cfg(unix)]
+    if let Some(id) = group {
+        // SAFETY: it only sends a signal, to the group made for this process.
+        unsafe { libc::killpg(id as i32, libc::SIGKILL) };
+    }
 
     let changed = snapshot().await != before;
 
     let (out_stop, err_stop) = (out_task.abort_handle(), err_task.abort_handle());
-    let read = async { let _ = tokio::join!(out_task, err_task); };
-    let outcome = match wait_res {
-        Err(msg) => {
+    // A child that got away may still hold a pipe, so don't wait for long.
+    let read = |wait: Duration| async move {
+        if tokio::time::timeout(wait, async { tokio::join!(out_task, err_task) }).await.is_err() {
             out_stop.abort();
             err_stop.abort();
+        }
+    };
+    let outcome = match wait_res {
+        Err(msg) => {
+            read(Duration::ZERO).await;
             return Err(msg);
         }
+        // All it printed is in the pipe by now, and counts.
         Ok(SubprocOutcome::Exited(rc)) => {
-            read.await;
+            read(Duration::from_secs(10)).await;
             SubprocOutcome::Exited(rc)
         }
         Ok(stopped) => {
-            // The process is gone; a child it left behind may still hold the
-            // pipe, so don't wait for long.
-            if tokio::time::timeout(Duration::from_millis(500), read).await.is_err() {
-                out_stop.abort();
-                err_stop.abort();
-            }
+            read(Duration::from_millis(500)).await;
             stopped
         }
     };

@@ -6,7 +6,7 @@
 use super::config::AGENT_RANGES;
 use crate::library::ids::new_ulid;
 use crate::library::workspace::glob_to_regex;
-use crate::platform::paths::{write_json_atomic, RuntimePaths};
+use crate::platform::paths::{strip_verbatim, write_json_atomic, RuntimePaths};
 use crate::tools::all_tool_defs;
 use crate::tools::exec_web::allow_list::{folder_applies, norm_folder};
 use regex::{Regex, RegexBuilder};
@@ -100,6 +100,10 @@ const FILE_ARGS: &[(&str, &[&str])] = &[
     ("delegate", &["files"]),
 ];
 
+/// Tools outside `files_read` that hand the model a file's text, or take it
+/// where nothing closes it: the first file they name counts as read.
+const ALSO_READ: &[&str] = &["view_image", "edit_file", "move_file", "copy_file", "load_skill"];
+
 /// Can a hook for certain files be for this tool? A search names none, but
 /// skips those a hook closes.
 pub fn names_files(tool: &str) -> bool {
@@ -127,7 +131,15 @@ fn covers(tools: &[String], name: &str) -> bool {
 impl Hook {
     /// For a chat linked to `chat_folder`, and switched on.
     pub fn is_for(&self, on: Moment, chat_folder: &str) -> bool {
-        self.enabled && self.on == on && folder_applies(&self.folder, chat_folder)
+        self.enabled && self.on == on && (folder_applies(&self.folder, chat_folder) || self.leads_to(chat_folder))
+    }
+
+    /// Its folder is another way to `chat_folder` (a link, a drive letter):
+    /// chats go by the real path.
+    fn leads_to(&self, chat_folder: &str) -> bool {
+        !self.folder.is_empty()
+            && !chat_folder.is_empty()
+            && fs::canonicalize(&self.folder).is_ok_and(|p| folder_applies(&strip_verbatim(&p).to_string_lossy(), chat_folder))
     }
 
     pub fn covers(&self, tool: &str) -> bool {
@@ -144,11 +156,21 @@ impl Hook {
     }
 
     /// Is this `before_tool` hook for a call that names `files` (each with
-    /// all its names)? Attaching a file to a sub-agent is reading it.
+    /// all its names)? One that covers `read_file` is also for the other
+    /// ways to read a file: attaching it to a sub-agent, and `ALSO_READ`
+    /// when it is about certain files.
     pub fn is_for_call(&self, tool: &str, files: &[Vec<String>]) -> bool {
         let named = self.paths.is_empty() || files.iter().any(|f| self.matches_file(f));
-        let attached = tool == "delegate" && !files.is_empty() && self.on == Moment::BeforeTool && self.covers("read_file");
-        named && (self.covers(tool) || attached)
+        if named && self.covers(tool) {
+            return true;
+        }
+        if self.on != Moment::BeforeTool || !self.covers("read_file") {
+            return false;
+        }
+        if tool == "delegate" {
+            return named && !files.is_empty();
+        }
+        !self.paths.is_empty() && ALSO_READ.contains(&tool) && files.first().is_some_and(|f| self.matches_file(f))
     }
 
     /// Closes the files it matches to `tool`: one that closes them to
@@ -270,7 +292,7 @@ impl Problem {
     /// Does it stop this call until it is fixed? One that covers `read_file`
     /// also stops the other ways to a file's text.
     pub fn stops_call(&self, tool: &str, args: &Value) -> bool {
-        let other_way = tool == "search_files" || (tool == "delegate" && ["files", "changes"].iter().any(|k| args.get(k).is_some_and(|v| !v.is_null())));
+        let other_way = tool == "search_files" || ALSO_READ.contains(&tool) || (tool == "delegate" && ["files", "changes"].iter().any(|k| args.get(k).is_some_and(|v| !v.is_null())));
         covers(&self.stops, tool) || (other_way && covers(&self.stops, "read_file"))
     }
 }
@@ -316,22 +338,54 @@ fn read_doc(path: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-fn list_of(doc: &Value) -> Option<Vec<Value>> {
-    doc.get("hooks").and_then(Value::as_array).cloned()
+fn list_of(doc: &Value) -> Result<Vec<Value>, String> {
+    let list = doc.get("hooks").and_then(Value::as_array).ok_or("it has no list called \"hooks\"")?;
+    if list.iter().any(|h| !h.is_object()) {
+        return Err("something in its list is not a hook".into());
+    }
+    Ok(list.clone())
+}
+
+/// The same list, whatever way its numbers are written: a browser sends
+/// `1.0` back as `1`.
+fn same(a: &[Value], b: &[Value]) -> bool {
+    fn plain(v: &Value) -> Value {
+        match v {
+            Value::Number(n) => json!(n.as_f64()),
+            Value::Array(a) => a.iter().map(plain).collect(),
+            Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), plain(v))).collect::<Map<_, _>>().into(),
+            other => other.clone(),
+        }
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| plain(a) == plain(b))
+}
+
+/// This Home's list in the saved copy; `None` when nothing was saved.
+fn saved_list(paths: &RuntimePaths) -> Result<Option<Vec<Value>>, String> {
+    let Some(doc) = read_doc(&saved_path(paths))? else { return Ok(None) };
+    let homes = doc.get("homes").and_then(Value::as_object).ok_or("it has no list called \"homes\"")?;
+    homes.get(&home_key(paths)).map(list_of).transpose()
 }
 
 /// Read on every use: the files are small, and a change counts at once.
 pub fn load(paths: &RuntimePaths) -> Loaded {
     let file: Result<Option<Vec<Value>>, String> = match read_doc(&file_path(paths)) {
         Ok(None) => Ok(None),
-        Ok(Some(doc)) => list_of(&doc).map(Some).ok_or_else(|| "it has no list called \"hooks\"".to_string()),
+        Ok(Some(doc)) => list_of(&doc).map(Some),
         Err(e) => Err(e),
     };
-    let saved = read_doc(&saved_path(paths)).ok().flatten().and_then(|d| list_of(&d["homes"][home_key(paths)]));
+    let saved = match saved_list(paths) {
+        Ok(s) => s,
+        // It was saved, and what it said is lost: nothing may run on a guess.
+        Err(e) => {
+            let error = Some(format!("{}: {e}", saved_path(paths).display()));
+            return Loaded { hooks: file.ok().flatten().unwrap_or_default(), saved: false, file: Some(FileState { hooks: None, error }) };
+        }
+    };
     match (saved, file) {
         (Some(hooks), Ok(f)) => {
             let now = f.unwrap_or_default();
-            let file = (now != hooks).then_some(FileState { hooks: Some(now), error: None });
+            let file = (!same(&now, &hooks)).then_some(FileState { hooks: Some(now), error: None });
             Loaded { hooks, saved: true, file }
         }
         (Some(hooks), Err(e)) => Loaded { hooks, saved: true, file: Some(FileState { hooks: None, error: Some(e) }) },
@@ -423,13 +477,16 @@ pub fn save(paths: &RuntimePaths, was: Vec<Value>, now: Vec<Value>) -> Result<()
     let (was, mut now) = (plain(was), plain(now));
     let _one = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     let current = load(paths);
-    if plain(current.hooks.clone()) != was {
+    if !same(&plain(current.hooks.clone()), &was) {
         return Err(SaveError::Changed);
     }
-    if !current.saved && !now.is_empty() && now != was {
+    if !current.saved && !now.is_empty() && !same(&now, &was) {
         return Err(SaveError::Unsaved);
     }
-    if let Some(p) = now.iter().find_map(|h| check(h).err()) {
+    // A saved one that broke (a tool renamed by an update) goes on stopping
+    // its tools, and doesn't keep the others from being fixed.
+    let known = |h: &Value| current.saved && was.iter().any(|w| same(std::slice::from_ref(w), std::slice::from_ref(h)));
+    if let Some(p) = now.iter().filter(|h| !known(h)).find_map(|h| check(h).err()) {
         return Err(SaveError::Rule(p));
     }
     let mut seen = HashSet::new();
@@ -456,13 +513,17 @@ pub fn save(paths: &RuntimePaths, was: Vec<Value>, now: Vec<Value>) -> Result<()
     to_file.insert("hooks".into(), json!(now));
     write_json_atomic(&file, &to_file).map_err(io)?;
     // Last: until it is written, the old list stays in force.
-    let mut to_copy = doc(&saved_path(paths));
+    let copy = saved_path(paths);
+    if saved_list(paths).is_err() {
+        fs::copy(&copy, copy.with_extension("json.bak")).map_err(io)?;
+    }
+    let mut to_copy = doc(&copy);
     let homes = to_copy.entry("homes").or_insert_with(|| json!({}));
     if !homes.is_object() {
         *homes = json!({});
     }
     homes[home_key(paths)] = json!({ "hooks": now });
-    write_json_atomic(&saved_path(paths), &to_copy).map_err(io)
+    write_json_atomic(&copy, &to_copy).map_err(io)
 }
 
 /// Starting points for the form (`defaults/hook-examples.json`), for this
@@ -525,6 +586,7 @@ mod tests {
         let p = check(&block(json!({ "tools": ["read_file"], "folder": null }))).unwrap_err();
         assert!(p.stops_call("read_file", &json!({})) && p.stops_call("search_files", &json!({})) && p.stops_call("delegate", &json!({ "files": ["a"] })));
         assert!(!p.stops_call("delegate", &json!({ "task": "x" })) && !p.stops_call("write_file", &json!({})));
+        assert!(p.stops_call("copy_file", &json!({})) && p.stops_call("edit_file", &json!({})));
     }
 
     #[test]
@@ -537,6 +599,11 @@ mod tests {
         assert!(!rs.is_for_call("write_file", &f("@/b.rs")) && !rs.is_for_call("run_command", &[]));
         assert!(rs.is_for_call("delegate", &f("@/b.rs")) && !rs.is_for_call("delegate", &[]));
         assert_eq!(rs.is_for_call("read_file", &f("@/SECRETS/y.txt")), cfg!(windows));
+        // The other ways to its text, from the first file they name.
+        let two = |a: &str, b: &str| vec![vec![a.to_string()], vec![b.to_string()]];
+        assert!(rs.is_for_call("edit_file", &f("@/b.rs")) && rs.is_for_call("copy_file", &two("@/b.rs", "@/b.txt")));
+        assert!(!rs.is_for_call("copy_file", &two("@/b.txt", "@/b.rs")));
+        assert!(!h(json!({ "tools": ["read_file"] })).is_for_call("edit_file", &f("@/b.rs")));
         assert!(rs.closes("search_files") && !h(json!({})).closes("search_files"));
         assert!(h(json!({ "tools": ["*"] })).is_for_call("run_command", &[]));
         assert!(!h(json!({ "enabled": false })).is_for(Moment::BeforeTool, ""));
@@ -597,6 +664,39 @@ mod tests {
         save(&paths, vec![], twice).unwrap();
         let l = load(&paths);
         assert!(l.hooks[0]["id"] == "x" && l.hooks[1]["id"] != "x");
+
+        // A browser sends numbers back its own way.
+        let with = |n: Value| {
+            let mut h = l.hooks[0].clone();
+            h["later"] = n;
+            h
+        };
+        write(&json!({ "hooks": [with(json!(1.0))] }));
+        assert!(load(&paths).file.is_some());
+        save(&paths, l.hooks.clone(), vec![with(json!(2.0))]).unwrap();
+        save(&paths, vec![with(json!(2))], vec![with(json!(2))]).unwrap();
+        // Something that is no hook: like a file that can't be read.
+        fs::write(&file, r#"{"hooks":[null]}"#).unwrap();
+        assert!(load(&paths).file.unwrap().error.is_some());
+
+        // Two that broke since they were saved are fixed one at a time.
+        let bad = |id: &str| json!({ "id": id, "name": id, "on": "before_tool", "tools": ["gone"], "folder": "*", "block": "no" });
+        let mut homes = json!({ "other": { "hooks": [cmd("theirs")] } });
+        homes[home_key(&paths)] = json!({ "hooks": [bad("a"), bad("b")] });
+        fs::write(saved_path(&paths), json!({ "homes": homes }).to_string()).unwrap();
+        save(&paths, vec![bad("a"), bad("b")], vec![bad("b")]).unwrap();
+        assert!(matches!(save(&paths, vec![bad("b")], vec![bad("b"), bad("c")]), Err(SaveError::Rule(_))));
+        assert_eq!(in_force(&paths).problems.len(), 1);
+        assert!(fs::read_to_string(saved_path(&paths)).unwrap().contains("theirs"));
+
+        // A saved copy nobody can read is not "nothing saved".
+        for text in ["{", "[]", r#"{"homes":3}"#] {
+            fs::write(saved_path(&paths), text).unwrap();
+            write(&json!({ "hooks": [] }));
+            assert!(in_force(&paths).unreadable.is_some(), "{text}");
+        }
+        save(&paths, vec![], vec![]).unwrap();
+        assert!(!in_force(&paths).unsettled && saved_path(&paths).with_extension("json.bak").is_file());
     }
 
     #[test]

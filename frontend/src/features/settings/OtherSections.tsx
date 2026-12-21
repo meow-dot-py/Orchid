@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
 import type { AllowedCommand, AppConfig, EditionInfo, EngineStatus, PermissionLevel } from '../../api/types';
-import { folderLabel } from '../chat/folderLabel';
+import { folderLabel, folderOptions } from '../chat/folderLabel';
 import { EngineChoice } from './EngineChoice';
 import { EngineDiagnosisCard } from '../chat/EngineDiagnosisCard';
 import { LastRequests } from './LastRequests';
@@ -178,7 +178,7 @@ export function EngineSection({
   );
 }
 
-const GROUPS: Array<[string, string]> = [
+export const TOOL_GROUPS: Array<[string, string]> = [
   ['calc', 'Calculator'],
   ['files_read', 'Read workspace files'],
   ['files_write', 'Write workspace files'],
@@ -208,7 +208,7 @@ export function PermissionsSection({ config, onConfigSaved, onToast }: { config:
         hint="Defaults for new chats; each chat can change its own. Python and PowerShell run with your Windows account's rights, not in a sandbox."
       />
       <div className="space-y-1.5">
-        {GROUPS.map(([g, label]) => (
+        {TOOL_GROUPS.map(([g, label]) => (
           <div key={g} className="flex items-center justify-between gap-3 rounded-md px-2 py-1.5 hover:bg-obsidian-elevated/40">
             <span className="text-xs text-obsidian-text">{label}</span>
             <div className="inline-flex p-0.5 rounded-lg bg-obsidian-bg border border-obsidian-border">
@@ -267,8 +267,7 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
     if (!c) return;
     if (await save((saved) => (saved.some((e) => e.command === c && e.folder === where) ? saved : [...saved, { command: c, folder: where }]))) setDraft('');
   };
-  const folders = Array.from(new Set([...info.folders, ...list.map((e) => e.folder).filter((f) => f && f !== '*')]));
-  const options: Array<[string, string]> = [['*', 'Everywhere'], ['', 'Chats without a linked folder'], ...folders.map((f): [string, string] => [f, f])];
+  const options = folderOptions([...info.folders, ...list.map((e) => e.folder)]);
   const selectCls = 'px-1.5 py-1 rounded-md bg-obsidian-bg border border-obsidian-border text-[11px] text-obsidian-text max-w-[14rem]';
   return (
     <div className="mt-5" data-testid="always-allowed">

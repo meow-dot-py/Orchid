@@ -116,6 +116,15 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; reviewer?
       { field: 'limits.read_file_max_lines', label: 'File lines per read' },
     ],
   },
+  {
+    title: 'Hooks',
+    hint: 'Your own rules are in Settings → Hooks.',
+    rows: [
+      { field: 'limits.hook_timeout_s', label: 'Hook timeout, seconds', hint: 'For hooks without their own.' },
+      { field: 'limits.hook_output_max_chars', label: 'Hook output the model sees, characters', hint: 'Longer output keeps its start and its end.' },
+      { field: 'limits.hook_continues', label: 'Times a failing check sends the model back', hint: 'Per answer, for hooks that run when an answer ends. After that you get a notice.' },
+    ],
+  },
 ];
 
 function read(cfg: AppConfig, field: string): number | null | undefined {

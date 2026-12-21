@@ -2,6 +2,8 @@
 import { recordToMessage, toPatch, toView } from './adapter';
 import type {
   ApproveExtra,
+  HookEntry,
+  HooksInfo,
   SkillInfo,
   LeftFile,
   AgentConfigInfo,
@@ -39,7 +41,9 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public code: string,
-    public status: number
+    public status: number,
+    /** The whole body, for codes that say more (a hook's field). */
+    public details?: Record<string, unknown>
   ) {
     super(message);
   }
@@ -50,14 +54,16 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     let code = 'http_error';
+    let details: Record<string, unknown> | undefined;
     try {
       const data = await res.json();
+      details = data;
       if (data?.error?.message) msg = String(data.error.message);
       if (data?.error?.code) code = String(data.error.code);
     } catch {
       // non-JSON body
     }
-    throw new ApiError(msg, code, res.status);
+    throw new ApiError(msg, code, res.status, details);
   }
   return res.json() as Promise<T>;
 }
@@ -350,6 +356,9 @@ export const api = {
   cancelTurn: (turnId: string) => req<{ cancelled: boolean }>(`/api/turns/${encodeURIComponent(turnId)}/cancel`, post()),
   answerQuestion: (turnId: string, questionId: string, answer: unknown) =>
     req<{ resolved: boolean }>(`/api/turns/${encodeURIComponent(turnId)}/questions/${encodeURIComponent(questionId)}`, post(answer)),
+  getHooks: () => req<HooksInfo>('/api/hooks'),
+  /** Replace the list, if it is still `was`: the user's OK for all of it. */
+  saveHooks: (was: HookEntry[], now: HookEntry[]) => req<HooksInfo>('/api/hooks', put({ was, now })),
   listSkills: (sessionId?: string | null) =>
     req<{ skills: SkillInfo[]; skipped: { folder: string; reason: string }[]; folder: string }>(
       `/api/skills${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`

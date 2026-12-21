@@ -16,7 +16,7 @@ import {
   Terminal,
   Undo2,
 } from 'lucide-react';
-import type { ApproveExtra, ChatMessage, FlavorData, PrivateAsk, ToolStep } from '../../api/types';
+import type { ApproveExtra, ChatMessage, FlavorData, HookRun, PrivateAsk, ToolStep } from '../../api/types';
 import type { TurnAction } from '../../api/wire';
 import { MarkdownView } from './MarkdownView';
 import { SentChanges } from './SentChanges';
@@ -329,6 +329,8 @@ function ToolStepCard({
           )}
         </div>
 
+        <HookLines hooks={step.hooks} className="px-3.5 py-1.5 border-t border-obsidian-border" />
+
         {isAwaiting && step.approval_id && step.preview.always_allow && (
           <AlwaysAllowRow
             key={step.approval_id}
@@ -452,6 +454,34 @@ function ToolStepCard({
           {step.output || '(no output)'}
         </div>
       )}
+      <HookLines hooks={step.hooks} className="px-3 pb-1.5" />
+    </div>
+  );
+}
+
+/** Hooks that ran on a call, or when the chat started or the answer ended
+ * (05 §18). What a tool's hooks printed is in its result. */
+function HookLines({ hooks, className = '' }: { hooks?: HookRun[]; className?: string }) {
+  if (!hooks?.length) return null;
+  return (
+    <div data-testid="hook-lines" className={`space-y-0.5 font-mono text-[11px] text-obsidian-muted ${className}`}>
+      {hooks.map((h, i) => {
+        const line = (
+          <>
+            Hook · {h.name}
+            {h.ms > 0 && ` · ${(h.ms / 1000).toFixed(1)}s`}
+            {h.state !== 'done' && <span className={h.state === 'blocked' ? 'text-orchid-crimson' : 'text-orchid-amber'}> · {h.state}</span>}
+          </>
+        );
+        return h.output ? (
+          <details key={i}>
+            <summary className="cursor-pointer hover:text-obsidian-text">{line}</summary>
+            <pre className="mt-1 px-3 py-2 rounded-md bg-obsidian-bg border border-obsidian-border whitespace-pre-wrap max-h-56 overflow-y-auto">{h.output}</pre>
+          </details>
+        ) : (
+          <div key={i}>{line}</div>
+        );
+      })}
     </div>
   );
 }
@@ -767,6 +797,8 @@ export function ChatStream({
                 const writeTok = msg.content_tokens || 0;
                 const live: LivePhase | null = !isCurrentStream
                   ? null
+                  : msg.hook_running
+                  ? { phase: `Hook: ${msg.hook_running}` }
                   : msg.reading
                     ? { phase: 'Reading', done: msg.reading.done, total: msg.reading.total }
                     : writeTok > 0
@@ -788,6 +820,8 @@ export function ChatStream({
                       thinkAnimation={thinkAnimation}
                     />
 
+                    <HookLines hooks={msg.hooks?.filter((h) => h.event === 'chat_start')} />
+
                     {/* Rounds in model order: each round's text, then its tool calls. */}
                     {(msg.rounds && msg.rounds.length > 0
                       ? msg.rounds
@@ -808,9 +842,15 @@ export function ChatStream({
                           <div className="space-y-1.5">
                             {round.steps.map((st) =>
                               st.name === 'delegate' && st.status !== 'awaiting' ? (
-                                <SubAgentCard key={st.call_id} step={st} sessionId={sessionId} />
+                                <div key={st.call_id}>
+                                  <SubAgentCard step={st} sessionId={sessionId} />
+                                  <HookLines hooks={st.hooks} className="px-3 pt-1" />
+                                </div>
                               ) : st.name === 'ask_user' ? (
-                                <QuestionCard key={st.call_id} step={st} onAnswer={onAnswerQuestion} />
+                                <div key={st.call_id}>
+                                  <QuestionCard step={st} onAnswer={onAnswerQuestion} />
+                                  <HookLines hooks={st.hooks} className="px-3 pt-1" />
+                                </div>
                               ) : (
                                 <ToolStepCard
                                   key={st.call_id}
@@ -824,6 +864,8 @@ export function ChatStream({
                         )}
                       </div>
                     ))}
+
+                    <HookLines hooks={msg.hooks?.filter((h) => h.event === 'turn_end')} />
 
                     {msg.error && (
                       <div className="px-3 py-2 rounded-lg bg-orchid-crimson/10 border border-orchid-crimson/35 font-mono text-[11px] text-orchid-crimson space-y-2">

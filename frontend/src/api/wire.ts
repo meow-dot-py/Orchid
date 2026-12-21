@@ -1,6 +1,6 @@
 // API v2 wire types (spec 06). Components use the view types in ./types; the
 // adapter in ./adapter converts between the two.
-import type { PermissionLevel, SamplersConfig } from './types';
+import type { HookRun, PermissionLevel, SamplersConfig } from './types';
 
 export type StopReason =
   | 'done'
@@ -59,6 +59,7 @@ export interface ToolCallWire {
   agent_id?: string;
   agent_rounds?: number;
   allowed_by?: string;
+  hooks?: HookRun[];
 }
 
 export interface RoundWire {
@@ -85,6 +86,7 @@ export type MessageRecordWire =
       telemetry: Record<string, unknown>;
       migrated?: boolean;
       continues?: string;
+      hooks?: HookRun[];
     }
   | { type: 'marker'; id: string; at: string; kind: string; through_message_id: string | null };
 

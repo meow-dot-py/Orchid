@@ -1,5 +1,5 @@
 import { toolStep } from '../api/adapter';
-import type { ChatMessage, DisplayRound, ToolStep } from '../api/types';
+import type { ChatMessage, DisplayRound, HookRun, ToolStep } from '../api/types';
 import type { BusEvent, ToolCallWire } from '../api/wire';
 
 /** Empty assistant draft for a turn that just started. */
@@ -192,6 +192,15 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           ? { ...a, status: 'answering…', text: a.text + String(d.text || '') }
           : { ...a, status: 'thinking…' };
       });
+    // The user's hooks (05 §18): the one running is the status line; those of
+    // a tool come with its result.
+    case 'turn.hook': {
+      const { state, name } = d as { state: string; name: string };
+      if (d.agent_id) return withAgent(m, String(d.agent_id), (a) => ({ ...a, status: state === 'running' ? `Hook: ${name}` : a.status }));
+      if (state === 'running') return { ...m, hook_running: name };
+      const next = { ...m, hook_running: null };
+      return d.call_id ? next : { ...next, hooks: [...(m.hooks || []), d as unknown as HookRun] };
+    }
     case 'turn.tool_result':
       return withRound(m, round, (r) => ({ ...r, steps: upsertStep(r.steps, toolStep(d.call as ToolCallWire)) }));
     default:

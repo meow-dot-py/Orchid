@@ -356,6 +356,8 @@ export interface ToolStep {
   started_at?: number;
   /** The always-allowed entry that let it run without asking (05 §5). */
   allowed_by?: string;
+  /** The user's hooks that ran on it (05 §18). */
+  hooks?: HookRun[];
   /** delegate calls: the sub-agent run (saved id, rounds, and live state while it runs). */
   agent_id?: string;
   agent_rounds?: number;
@@ -412,6 +414,10 @@ export interface ChatMessage {
   stop_reason?: string;
   /** When it was written (saved messages). */
   at?: string;
+  /** Hooks that ran when the chat started or the answer ended (05 §18). */
+  hooks?: HookRun[];
+  /** Live drafts only: the hook running now. */
+  hook_running?: string | null;
   /** Live drafts only: the status line (07-ui §4). Counts are per round. */
   think_tokens?: number;
   content_tokens?: number;
@@ -505,6 +511,45 @@ export interface AskQuestion {
   header: string;
   options: { label: string; description?: string }[];
   multi_select?: boolean;
+}
+
+/** One run of a hook (05-agent §18). */
+export interface HookRun {
+  name: string;
+  event: HookMoment;
+  state: 'done' | 'blocked' | 'failed';
+  ms: number;
+  /** What it printed, when no tool result has it. */
+  output?: string;
+}
+export type HookMoment = 'before_tool' | 'after_tool' | 'turn_end' | 'chat_start';
+/** An entry of hooks.json; fields this build doesn't know are kept. */
+export interface HookEntry {
+  id?: string;
+  name: string;
+  on: HookMoment;
+  tools?: string[];
+  paths?: string[];
+  folder: string;
+  command?: string | null;
+  block?: string | null;
+  timeout_s?: number | null;
+  enabled?: boolean;
+  incognito?: boolean;
+  state?: 'on' | 'off' | 'waiting';
+  [more: string]: unknown;
+}
+export interface HooksInfo {
+  /** The ones in force. */
+  hooks: HookEntry[];
+  /** The user saved this list on this PC. */
+  saved: boolean;
+  /** hooks.json, when it isn't what is in force. */
+  file?: { hooks?: HookEntry[]; error?: string };
+  problems: { id: string; name: string; field: string; reason: string }[];
+  examples: HookEntry[];
+  tools: { name: string; group: string; files: boolean }[];
+  folders: string[];
 }
 
 /** One skill (05-agent §15). */

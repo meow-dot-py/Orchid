@@ -351,6 +351,16 @@ pub fn load_skill_tool(paths: &RuntimePaths, session_id: &str, args: &Value) -> 
     }
 }
 
+/// The real path of the file a `load_skill` call would read: its
+/// `SKILL.md`, or the `file` it names.
+pub fn file_asked_for(paths: &RuntimePaths, session: &SessionMeta, args: &Value) -> Option<PathBuf> {
+    let cfg = super::config::load_config(paths).ok()?;
+    let name = args["name"].as_str()?.trim();
+    let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).unwrap_or(SKILL_FILE);
+    let skill = for_chat(paths, &cfg, session).into_iter().find(|s| s.name == name)?;
+    inside(&skill.folder, file).ok()
+}
+
 fn loaded_note(name: &str) -> String {
     format!("[Skill {name} is loaded above in this chat.]")
 }

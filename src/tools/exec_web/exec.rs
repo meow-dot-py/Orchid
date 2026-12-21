@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 /// One flag a command or code matched (05-agent §5, decision 0038).
@@ -52,15 +52,14 @@ pub fn detect_risky_command(command: &str) -> Vec<String> {
     flags_for(None, command).into_iter().map(|f| f.label).collect()
 }
 
-/// A `run_command` / `run_python` call (raw JSON arguments) that installs or
-/// downloads: it asks even on `auto` when `guards.ask_on_installs` is on.
-pub fn installs_flagged(paths: &RuntimePaths, name: &str, raw_args: &str) -> bool {
+/// A `run_command` / `run_python` call that installs or downloads: it asks
+/// even on `auto` when `guards.ask_on_installs` is on.
+pub fn installs_flagged(paths: &RuntimePaths, name: &str, args: &Value) -> bool {
     let key = match name {
         "run_command" => "command",
         "run_python" => "code",
         _ => return false,
     };
-    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
     let text = args.get(key).and_then(|v| v.as_str()).unwrap_or("");
     flags_for(Some(paths), text).iter().any(|f| f.kind == "install")
 }
@@ -105,16 +104,20 @@ pub(crate) enum SubprocOutcome {
 type SharedBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
 /// Collect a pipe into `buf` up to `cap` bytes. Shared, so what was read is
-/// there even when the process is stopped (05-agent §9).
+/// there even when the process is stopped (05-agent §9). The rest is read
+/// and thrown away: a program whose pipe nobody reads fails or hangs (§18).
 async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>, cap: usize, buf: SharedBuf) {
     let Some(mut pipe) = pipe else { return };
     let mut chunk = [0u8; 8192];
     let mut len = 0;
-    while len < cap {
+    loop {
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let take = (cap - len).min(n);
+                if take == 0 {
+                    continue;
+                }
                 len += take;
                 buf.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..take]);
             }
@@ -127,19 +130,58 @@ fn printed_so_far(out: &str) -> String {
     if out.is_empty() { String::new() } else { format!("\nOutput before it stopped:\n{out}") }
 }
 
+/// A process to run for a chat.
+pub(crate) struct Subprocess<'a> {
+    pub exe: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub timeout_s: u64,
+    /// Written to its stdin, which is then closed.
+    pub stdin: Option<String>,
+    pub env: Vec<(&'static str, String)>,
+    /// Look whether files changed: two walks of the working folder.
+    pub watch_files: bool,
+    /// Ends it, besides Stop in the chat.
+    pub stop: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl<'a> Subprocess<'a> {
+    /// As `run_command` and `run_python` run: watched, with no input.
+    fn plain(exe: &'a str, args: &'a [String], cwd: &'a Path, timeout_s: u64) -> Self {
+        Self { exe, args, cwd, timeout_s, stdin: None, env: Vec::new(), watch_files: true, stop: None }
+    }
+}
+
+/// Ends a process and all it started when dropped, also when the run itself
+/// is dropped midway. Windows has the Job Object for that.
+#[cfg(unix)]
+struct ProcessGroup(u32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: it only sends a signal, to the group made for this process.
+        unsafe { libc::killpg(self.0 as i32, libc::SIGKILL) };
+    }
+}
+
 pub(crate) async fn exec_subprocess(
     paths: &RuntimePaths,
-    exe: &str,
-    args: &[String],
-    cwd: &Path,
-    timeout_s: u64,
+    run: Subprocess<'_>,
     session_id: &str,
     ctrl: &ExecutionController,
 ) -> Result<(SubprocOutcome, String, bool), String> {
-    let cwd_owned = cwd.to_path_buf();
-    let before = tokio::task::spawn_blocking(move || snapshot_mtimes(&cwd_owned))
-        .await
-        .unwrap_or_default();
+    let Subprocess { exe, args, cwd, timeout_s, stdin, env, watch_files, stop } = run;
+    let snapshot = || {
+        let cwd = cwd.to_path_buf();
+        async move {
+            if !watch_files {
+                return BTreeMap::new();
+            }
+            tokio::task::spawn_blocking(move || snapshot_mtimes(&cwd)).await.unwrap_or_default()
+        }
+    };
+    let before = snapshot().await;
 
     let mut cmd = tokio::process::Command::new(exe);
     // Commands in the linked folder still reach the chat's files/ this way.
@@ -151,7 +193,16 @@ pub(crate) async fn exec_subprocess(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     paths.configure_tokio_headless_in(&mut cmd, &paths.chat_tmp_dir(session_id));
+    // Python writes the console's old code page to a pipe otherwise.
+    cmd.env("PYTHONIOENCODING", "utf-8").envs(env);
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
 
+    // Windows: the Job Object below ends it with all it started. Unix: its
+    // own process group.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Error [spawn]: Failed spawning {exe}: {e}. Hint: verify the shell/executable is installed and on PATH."))?;
@@ -165,7 +216,21 @@ pub(crate) async fn exec_subprocess(
         }
     }
 
-    let cancel_proc = ctrl.register_process(session_id, job);
+    let process = ctrl.register_process(session_id, job);
+    #[cfg(unix)]
+    let group = child.id().map(ProcessGroup);
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // On its own: a program that never reads it must not hold this up.
+        tokio::spawn(async move {
+            let _ = pipe.write_all(text.as_bytes()).await;
+        });
+    }
+    let stopped = async {
+        match &stop {
+            Some(s) => tokio::select! { _ = process.cancel.cancelled() => {}, _ = s.cancelled() => {} },
+            None => process.cancel.cancelled().await,
+        }
+    };
 
     let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
     let (stdout_cap, stderr_cap) = (
@@ -177,20 +242,19 @@ pub(crate) async fn exec_subprocess(
     let err_task = tokio::spawn(read_capped(child.stderr.take(), stderr_cap, err_buf.clone()));
 
     let wait_res = tokio::select! {
-        _ = cancel_proc.cancelled() => {
+        _ = stopped => {
             let _ = child.start_kill();
             let _ = child.wait().await;
             Ok(SubprocOutcome::Cancelled)
         }
         res = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait()) => {
             match res {
-                Ok(Ok(status)) => Ok(SubprocOutcome::Exited(status.code().unwrap_or(0))),
+                Ok(Ok(status)) => Ok(SubprocOutcome::Exited(status.code().unwrap_or(-1))),
                 Ok(Err(e)) => {
                     let _ = child.start_kill();
                     Err(format!("Error [subprocess]: Subprocess error: {e}"))
                 }
                 Err(_) => {
-                    ctrl.clear_process(session_id);
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     Ok(SubprocOutcome::TimedOut)
@@ -199,37 +263,37 @@ pub(crate) async fn exec_subprocess(
         }
     };
 
-    ctrl.clear_process(session_id);
+    // Ends whatever it left running, which could hold its pipes open.
+    drop(process);
+    #[cfg(unix)]
+    drop(group);
 
-    let cwd_owned2 = cwd.to_path_buf();
-    let after = tokio::task::spawn_blocking(move || snapshot_mtimes(&cwd_owned2))
-        .await
-        .unwrap_or_default();
-    let changed = after != before;
+    let changed = snapshot().await != before;
 
     let (out_stop, err_stop) = (out_task.abort_handle(), err_task.abort_handle());
-    let read = async { let _ = tokio::join!(out_task, err_task); };
-    let outcome = match wait_res {
-        Err(msg) => {
+    // A child that got away may still hold a pipe, so don't wait for long.
+    let read = |wait: Duration| async move {
+        if tokio::time::timeout(wait, async { tokio::join!(out_task, err_task) }).await.is_err() {
             out_stop.abort();
             err_stop.abort();
+        }
+    };
+    let outcome = match wait_res {
+        Err(msg) => {
+            read(Duration::ZERO).await;
             return Err(msg);
         }
+        // All it printed is in the pipe by now, and counts.
         Ok(SubprocOutcome::Exited(rc)) => {
-            read.await;
+            read(Duration::from_secs(10)).await;
             SubprocOutcome::Exited(rc)
         }
         Ok(stopped) => {
-            // The process is gone; a child it left behind may still hold the
-            // pipe, so don't wait for long.
-            if tokio::time::timeout(Duration::from_millis(500), read).await.is_err() {
-                out_stop.abort();
-                err_stop.abort();
-            }
+            read(Duration::from_millis(500)).await;
             stopped
         }
     };
-    let text = |b: &SharedBuf| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    let text = |b: &SharedBuf| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).trim_start_matches('\u{feff}').to_string();
     let mut combined = text(&out_buf);
     let err_str = text(&err_buf);
     if !err_str.trim().is_empty() {
@@ -319,7 +383,7 @@ pub async fn run_python_tool(
     let mut args = py_prefix;
     args.push(script_path.to_string_lossy().to_string());
 
-    let res = exec_subprocess(paths, &py_exe, &args, &cwd, limits.run_python_timeout_s, session_id, ctrl).await;
+    let res = exec_subprocess(paths, Subprocess::plain(&py_exe, &args, &cwd, limits.run_python_timeout_s), session_id, ctrl).await;
     let _ = fs::remove_file(&script_path);
 
     let (outcome, out, changed) = res?;
@@ -341,6 +405,25 @@ pub async fn run_python_tool(
     }))
 }
 
+/// How a command line of the model's or the user's is started.
+/// `stop_on_error`: a script that fails halfway ends there, with a failure.
+pub(crate) fn shell_call(cwd: &Path, command: &str, stop_on_error: bool) -> (&'static str, Vec<String>) {
+    if cfg!(windows) {
+        // PowerShell can't start in a folder whose path has [ or ] (wildcards,
+        // e.g. a chat titled "[test] …") and silently falls back to System32:
+        // set the location literally first (live test, 2026-12-10). Its output
+        // would come in the console's old code page.
+        let mut line = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Set-Location -LiteralPath '{}'; ", cwd.display().to_string().replace('\'', "''"));
+        if stop_on_error {
+            line.push_str("$ErrorActionPreference = 'Stop'; ");
+        }
+        line.push_str(command);
+        ("powershell.exe", vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), line])
+    } else {
+        ("sh", vec!["-c".into(), if stop_on_error { format!("set -e\n{command}") } else { command.to_string() }])
+    }
+}
+
 pub async fn run_command_tool(
     paths: &RuntimePaths,
     session_id: &str,
@@ -349,25 +432,8 @@ pub async fn run_command_tool(
 ) -> Result<Value, String> {
     let limits = load_config(paths).map(|c| c.limits).unwrap_or_default();
     let cwd = workspace_cwd(paths, session_id)?;
-    // PowerShell can't start in a folder whose path has [ or ] (wildcards,
-    // e.g. a chat titled "[test] …") and silently falls back to System32:
-    // set the location literally first (live test, 2026-12-10).
-    #[cfg(windows)]
-    let literal_cd = format!("Set-Location -LiteralPath '{}'; ", cwd.display().to_string().replace('\'', "''"));
-    #[cfg(windows)]
-    let (exe, args) = (
-        "powershell.exe",
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            format!("{literal_cd}{command}"),
-        ],
-    );
-    #[cfg(not(windows))]
-    let (exe, args) = ("sh", vec!["-c".to_string(), command.to_string()]);
-
-    let (outcome, out, changed) = exec_subprocess(paths, exe, &args, &cwd, limits.run_command_timeout_s, session_id, ctrl).await?;
+    let (exe, args) = shell_call(&cwd, command, false);
+    let (outcome, out, changed) = exec_subprocess(paths, Subprocess::plain(exe, &args, &cwd, limits.run_command_timeout_s), session_id, ctrl).await?;
     let (rc, timed_out, output) = match outcome {
         SubprocOutcome::TimedOut => (
             -1,
@@ -418,7 +484,7 @@ fn prefix_hint(paths: &RuntimePaths, session_id: &str, code: &str, rc: i32) -> S
     }
 }
 
-fn workspace_cwd(paths: &RuntimePaths, session_id: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn workspace_cwd(paths: &RuntimePaths, session_id: &str) -> Result<std::path::PathBuf, String> {
     if let Ok(meta) = get_meta(paths, session_id) {
         if let Some(dir) = workspace::linked_dir(&meta) {
             return Ok(dir);

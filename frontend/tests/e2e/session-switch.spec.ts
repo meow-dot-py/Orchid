@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 // Gate (roadmap Phase 3): switching sessions while a turn streams never mixes
 // the two conversations, and the finished answer lands in its own session
@@ -982,6 +984,185 @@ test('always-allowed commands: from the card and in Settings', async ({ page, re
   await expect.poll(async () => (await (await request.get('/api/config')).json()).always_allowed_commands).toContainEqual({ command: 'git status', folder: '' });
   await list.getByText('git version', { exact: true }).locator('..').getByRole('button', { name: 'Remove' }).click();
   await expect(list.getByText('git version', { exact: true })).toHaveCount(0);
+});
+
+// Phase 8.5 gate (05-agent §5.1): a private file asks before a cloud model
+// sees it, says why and who gets it, and "in this chat" holds for later turns.
+test('a private file asks before a cloud model sees it', async ({ page, request }) => {
+  const made = await (await request.post('/api/sessions', { data: { title: 'Private chat', patch: { model: { model_id: 'mockcloud-m' }, cloud_confirmed: true, permissions: { files_read: 'auto' } } } })).json();
+  await request.post(`/api/sessions/${made.session.id}/files`, { multipart: { file: { name: '.env', mimeType: 'text/plain', buffer: Buffer.from('K=1') } } });
+  await page.goto('/');
+  await page.getByText('Private chat', { exact: true }).click();
+  const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+  await composer.fill('PRIVATE one');
+  await composer.press('Enter');
+  const note = page.getByTestId('private-note');
+  await expect(note).toContainText('files/.env is named like a secret', { timeout: 20_000 });
+  await expect(note).toContainText('goes to Mock Cloud');
+  await expect(page.getByText('Private file', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Allow this folder in this chat' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Decline' }).click();
+  await expect(page.getByText('Cloud answer to: PRIVATE one')).toBeVisible({ timeout: 20_000 });
+
+  await composer.fill('PRIVATE two');
+  await composer.press('Enter');
+  await page.getByRole('button', { name: 'Allow in this chat' }).click();
+  await expect(page.getByText('Cloud answer to: PRIVATE two')).toBeVisible({ timeout: 20_000 });
+  await composer.fill('PRIVATE three');
+  await composer.press('Enter');
+  await expect(page.getByText('Cloud answer to: PRIVATE three')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('private-note')).toHaveCount(0);
+});
+
+// Phase 8.5 gate (05-agent §18): hooks from an example, edit, order, a rule
+// broken on its field, what a chat shows, and a file changed outside settled
+// every way.
+test('hooks: make, order, see them work, settle a changed file', async ({ page, request }) => {
+  const { edition } = await (await request.get('/api/bootstrap')).json();
+  const [file, saved] = [join(edition.home, 'Profile', 'hooks.json'), join(edition.runtime, 'hooks-saved.json')];
+  const openHooks = async () => {
+    await page.getByRole('button', { name: /Settings & Models/ }).click();
+    await page.locator('nav').getByRole('button', { name: 'Hooks', exact: true }).click();
+  };
+  const rows = page.getByTestId('hook-row');
+  const form = page.getByTestId('hook-form');
+  const field = (name: string) => form.getByLabel(new RegExp(`^${name}`));
+  const box = page.getByTestId('hooks-settle');
+  const made = await (await request.post('/api/sessions', { data: { title: 'Hooked chat', patch: { model: { model_id: 'mockcloud-m' }, cloud_confirmed: true, permissions: { files_read: 'auto' } } } })).json();
+  await request.post(`/api/sessions/${made.session.id}/files`, { multipart: { file: { name: '.env', mimeType: 'text/plain', buffer: Buffer.from('K=1') } } });
+  try {
+    await page.goto('/');
+    await page.getByText('Hooked chat', { exact: true }).click();
+    await openHooks();
+    await expect(page.getByText('None yet.')).toBeVisible();
+
+    // From an example, on this chat's folder, not everywhere.
+    await page.getByLabel('Start from an example').selectOption({ label: 'Close a folder' });
+    await expect(field('Name')).toHaveValue('Close a folder');
+    await expect(field('Where')).toHaveValue('');
+    await field('Which files').fill('*.env, @/secrets/**');
+    await expect(form).toContainText('own line');
+    await field('Which files').fill('*.env\n@/secrets/**');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('*.env, @/secrets/**');
+
+    // Each broken rule on its field.
+    await page.getByRole('button', { name: 'New hook' }).click();
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toContainText('Give it a name');
+    await field('Name').fill('End check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toContainText('Pick at least one tool');
+    await field('When').selectOption('turn_end');
+    await field('Command').fill('echo GREEN 2>&1');
+    await expect(form).toContainText("Don't redirect errors");
+    await field('Command').fill('echo GREEN');
+    await field('Which files').fill('src/*.rs');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toContainText('must start with');
+    await field('Which files').fill('');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(2);
+
+    // Order and edit.
+    await page.getByRole('button', { name: 'Move End check up' }).click();
+    await expect(rows.first()).toContainText('End check');
+    await rows.first().getByRole('button', { name: 'Edit' }).click();
+    await field('Name').fill('Final check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows.first()).toContainText('Final check');
+
+    // The list changes under an open form: the form keeps what was typed and
+    // saves over its own hook, or says that it is gone.
+    const list = async () => (await (await request.get('/api/hooks')).json()).hooks;
+    const names = async () => (await list()).map((h: { name: string }) => h.name);
+    await rows.first().getByRole('button', { name: 'Edit' }).click();
+    await field('Name').fill('Last check');
+    await page.getByRole('button', { name: 'Move Close a folder up' }).click();
+    await expect.poll(names).toEqual(['Close a folder', 'Final check']);
+    await expect(field('Name')).toHaveValue('Last check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toHaveCount(0);
+    expect(await names()).toEqual(['Close a folder', 'Last check']);
+    await rows.nth(1).getByRole('button', { name: 'Edit' }).click();
+    await field('Name').fill('Final check');
+    const both = await list();
+    await request.put('/api/hooks', { data: { was: both, now: [both[0]] } });
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(field('Name')).toHaveValue('Final check');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(form).toContainText('removed in the meantime');
+    await form.getByRole('button', { name: 'Save hook' }).click();
+    await expect(rows).toHaveCount(2);
+    expect(await names()).toEqual(['Close a folder', 'Final check']);
+    await page.getByRole('button', { name: 'Move Final check up' }).click();
+    await expect(rows.first()).toContainText('Final check');
+    await page.keyboard.press('Escape');
+
+    // The call is stopped before the private-file card; the check at the end
+    // is a line of its own.
+    const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');
+    await composer.fill('PRIVATE hooked');
+    await composer.press('Enter');
+    await expect(page.getByText('Cloud answer to: PRIVATE hooked')).toBeVisible({ timeout: 20_000 });
+    const lines = page.getByTestId('hook-lines');
+    await expect(lines.filter({ hasText: 'Hook · Close a folder' })).toContainText('blocked');
+    await expect(page.getByTestId('private-note')).toHaveCount(0);
+    await lines.getByText(/Hook · Final check/).click();
+    await expect(lines.getByText('GREEN')).toBeVisible();
+
+    // Changed outside: the notice leads to the box, and both ways settle it.
+    const text = readFileSync(file, 'utf8');
+    const weaker = JSON.parse(text);
+    weaker.hooks[1].enabled = false;
+    writeFileSync(file, JSON.stringify(weaker));
+    await composer.fill('PRIVATE again');
+    await composer.press('Enter');
+    await expect(page.getByText('Cloud answer to: PRIVATE again')).toBeVisible({ timeout: 20_000 });
+    await expect(lines.filter({ hasText: 'Hook · Close a folder' })).toHaveCount(2);
+    await page.getByTestId('hook-notice').getByRole('button', { name: 'Open Hooks' }).click();
+    await expect(box).toContainText('enabled: (nothing) → false');
+    await box.getByRole('button', { name: 'Put back the saved ones' }).click();
+    await expect(box).toHaveCount(0);
+    expect(JSON.parse(readFileSync(file, 'utf8')).hooks[1].enabled).toBeUndefined();
+    writeFileSync(file, JSON.stringify(weaker));
+    await page.keyboard.press('Escape');
+    await openHooks();
+    await box.getByRole('button', { name: 'Use the file' }).click();
+    await expect(box).toHaveCount(0);
+    await expect(rows.nth(1).getByRole('checkbox')).not.toBeChecked();
+
+    // Nothing saved on this PC: everything is shown, nothing can be edited.
+    await page.keyboard.press('Escape');
+    rmSync(saved);
+    writeFileSync(file, JSON.stringify({ hooks: [...weaker.hooks, { name: 'odd', on: 'turn_end', command: 'x' }] }));
+    await openHooks();
+    await expect(box).toContainText('command: echo GREEN');
+    await expect(box).toContainText('"odd" can\'t be used');
+    await expect(box.getByRole('button', { name: 'Use the file' })).toBeDisabled();
+    await expect(rows).toHaveCount(0);
+    await box.getByRole('button', { name: 'Remove them' }).click();
+    await expect(page.getByText('None yet.')).toBeVisible();
+
+    // Something that is no hook, and a saved copy that is broken: shown, and
+    // there is a way out.
+    await page.keyboard.press('Escape');
+    writeFileSync(file, '{"hooks":[null]}');
+    await openHooks();
+    await expect(box).toContainText('is not a hook');
+    await page.keyboard.press('Escape');
+    writeFileSync(file, '{"hooks":[]}');
+    writeFileSync(saved, '{');
+    await openHooks();
+    await expect(box).toContainText('no tool runs');
+    await box.getByRole('button', { name: 'Start without hooks' }).click();
+    await expect(page.getByText('None yet.')).toBeVisible();
+  } finally {
+    rmSync(file, { force: true });
+    rmSync(saved, { force: true });
+  }
 });
 
 // Settings saves send only what changed, so quick saves in a row and

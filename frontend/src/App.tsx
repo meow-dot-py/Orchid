@@ -569,7 +569,7 @@ export default function App() {
     ...(activeSession && !activeSession.incognito
       ? [{ id: 'a-export', group: 'Actions', label: 'Export this chat as Markdown', run: () => api.exportSession(activeSession.id).then((r) => showToast(`Exported to ${r.path}`)) }]
       : []),
-    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
+    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'hooks', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
       id: `s-${t}`,
       group: 'Settings',
       label: `Settings: ${t[0].toUpperCase()}${t.slice(1)}`,
@@ -690,17 +690,17 @@ export default function App() {
             statusMessage={statusMessage}
             flavor={flavor}
             thinkAnimation={config?.think_animation || 'pulse'}
-            onApproveTool={async (aid, approved, alwaysAllow) => {
-              if (alwaysAllow) {
+            onApproveTool={async (aid, approved, extra) => {
+              if (extra?.alwaysAllow) {
                 // The entry may be refused: mark the card only once it is saved.
-                await chat.approve(aid, approved, alwaysAllow);
+                await chat.approve(aid, approved, extra);
                 setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
                 // The list changed on the server: Settings must not send the old one back.
                 refreshConfig();
                 return;
               }
               setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
-              await chat.approve(aid, approved);
+              await chat.approve(aid, approved, extra);
             }}
             onAnswerQuestion={async (qid, answer) => {
               setStreamingMsg((m) => (m ? applyQuestionAnswer(m, qid) : m));
@@ -751,6 +751,28 @@ export default function App() {
                   onToast={showToast}
                   onFixed={refreshConfig}
                 />
+              </div>
+            </div>
+          )}
+
+          {chat.hookNotice && (
+            <div className="px-4 pb-2">
+              <div data-testid="hook-notice" role="alert" className="max-w-3xl mx-auto flex items-center gap-3 rounded-lg border border-orchid-amber/40 bg-orchid-amber/10 px-3 py-2 text-xs text-obsidian-text">
+                <span className="flex-1">{chat.hookNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    chat.dismissHookNotice();
+                    setSettingsTab('hooks');
+                    setSettingsOpen(true);
+                  }}
+                  className="shrink-0 text-orchid-amber hover:underline"
+                >
+                  Open Hooks
+                </button>
+                <button type="button" onClick={chat.dismissHookNotice} className="shrink-0 text-obsidian-muted hover:text-obsidian-text">
+                  Dismiss
+                </button>
               </div>
             </div>
           )}
@@ -910,6 +932,7 @@ export default function App() {
           providers={providers}
           providerPresets={providerPresets}
           activeSessionId={activeSession?.id ?? null}
+          linkedFolder={activeSession?.workspace?.linked_folder ?? ''}
           engine={engine}
           edition={edition}
           apiVersion={apiVersion}

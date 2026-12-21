@@ -6,6 +6,7 @@ mod checkpoint_routes;
 mod engine_routes;
 mod download_routes;
 mod file_routes;
+mod hook_routes;
 pub(crate) mod fit_routes;
 mod profile_routes;
 mod provider_routes;
@@ -260,6 +261,7 @@ pub fn build_router(state: AppState) -> Router {
                 .post(post_file_action_ep),
         )
         .route("/skills", get(skill_routes::list_skills_ep))
+        .route("/hooks", get(hook_routes::list_hooks_ep).put(hook_routes::put_hooks_ep))
         .route("/skills/:name", get(skill_routes::get_skill_ep).put(skill_routes::put_skill_ep).delete(skill_routes::delete_skill_ep))
         .route("/skills/:name/open-folder", post(skill_routes::open_skill_folder_ep))
         .route("/turns/:turn_id/cancel", post(cancel_ep))

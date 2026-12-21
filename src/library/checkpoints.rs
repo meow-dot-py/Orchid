@@ -238,15 +238,22 @@ fn store_rules(dir: &Path, rules: impl Iterator<Item = (String, GitIgnore)>) -> 
     if files.is_empty() { Ok(None) } else { store_blob(dir, &serde_json::to_vec(&files)?).map(Some) }
 }
 
+fn read_rule_files(dir: &Path, blob: &Option<String>) -> BTreeMap<String, Vec<RuleFile>> {
+    blob.as_ref().and_then(|b| fs::read(dir.join("blobs").join(b)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 fn read_rules(dir: &Path, blob: &Option<String>) -> BTreeMap<String, GitIgnore> {
-    let files: BTreeMap<String, Vec<RuleFile>> =
-        blob.as_ref().and_then(|b| fs::read(dir.join("blobs").join(b)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    files.into_iter().map(|(root, f)| (root, GitIgnore::from_files(f))).collect()
+    read_rule_files(dir, blob).into_iter().map(|(root, f)| (root, GitIgnore::from_files(f))).collect()
 }
 
 /// The `.gitignore` rules a turn started with, per root.
 pub fn rules_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest) -> BTreeMap<String, GitIgnore> {
     cp_dir(paths, session_id).map(|dir| read_rules(&dir, &m.ignore)).unwrap_or_default()
+}
+
+/// The same as read, before any pattern is compiled.
+pub fn rule_files_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest) -> BTreeMap<String, Vec<RuleFile>> {
+    cp_dir(paths, session_id).map(|dir| read_rule_files(&dir, &m.ignore)).unwrap_or_default()
 }
 
 /// Whether the turn's whole-tree pass left `root:path` out although it was

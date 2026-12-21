@@ -10,7 +10,7 @@
 use super::changes::{self, Changes, Scope};
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::history::{estimate_tokens, CHARS_PER_TOKEN};
-use super::turn::{authorize_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode};
+use super::turn::{authorize_tool, complete_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode, TurnModel};
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
 use crate::inference::providers::{endpoint_for, is_cloud, leaves_pc, load_providers, Endpoint};
@@ -72,6 +72,15 @@ pub(super) struct Plan {
 /// the card, the cloud confirmation and the run.
 pub(crate) fn target_of(args: &Value) -> &str {
     args.get("model_id").and_then(|v| v.as_str()).unwrap_or("").trim()
+}
+
+/// Providers that would get what a `delegate` call sends: the sub-agent's,
+/// and the main model's, which gets its answer (05 §5.1).
+pub(super) fn sends_to(ctx: &TurnCtx<'_>, args: &Value) -> Vec<String> {
+    match get_model_by_id(ctx.paths, target_of(args)) {
+        Ok(Some(target)) => TurnModel::new(ctx.paths, &target, Some(&ctx.model)).sends_to,
+        _ => ctx.model.sends_to.clone(),
+    }
 }
 
 fn confirmed_providers(ctx: &TurnCtx<'_>) -> Vec<String> {
@@ -317,14 +326,16 @@ fn attachments(ctx: &TurnCtx<'_>, files: &[String]) -> String {
     blocks.join("\n\n")
 }
 
-/// Events of the sub-agent go out as `agent.*` (approvals stay
-/// `turn.approval_required`), each tagged with its `agent_id`.
+/// Events of the sub-agent go out as `agent.*` (approvals and hooks stay
+/// `turn.approval_required` and `turn.hook`), each tagged with its `agent_id`.
 fn child_emit(parent: &EmitFn, agent_id: &str) -> EmitFn {
     let parent = parent.clone();
     let agent_id = agent_id.to_string();
     Arc::new(move |kind: String, mut data: Value| {
         let kind = match kind.strip_prefix("turn.") {
-            Some("approval_required") | None => kind,
+            Some("approval_required" | "hook") | None => kind,
+            // Said once per chat, so it can't get lost here.
+            Some("notice") if data["code"] == super::hooks::LEFT_OUT => kind,
             Some(rest) => format!("agent.{rest}"),
         };
         if let Some(obj) = data.as_object_mut() {
@@ -463,7 +474,7 @@ async fn run_one(ctx: &TurnCtx<'_>, main: &ModelProfile, round_idx: usize, mut r
             );
         }
     }
-    finish_tool(ctx, round_idx, rec).await
+    complete_tool(ctx, round_idx, rec, &ctx.stop).await
 }
 
 /// The sub-agent's own round loop. Returns (stop reason, final answer, error, rounds_used, files_opened).
@@ -560,6 +571,8 @@ async fn agent_rounds(
         emit: child_emit(&ctx.emit, agent_id),
         wrote: ctx.wrote.clone(),
         checkpoint: ctx.checkpoint.clone(),
+        model: TurnModel::new(paths, target, Some(&ctx.model)),
+        sub_agent: true,
     };
 
     let started_at = utc_now_iso();
@@ -730,12 +743,14 @@ async fn agent_rounds(
                     agent_id: None,
                     agent_rounds: None,
                     allowed_by: None,
+                    hooks: Vec::new(),
+                    hook_text: String::new(),
                     wire_extras: Default::default(),
                 };
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await
             } else {
-                match authorize_tool(&child, tc, r, stop, super::turn::asks_for_install(&child, cfg, tc)).await {
+                match authorize_tool(&child, tc, r, stop).await {
                     Authorized::Finished(rec) => rec,
                     Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
                 }
@@ -813,6 +828,7 @@ fn save_transcript(
         telemetry: json!({}),
         migrated: false,
         continues: None,
+        hooks: Vec::new(),
     });
     let lines = [header, json!(user), json!(assistant)].iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
     let _ = crate::platform::paths::write_text_atomic(&dir.join(format!("{agent_id}.jsonl")), &lines);

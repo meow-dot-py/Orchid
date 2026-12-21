@@ -217,6 +217,8 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
                     agent_id: None,
                     agent_rounds: None,
                     allowed_by: None,
+                    hooks: Vec::new(),
+                    hook_text: String::new(),
                     wire_extras: Default::default(),
             })
                 .collect()
@@ -253,6 +255,7 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
         telemetry: m.get("telemetry").cloned().unwrap_or(Value::Null),
         migrated: true,
         continues: None,
+        hooks: Vec::new(),
     }
 }
 

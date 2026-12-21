@@ -7,7 +7,7 @@ import { api, type ConfigPatch } from '../../api/client';
 import type { AgentConfigInfo, AgentGuards, AgentRange, AppConfig, ModelProfile } from '../../api/types';
 import { inputCls, SectionTitle, Toggle } from './parts';
 
-type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'fetch_github_raw' | 'strip_thinking_history';
+type GuardFlag = 'loop_guard' | 'repeat_call_block' | 'output_cleanup' | 'ask_on_installs' | 'ask_on_private_files' | 'fetch_github_raw' | 'strip_thinking_history';
 
 interface NumberRow {
   field: string; // "limits.x" or "guards.x"
@@ -37,13 +37,19 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; reviewer?
     ],
   },
   {
-    title: 'Installs',
+    title: 'Asking even on auto',
     flags: [
       {
         key: 'ask_on_installs',
         label: 'Ask before installs and downloads',
         on: 'A command or Python code that installs software or downloads from the network waits for your approval, even when commands run automatically.',
         off: 'Off: with commands on auto, installs and downloads run without asking (the card still flags them).',
+      },
+      {
+        key: 'ask_on_private_files',
+        label: 'Ask before a cloud model sees a private file',
+        on: 'Files git ignores, and files named like a secret (.env, keys), wait for your approval before their text goes to a cloud model. It checks the files tools open and the file names in a command; a script that opens one on its own is not caught, and neither is a secret inside an ordinary file.',
+        off: 'Off: a cloud model can read any file in the workspace that its tools may open, .env files too.',
       },
     ],
     rows: [],
@@ -108,6 +114,15 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; reviewer?
       { field: 'limits.calc_timeout_s', label: 'Calc timeout, seconds' },
       { field: 'limits.tool_output_max_chars', label: 'Tool output the model sees, characters', hint: 'Longer output is cut in the middle, with a note.' },
       { field: 'limits.read_file_max_lines', label: 'File lines per read' },
+    ],
+  },
+  {
+    title: 'Hooks',
+    hint: 'Your own rules are in Settings → Hooks.',
+    rows: [
+      { field: 'limits.hook_timeout_s', label: 'Hook timeout, seconds', hint: 'For hooks without their own.' },
+      { field: 'limits.hook_output_max_chars', label: 'Hook output the model sees, characters', hint: 'Longer output keeps its start and its end.' },
+      { field: 'limits.hook_continues', label: 'Times a failing check sends the model back', hint: 'Per answer, for hooks that run when an answer ends. After that you get a notice.' },
     ],
   },
 ];

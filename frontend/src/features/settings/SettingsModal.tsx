@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Search, Settings, X } from 'lucide-react';
 import type { AppConfig, EditionInfo, EngineStatus, FamilyEffort, ModelProfile, ProviderInfo, ProviderPreset } from '../../api/types';
 import { AgentSection } from './AgentSection';
+import { HooksSection } from './HooksSection';
 import { SkillsSection } from './SkillsSection';
 import { GeneralSection } from './GeneralSection';
 import { ModelsSection } from './ModelsSection';
@@ -12,7 +13,7 @@ import { ProvidersPanel } from './ProvidersPanel';
 import { DownloadsSection } from './DownloadsSection';
 import { useDownloads } from '../../state/downloads';
 
-export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'skills' | 'engine' | 'agent' | 'permissions' | 'downloads' | 'shortcuts' | 'about';
+export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'skills' | 'engine' | 'agent' | 'permissions' | 'hooks' | 'downloads' | 'shortcuts' | 'about';
 
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
@@ -24,6 +25,7 @@ const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
   { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit think history' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
+  { id: 'hooks', label: 'Hooks', keywords: 'hooks rules before after tool block command format test check automatic guard' },
   { id: 'downloads', label: 'Downloads', keywords: 'download hugging face engine llama.cpp build progress resume' },
   { id: 'shortcuts', label: 'Shortcuts', keywords: `keyboard keys ${SHORTCUTS.map(([k, w]) => `${k} ${w}`).join(' ')}` },
   { id: 'about', label: 'About', keywords: 'version edition home runtime keiki' },
@@ -38,6 +40,8 @@ interface SettingsModalProps {
   providers: ProviderInfo[];
   providerPresets: ProviderPreset[];
   activeSessionId: string | null;
+  /** The open chat's linked folder, or ''. */
+  linkedFolder: string;
   engine: EngineStatus;
   edition?: EditionInfo;
   apiVersion?: number;
@@ -161,6 +165,7 @@ export function SettingsModal(props: SettingsModalProps) {
             )}
             {tab === 'agent' && <AgentSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'permissions' && <PermissionsSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
+            {tab === 'hooks' && <HooksSection config={config} linkedFolder={props.linkedFolder} onToast={onToast} />}
             {tab === 'shortcuts' && <ShortcutsSection />}
             {tab === 'about' && <AboutSection edition={props.edition} apiVersion={props.apiVersion} />}
           </div>

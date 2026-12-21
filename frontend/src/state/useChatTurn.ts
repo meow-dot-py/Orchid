@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { api, ApiError, finishedMessage, type SessionPayload } from '../api/client';
 import { leftNote, withFileRetry } from '../ui/retry';
-import type { ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
+import type { ApproveExtra, ChatMessage, EngineDiagnosis, MentionItem, SessionDetail, SessionFileInfo } from '../api/types';
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
 import { confirmDialog } from '../ui/dialog';
@@ -83,6 +83,8 @@ export function useChatTurn({
   liveRef.current = live;
   const sending = useRef(false);
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
+  /** Something to settle in Settings → Hooks (05 §18). */
+  const [hookNotice, setHookNotice] = useState<{ sessionId: string; text: string } | null>(null);
   /** What the last turn start sent, for Retry after a failed load. */
   const lastSent = useRef<{ sessionId: string; text: string; mentions: string[]; mode?: TurnMode } | null>(null);
 
@@ -95,7 +97,8 @@ export function useChatTurn({
       if (cur.turnId && ev.turn_id && ev.turn_id !== cur.turnId) return;
 
       if (ev.type === 'turn.notice') {
-        showToast(String(ev.data.message || ''));
+        if (ev.data.action === 'open_hooks') setHookNotice({ sessionId: cur.sessionId, text: String(ev.data.message || '') });
+        else showToast(String(ev.data.message || ''));
         return;
       }
       if (ev.type === 'turn.usage') {
@@ -414,11 +417,11 @@ export function useChatTurn({
     await api.answerQuestion(turnId, questionId, answer);
   };
 
-  /** With `alwaysAllow`, saves that entry first (05 §5); a refusal throws. */
-  const approve = async (approvalId: string, approved: boolean, alwaysAllow?: string) => {
+  /** With `extra.alwaysAllow`, saves that entry first (05 §5); a refusal throws. */
+  const approve = async (approvalId: string, approved: boolean, extra?: ApproveExtra) => {
     const turnId = liveRef.current?.turnId;
     if (!turnId) return;
-    await api.approveTool(turnId, approvalId, approved, alwaysAllow);
+    await api.approveTool(turnId, approvalId, approved, extra);
   };
 
   /** Send the turn whose model failed to load again (after a fix). */
@@ -444,6 +447,8 @@ export function useChatTurn({
     loadFailure: loadFailure && activeSession && loadFailure.sessionId === activeSession.id ? loadFailure : null,
     retryLoadFailure,
     dismissLoadFailure: () => setLoadFailure(null),
+    hookNotice: hookNotice && hookNotice.sessionId === activeSession?.id ? hookNotice.text : null,
+    dismissHookNotice: () => setHookNotice(null),
     turnSession: live?.sessionId ?? null,
     streamingActive: live !== null,
     streamingMsg: live?.draft ?? null,

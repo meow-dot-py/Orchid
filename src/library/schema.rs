@@ -206,6 +206,34 @@ pub struct ToolCallRecord {
     /// thought signature), replayed to providers that want them (04 §1.2).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub wire_extras: serde_json::Map<String, Value>,
+    /// The user's hooks that ran on it (05 §18); what they printed for the
+    /// model is part of `output`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookRun>,
+    /// What hooks add to `output` once the tool is done.
+    #[serde(skip)]
+    pub hook_text: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookState {
+    Done,
+    Blocked,
+    Failed,
+}
+
+/// One run of a hook (05 §18).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HookRun {
+    pub name: String,
+    /// `before_tool`, `after_tool`, `turn_end` or `chat_start`.
+    pub event: String,
+    pub state: HookState,
+    pub ms: u64,
+    /// What it printed, when no tool result has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// One model call inside a turn: optional thinking and text, then the tool
@@ -283,6 +311,9 @@ pub struct AssistantMessage {
     /// Id of the assistant message this one continues (Continue action).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
+    /// `chat_start` and `turn_end` hooks that ran in this turn (05 §18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookRun>,
 }
 
 impl AssistantMessage {

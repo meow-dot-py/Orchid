@@ -9,6 +9,7 @@ mod keep;
 mod locks;
 pub mod messages;
 pub mod migrate;
+pub mod private;
 mod recap;
 mod sandbox;
 pub mod schema;
@@ -28,7 +29,7 @@ pub use messages::{append_message, read_messages, rewrite_messages, truncate_mes
 pub use recap::{read_recap, read_shared_recap, write_recap};
 pub use sandbox::{files_dir_for, resolve_sandbox_path, session_root, validate_session_id};
 pub use schema::{
-    AssistantMessage, LoopInfo, MessageRecord, Round, SessionFileInfo, SessionMeta, SessionSummary,
+    AssistantMessage, HookRun, LoopInfo, MessageRecord, Round, SessionFileInfo, SessionMeta, SessionSummary,
     StopReason, ToolCallRecord, ToolStatus, UserMessage,
 };
 pub use store::{

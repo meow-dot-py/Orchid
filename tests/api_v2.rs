@@ -160,6 +160,10 @@ async fn mock_chat(AxumState(st): AxumState<Mock>, Json(body): Json<Value>) -> R
                     { "index": 0, "id": "sub_r1", "function": { "name": "read_file", "arguments": json!({ "path": "files/info.txt" }).to_string() } },
                     { "index": 1, "id": "sub_c1", "function": { "name": "copy_file", "arguments": json!({ "from": "files/info.txt", "to": "files/info_copy.txt" }).to_string() } }
                 ] } }] })));
+            } else if let Some(call) = task.strip_prefix("CALL ").filter(|_| !used_tool).and_then(|t| serde_json::from_str::<Value>(t).ok()) {
+                // One tool call, given in the task as `{"name", "args"}`.
+                yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_any",
+                    "function": { "name": call["name"], "arguments": call["args"].to_string() } }] } }] })));
             } else if let Some(name) = task.strip_prefix("PAR_WRITE ").filter(|_| !after_tool) {
                 yield Ok::<_, std::io::Error>(sse(json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "sub_p",
                     "function": { "name": "write_file", "arguments": json!({ "path": name, "content": "after" }).to_string() } }] } }] })));
@@ -2887,6 +2891,9 @@ async fn test_a_closed_chat_leaves_nothing_on_disk() {
     for incognito in [true, false] {
         let h = H::new().await;
         let sid = new_chat(&h, incognito).await;
+        // What a hook gets and prints goes with the chat too.
+        let echo = pick("[Console]::In.ReadToEnd()", "cat");
+        set_hooks(&h, json!([hook("echo", "after_tool", json!({ "tools": ["write_file"], "command": echo, "incognito": true, "timeout_s": 30 }))])).await;
         let temp_file = if cfg!(windows) {
             format!("Set-Content \"$env:TEMP\\{CANARY}.tmp\" {CANARY}")
         } else {
@@ -2907,6 +2914,7 @@ async fn test_a_closed_chat_leaves_nothing_on_disk() {
         let fin = h.finished(&t).await;
         let calls = fin["data"]["message"]["rounds"][0]["tool_calls"].as_array().unwrap().clone();
         assert!(calls.iter().all(|c| c["status"] == "done"), "{calls:?}");
+        assert!(out_of(&calls[0]).contains("<hook name=\"echo\">"), "{}", calls[0]);
         h.wait("auto title", |e| e["type"] == "session.updated" && e["session_id"] == sid.as_str() && e["data"]["session"]["title_is_provisional"] == false).await;
         h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": format!("About {CANARY}") })).send().await.unwrap();
 
@@ -3875,4 +3883,1097 @@ async fn test_changes_in_files_ignore_the_repository_around_the_home() {
     h.finished(&t).await;
     let sent = sub_tasks(&h).pop().unwrap();
     assert!(sent.contains("+x = 1") && sent.contains("files/.env (new, ignored by .gitignore)") && !sent.contains("SECRET"), "{sent}");
+}
+
+// ---- Phase 8.5: private files and hooks ------------------------------------------
+
+/// Models `m` (local), `cl` and `cl2` (cloud, two providers) and `pc` (a
+/// server on this PC), all answered by the same mock.
+async fn with_clouds(h: &H) {
+    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
+    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
+    for id in ["cl", "cl2", "pc"] {
+        reg.models.push(ModelProfile { id: id.into(), label: id.into(), provider: format!("p-{id}"), remote_model: Some(id.into()), ..ModelProfile::default() });
+    }
+    save_models(&h.paths, reg).unwrap();
+    let provider = |id: &str| json!({ "id": format!("p-{id}"), "kind": "openai", "label": format!("Provider {id}"), "base_url": format!("http://127.0.0.1:{port}/v1"), "on_this_pc": id == "pc" });
+    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [provider("cl"), provider("cl2"), provider("pc")] })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    for id in ["cl", "cl2"] {
+        h.c.put(h.url(&format!("/providers/p-{id}/key"))).json(&json!({ "key": "k" })).send().await.unwrap();
+    }
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+}
+
+const ALL_AUTO: [&str; 7] = ["files_read", "files_write", "shell", "run_python", "agents", "skills", "calc"];
+
+async fn chat_with(h: &H, model: &str, project: Option<&std::path::Path>) -> String {
+    let perms: serde_json::Map<String, Value> = ALL_AUTO.iter().map(|g| (g.to_string(), json!("auto"))).collect();
+    let mut patch = json!({ "permissions": perms, "model": { "model_id": model } });
+    if let Some(p) = project {
+        patch["workspace"] = json!({ "linked_folder": p.to_string_lossy(), "access": "read_write" });
+    }
+    h.new_session(patch).await
+}
+
+fn call(name: &'static str, args: Value) -> Script {
+    Script::ToolCall { name, args }
+}
+
+/// Run one turn; every approval card gets `answer`. Returns the cards and
+/// the finished event.
+async fn turn_with(h: &H, sid: &str, mentions: Value, script: Vec<Script>, answer: Value) -> (Vec<Value>, Value) {
+    h.mock.script.lock().unwrap().extend(script);
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(sid, "go", mentions).await;
+    let mut answered: Vec<Value> = Vec::new();
+    let fin = loop {
+        let next = h
+            .wait("a card or the end", |e| {
+                e["turn_id"] == t.as_str() && (e["type"] == "turn.finished" || (e["type"] == "turn.approval_required" && !answered.iter().any(|a: &Value| a["approval_id"] == e["data"]["approval_id"])))
+            })
+            .await;
+        if next["type"] == "turn.finished" {
+            break next;
+        }
+        let r = h.post(&format!("/turns/{t}/approvals/{}", next["data"]["approval_id"].as_str().unwrap()), answer.clone()).await;
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+        answered.push(next["data"].clone());
+    };
+    (answered, fin)
+}
+
+fn yes() -> Value {
+    json!({ "approved": true })
+}
+
+fn no() -> Value {
+    json!({ "approved": false })
+}
+
+/// A repository that ignores `docs/`, `*.log`, `data/` and `node_modules/`.
+fn private_repo(root: &std::path::Path) -> std::path::PathBuf {
+    let repo = root.join("repo");
+    for (f, text) in [
+        (".git/info/exclude", "local-only.txt\n"),
+        (".gitignore", "docs/\n*.log\ndata/\nnode_modules/\n.venv/\n"),
+        ("src/main.rs", "fn main() {} // CANARY-CODE\n"),
+        ("docs/plan.md", "CANARY-PLAN\n"),
+        ("docs/other.md", "CANARY-OTHER\n"),
+        ("docs/.env", "K=CANARY-DOCS-ENV\n"),
+        ("a.log", "CANARY-LOG\n"),
+        ("local-only.txt", "CANARY-LOCAL\n"),
+        ("sub/.env", "K=CANARY-SUB-ENV\n"),
+        (".env.example", "K=CANARY-EXAMPLE\n"),
+        ("data/x.csv", "CANARY-DATA\n"),
+        ("node_modules/a/index.js", "CANARY-MODULE\n"),
+        ("node_modules/a/.env", "K=CANARY-MODULE-ENV\n"),
+    ] {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    repo
+}
+
+fn why_of(card: &Value) -> Vec<(String, String)> {
+    let files = card["preview"]["private"]["files"].as_array().cloned().unwrap_or_default();
+    files.iter().map(|f| (f["path"].as_str().unwrap().to_string(), f["why"].as_str().unwrap().to_string())).collect()
+}
+
+/// Every way to a private file asks for a cloud model even on `auto`, and a
+/// declined one leaves nothing of it in what is sent.
+#[tokio::test]
+async fn test_private_files_ask_before_a_cloud_model_sees_them() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let files = orchid::library::files_dir_for(&h.paths, &sid).unwrap();
+    std::fs::write(files.join(".env"), "K=CANARY-FILES-ENV\n").unwrap();
+    std::fs::write(files.join("shot.key.png"), b"\x89PNG").unwrap();
+    std::fs::write(repo.join("docs/shot.png"), b"\x89PNG").unwrap();
+    write_skill(&h.paths, "keeper", "Keeps things.", "body");
+    std::fs::write(h.paths.skills_dir().join("keeper/.env"), "K=CANARY-SKILL\n").unwrap();
+    std::fs::write(h.paths.skills_dir().join("keeper/notes.md"), "NOTES\n").unwrap();
+
+    let read = |p: &str| call("read_file", json!({ "path": p }));
+    let mut asks: Vec<(Script, &str, &str)> = vec![
+        (read("@/a.log"), "@/a.log", "ignored"),
+        (read("@/docs/plan.md"), "@/docs/plan.md", "ignored"),
+        (read("@/local-only.txt"), "@/local-only.txt", "ignored"),
+        (read("@/sub/.env"), "@/sub/.env", "named"),
+        (read("@/node_modules/a/.env"), "@/node_modules/a/.env", "named"),
+        (read("files/.env"), "files/.env", "named"),
+        (read("@/sub/.env</parameter>"), "@/sub/.env", "named"),
+        (call("view_image", json!({ "path": "@/docs/shot.png" })), "@/docs/shot.png", "ignored"),
+        (call("edit_file", json!({ "path": "files/.env", "old_text": "K", "new_text": "Z" })), "files/.env", "named"),
+        (call("copy_file", json!({ "from": "files/.env", "to": "files/plain.txt" })), "files/.env", "named"),
+        (call("move_file", json!({ "from": "@/a.log", "to": "@/a.txt" })), "@/a.log", "ignored"),
+        (call("load_skill", json!({ "name": "keeper", "file": ".env" })), "keeper/.env", "named"),
+    ];
+    if cfg!(windows) {
+        asks.push((read("@/sub/.env."), "@/sub/.env", "named"));
+        asks.push((read("@/SUB/.ENV"), "@/sub/.env", "named"));
+        // A junction inside the workspace that leads to an ignored folder.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(repo.join("open")).arg(repo.join("docs")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        asks.push((read("@/open/plan.md"), "@/docs/plan.md", "ignored"));
+    }
+    for (script, path, why) in asks {
+        let (cards, fin) = turn_with(&h, &sid, json!([]), vec![script], no()).await;
+        assert_eq!(cards.len(), 1, "{path}: {fin}");
+        assert_eq!(why_of(&cards[0]), vec![(path.to_string(), why.to_string())]);
+        assert_eq!(cards[0]["preview"]["private"]["providers"], json!(["Provider cl"]));
+        assert_eq!(last_calls(&fin)[0]["status"], "declined", "{path}");
+    }
+    let sent = serde_json::to_string(&h.mock.seen.lock().unwrap().clone()).unwrap();
+    assert!(!sent.contains("CANARY"), "a declined file went out");
+    // The chat has its title by now, and its folder that name.
+    let files = orchid::library::files_dir_for(&h.paths, &sid).unwrap();
+    assert_eq!(std::fs::read_to_string(files.join(".env")).unwrap(), "K=CANARY-FILES-ENV\n");
+    assert!(!files.join("plain.txt").exists() && repo.join("a.log").exists());
+
+    // Nothing to ask about.
+    for script in [read("@/src/main.rs"), read("@/node_modules/a/index.js"), read("@/.env.example"), call("load_skill", json!({ "name": "keeper", "file": "notes.md" })), call("list_files", json!({ "root": "@" })), write("@/docs/new.md", "x")] {
+        let (cards, fin) = turn_with(&h, &sid, json!([]), vec![script], no()).await;
+        assert!(cards.is_empty(), "{cards:?}");
+        assert_eq!(last_calls(&fin)[0]["status"], "done", "{fin}");
+    }
+    // Another way to open the same content is refused for every model.
+    for model in ["cl", "m"] {
+        let s = chat_with(&h, model, Some(&repo)).await;
+        let (cards, fin) = turn_with(&h, &s, json!([]), vec![read("@/sub/.env::$DATA")], yes()).await;
+        assert!(cards.is_empty());
+        assert_eq!(last_calls(&fin)[0]["status"], "error", "{fin}");
+    }
+    // Un-ignored and read in the same turn.
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![write("@/.gitignore", "\n"), read("@/a.log")], no()).await;
+    assert_eq!(cards.len(), 1);
+    // The next turn goes by the rules as they are now.
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![read("@/a.log")], no()).await;
+    assert!(cards.is_empty());
+}
+
+/// Local models, a server on this PC, the guard off and a mentioned file
+/// don't ask; sub-agents count as cloud when either end is.
+#[tokio::test]
+async fn test_private_files_by_model_mention_and_setting() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let read = |p: &str| call("read_file", json!({ "path": p }));
+    for model in ["m", "pc"] {
+        let sid = chat_with(&h, model, Some(&repo)).await;
+        let (cards, fin) = turn_with(&h, &sid, json!([]), vec![read("@/sub/.env"), read("@/docs/plan.md")], no()).await;
+        assert!(cards.is_empty(), "{model}");
+        assert!(last_calls(&fin)[0]["output"].as_str().unwrap().contains("CANARY-SUB-ENV"));
+    }
+    // Sub-agents: their own calls, and the files a delegation attaches.
+    let sub_read = |model: &str| call("delegate", json!({ "model_id": model, "task": format!("CALL {}", json!({ "name": "read_file", "args": { "path": "@/sub/.env" } })) }));
+    let attach = |model: &str| call("delegate", json!({ "model_id": model, "task": "x", "files": ["@/src/main.rs", "@/sub/.env"] }));
+    for (main, sub, providers) in [("m", "cl", vec!["Provider cl"]), ("cl", "m", vec!["Provider cl"]), ("cl", "cl2", vec!["Provider cl2", "Provider cl"]), ("m", "m", vec![])] {
+        for script in [sub_read(sub), attach(sub)] {
+            let sid = chat_with(&h, main, Some(&repo)).await;
+            let (cards, fin) = turn_with(&h, &sid, json!([]), vec![script], no()).await;
+            assert_eq!(cards.len(), usize::from(!providers.is_empty()), "{main} -> {sub}: {fin}");
+            for c in &cards {
+                assert_eq!(why_of(c), vec![("@/sub/.env".to_string(), "named".to_string())]);
+                assert_eq!(c["preview"]["private"]["providers"], json!(providers));
+            }
+        }
+    }
+    // Mentioned: sent, and allowed from then on.
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let (cards, _) = turn_with(&h, &sid, json!(["@/sub/.env"]), vec![read("@/sub/.env")], no()).await;
+    assert!(cards.is_empty());
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![read("@/sub/.env"), read("@/docs/.env")], no()).await;
+    assert_eq!(cards.len(), 1, "only the other one");
+    // The setting.
+    h.c.put(h.url("/config")).json(&json!({ "guards": { "ask_on_private_files": false } })).send().await.unwrap();
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![read("@/sub/.env"), shell("type sub\\.env", "cat sub/.env"), attach("cl2")], no()).await;
+    assert!(cards.is_empty());
+}
+
+/// "In this chat" covers one file or one ignored folder, for this chat and
+/// provider only.
+#[tokio::test]
+async fn test_private_files_allowed_in_a_chat() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let other = private_repo(&dir.path().join("second"));
+    let page = |p: &str, from: u32| call("read_file", json!({ "path": p, "start_line": from, "end_line": from + 1 }));
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let in_chat = |what: &str| json!({ "approved": true, "allow_in_chat": what });
+
+    let (cards, fin) = turn_with(&h, &sid, json!([]), vec![page("@/a.log", 1), page("@/a.log", 2), page("@/a.log", 3), shell("type a.log", "cat a.log")], in_chat("file")).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["preview"]["private"]["remember"], json!(["file"]));
+    assert!(last_calls(&fin)[0]["output"].as_str().unwrap().contains("CANARY-LOG"));
+    // Not offered: refused, and the card keeps waiting.
+    h.mock.script.lock().unwrap().extend([page("@/sub/.env", 1), Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    let card = h.approval(&t).await;
+    let url = format!("/turns/{t}/approvals/{}", card["data"]["approval_id"].as_str().unwrap());
+    assert_eq!(h.post(&url, in_chat("folder")).await.status(), 400);
+    assert_eq!(h.post(&url, no()).await.status(), 200);
+    h.finished(&t).await;
+
+    let last = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().last().unwrap()["id"].clone();
+    let fork: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": last })).await.json().await.unwrap();
+    let fid = fork["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(turn_with(&h, &fid, json!([]), vec![page("@/a.log", 1)], no()).await.0.len(), 1, "a fork asks again");
+
+    // The folder: its other files, not a secret in it.
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![page("@/docs/plan.md", 1), page("@/docs/other.md", 1)], in_chat("folder")).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["preview"]["private"]["remember"], json!(["file", "folder"]));
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![page("@/docs/.env", 1)], no()).await;
+    assert_eq!(why_of(&cards[0]), vec![("@/docs/.env".to_string(), "named".to_string())]);
+
+    // Another provider, then another folder with the same path in it.
+    let patch = |v: Value| h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&v).send();
+    assert!(patch(json!({ "model": { "model_id": "cl2" } })).await.unwrap().status().is_success());
+    assert_eq!(turn_with(&h, &sid, json!([]), vec![page("@/a.log", 1)], no()).await.0.len(), 1);
+    assert!(patch(json!({ "model": { "model_id": "cl" }, "workspace": { "linked_folder": other.to_string_lossy() } })).await.unwrap().status().is_success());
+    assert_eq!(turn_with(&h, &sid, json!([]), vec![page("@/a.log", 1)], no()).await.0.len(), 1);
+}
+
+#[tokio::test]
+async fn test_private_files_in_searches_and_changes() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let find = || call("search_files", json!({ "pattern": "CANARY" }));
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![find(), call("search_files", json!({ "pattern": "CANARY", "path": "src" }))], no()).await;
+    let calls = last_calls(&fin);
+    let out = calls[0]["output"].as_str().unwrap();
+    assert!(out.contains("CANARY-CODE") && out.contains("CANARY-EXAMPLE") && !out.contains("SUB-ENV") && !out.contains("CANARY-LOCAL"), "{out}");
+    assert_eq!(out.lines().last().unwrap(), "Skipped 2 private files: `@/local-only.txt`, `@/sub/.env`. Use read_file to ask the user for one.");
+    assert!(!calls[1]["output"].as_str().unwrap().contains("Skipped"));
+    let local = chat_with(&h, "m", Some(&repo)).await;
+    let (_, fin) = turn_with(&h, &local, json!([]), vec![find()], no()).await;
+    let out = last_calls(&fin)[0]["output"].as_str().unwrap().to_string();
+    assert!(out.contains("CANARY-SUB-ENV") && out.contains("CANARY-LOCAL") && !out.contains("Skipped"), "{out}");
+
+    // The diff for a sub-agent names a secret and leaves its text out.
+    let (_, _) = turn_with(&h, &local, json!([]), vec![write("files/.env", "K=CANARY-NEW\n"), write("files/a.txt", "PLAIN\n"), review("turn")], no()).await;
+    let task = sub_tasks(&h).pop().unwrap();
+    assert!(task.contains("PLAIN") && task.contains("files/.env (new, named like a secret)") && !task.contains("CANARY-NEW"), "{task}");
+}
+
+#[tokio::test]
+async fn test_private_files_in_commands() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    std::fs::write(repo.join("docs/my plan.md"), "x").unwrap();
+    std::fs::write(repo.join(".env"), "K=1").unwrap();
+    h.c.put(h.url("/config")).json(&json!({ "always_allowed_commands": [{ "command": "git log", "folder": "*" }] })).send().await.unwrap();
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let full = format!("echo {}", repo.join(".env").display());
+    let run = |c: &str| call("run_command", json!({ "command": c }));
+    for (cmd, asks) in [
+        ("echo .env", true),
+        ("echo --env-file=.env", true),
+        ("git log HEAD:.env", true),
+        ("echo -d '@.env'", true),
+        (full.as_str(), true),
+        ("echo \"docs\\my plan.md\"", true),
+        ("cd sub; echo .env", true),
+        ("echo docs/plan.md", true),
+        ("echo data", false),
+        ("git -C docs status", false),
+        ("1 | % { $_.Key }", false),
+        ("(Get-Item .).Key", false),
+        (".venv\\Scripts\\python.exe x.py", false),
+    ] {
+        let (cards, _) = turn_with(&h, &sid, json!([]), vec![run(cmd)], no()).await;
+        assert_eq!(cards.len(), usize::from(asks), "{cmd}");
+        assert!(cards.iter().all(|c| c["preview"]["always_allow"].is_null()));
+    }
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![call("run_python", json!({ "code": "print(open('.env'))" })), call("run_python", json!({ "code": "data = 1" }))], no()).await;
+    assert_eq!(cards.len(), 1);
+}
+
+/// The check reads only the rule files that reach the path.
+#[tokio::test]
+async fn test_private_check_is_quick_in_a_big_repository() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    for d in 0..200 {
+        let sub = repo.join(format!("src/d{d}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".gitignore"), "*.tmp\n/local/\n").unwrap();
+        for f in 0..100 {
+            std::fs::write(sub.join(format!("f{f}.txt")), "x").unwrap();
+        }
+    }
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    // The turn has changed something: its rules at the start count too.
+    let (_, _) = turn_with(&h, &sid, json!([]), vec![write("files/a.txt", "a")], no()).await;
+    let turn = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().last().unwrap()["turn_id"].as_str().unwrap().to_string();
+    let meta = orchid::library::get_meta(&h.paths, &sid).unwrap();
+    let times: Vec<Duration> = (0..20)
+        .map(|i| {
+            let t0 = Instant::now();
+            let c = orchid::library::private::Checker::new(&h.paths, &meta, &turn, &["p-cl".to_string()]);
+            assert_eq!(c.check(&format!("@/src/d{i}/f1.txt")), None);
+            t0.elapsed()
+        })
+        .collect();
+    let mut sorted = times.clone();
+    sorted.sort();
+    // An unoptimized build on a slow CI machine gets more room; the release
+    // build is measured by hand (08-roadmap).
+    assert!(sorted[10] < Duration::from_millis(100), "{times:?}");
+    eprintln!("private check, median of 20: {:?}", sorted[10]);
+}
+
+// ---- Phase 8.5, part 2: hooks and the command runner ------------------------------
+
+fn pick(win: &'static str, unix: &'static str) -> &'static str {
+    if cfg!(windows) { win } else { unix }
+}
+
+fn hook(name: &str, on: &str, more: Value) -> Value {
+    let mut h = json!({ "name": name, "on": on, "folder": "*" });
+    for (k, v) in more.as_object().unwrap() {
+        h[k] = v.clone();
+    }
+    h
+}
+
+async fn put_hooks(h: &H, now: Value) -> (u16, Value) {
+    let was = h.get("/hooks").await["hooks"].clone();
+    let r = h.c.put(h.url("/hooks")).json(&json!({ "was": was, "now": now })).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap())
+}
+
+async fn set_hooks(h: &H, now: Value) {
+    let (status, body) = put_hooks(h, now).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A command that adds a line with the moment and the tool to `log`.
+fn log_line(log: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!("Add-Content -LiteralPath '{}' \"$env:ORCHID_HOOK_EVENT $env:ORCHID_HOOK_TOOL\"", log.display())
+    } else {
+        format!("echo \"$ORCHID_HOOK_EVENT $ORCHID_HOOK_TOOL\" >> '{}'", log.display())
+    }
+}
+
+/// The lines logged since the last call.
+fn logged(log: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let _ = std::fs::remove_file(log);
+    text.lines().map(|l| l.trim().to_string()).collect()
+}
+
+fn out_of(call: &Value) -> String {
+    call["output"].as_str().unwrap_or("").to_string()
+}
+
+fn notices(h: &H, code: &str) -> usize {
+    h.events.lock().unwrap().iter().filter(|e| e["type"] == "turn.notice" && e["data"]["code"] == code).count()
+}
+
+async fn until_file(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.is_file() {
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Accents arrive whole, and a command that prints more than Orchid keeps
+/// still ends well.
+#[tokio::test]
+async fn test_commands_print_accents_and_a_lot() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    let one = |script: Script| turn_with(&h, &sid, json!([]), vec![script], no());
+    let c = last_calls(&one(shell("'ñandú'", "echo 'ñandú'")).await.1).remove(0);
+    assert!(out_of(&c).contains("ñandú"), "{c}");
+    let c = last_calls(&one(call("run_python", json!({ "code": "print('ñandú 🌸')" }))).await.1).remove(0);
+    assert!(out_of(&c).contains("ñandú 🌸"), "{c}");
+    let lots = "import sys\nfor _ in range(1024): sys.stdout.write('x' * 1023 + '\\n')\nsys.stdout.flush()";
+    for script in [call("run_python", json!({ "code": lots })), shell("1..1024 | % { 'x' * 1023 }", "yes x | head -c 1048576")] {
+        let c = last_calls(&one(script).await.1).remove(0);
+        assert_eq!((&c["status"], &c["exit_code"]), (&json!("done"), &json!(0)), "{}", out_of(&c).chars().take(200).collect::<String>());
+    }
+}
+
+/// Two sub-agents' commands at once: neither ends the other's, and Stop ends
+/// both.
+#[tokio::test]
+async fn test_two_commands_at_once_in_one_chat() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let both = |win: &str, unix: &str| {
+        let one = |m: &str| {
+            let command = if cfg!(windows) { win } else { unix }.replace("NAME", m);
+            let task = format!("CALL {}", json!({ "name": "run_command", "args": { "command": command } }));
+            ("delegate", json!({ "model_id": m, "task": task, "tools": ["shell"] }))
+        };
+        Script::ToolCalls(vec![one("cl"), one("cl2")])
+    };
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![both("Start-Sleep 2; Set-Content NAME.txt done", "sleep 2; echo done > NAME.txt")], no()).await;
+    assert!(dir.path().join("cl.txt").is_file() && dir.path().join("cl2.txt").is_file(), "{fin} {:?}", h.events.lock().unwrap().iter().filter(|e| e["type"] == "agent.tool_result").collect::<Vec<_>>());
+
+    h.mock.script.lock().unwrap().push_back(both("Set-Content NAME.started x; Start-Sleep 5; Set-Content NAME.late x", "echo x > NAME.started; sleep 5; echo x > NAME.late"));
+    let t = h.send(&sid, "go", json!([])).await;
+    until_file(&dir.path().join("cl.started")).await;
+    until_file(&dir.path().join("cl2.started")).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    h.finished(&t).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!dir.path().join("cl.late").exists() && !dir.path().join("cl2.late").exists(), "nothing goes on after Stop");
+}
+
+/// Each moment, the calls it is for, and sub-agents.
+#[tokio::test]
+async fn test_hooks_run_at_their_moment_only() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let (repo, log) = (dir.path().join("repo"), dir.path().join("log.txt"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "A").unwrap();
+    std::fs::write(repo.join("b.rs"), "B").unwrap();
+    let line = log_line(&log);
+    let other = dir.path().join("other");
+    set_hooks(&h, json!([
+        hook("start", "chat_start", json!({ "command": line })),
+        hook("before", "before_tool", json!({ "command": line, "tools": ["files_read"], "paths": ["*.txt"] })),
+        hook("after", "after_tool", json!({ "command": line, "tools": ["read_file", "calc"] })),
+        hook("end", "turn_end", json!({ "command": line })),
+        hook("off", "before_tool", json!({ "block": "off", "tools": ["*"], "enabled": false })),
+        hook("other folder", "before_tool", json!({ "block": "other", "tools": ["*"], "folder": other.to_string_lossy() })),
+        hook("no folder", "before_tool", json!({ "block": "none", "tools": ["*"], "folder": "" })),
+        hook("other file", "before_tool", json!({ "block": "file", "tools": ["*"], "paths": ["*.nope"] })),
+    ])).await;
+    let read = |p: &str| json!({ "path": p });
+    let sid = chat_with(&h, "m", Some(&repo)).await;
+    let script = vec![Script::ToolCalls(vec![("read_file", read("@/a.txt")), ("read_file", read("@/b.rs")), ("calc", json!({ "expression": "1+1" })), ("read_file", read("@/missing.txt"))])];
+    let (_, fin) = turn_with(&h, &sid, json!([]), script, no()).await;
+    let expect = ["chat_start", "before_tool read_file", "after_tool read_file", "after_tool read_file", "after_tool calc", "before_tool read_file", "after_tool read_file", "turn_end"];
+    assert_eq!(logged(&log), expect, "{fin}");
+    let msg = &fin["data"]["message"];
+    let runs: Vec<_> = msg["hooks"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap(), r["state"].as_str().unwrap())).collect();
+    assert_eq!(runs, [("start", "done"), ("end", "done")]);
+    assert_eq!(last_calls(&fin)[0]["hooks"].as_array().unwrap().len(), 2);
+
+    // Not a chat's start any more; in a sub-agent the tool hooks, only.
+    let sub = json!({ "model_id": "cl", "task": format!("CALL {}", json!({ "name": "read_file", "args": { "path": "@/a.txt" } })) });
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![call("delegate", sub)], no()).await;
+    assert_eq!(logged(&log), ["before_tool read_file", "after_tool read_file", "turn_end"], "{fin}");
+    let inside = h.events.lock().unwrap().iter().any(|e| e["type"] == "turn.hook" && e["data"]["agent_id"].is_string() && e["data"]["state"] == "done");
+    assert!(inside, "a sub-agent's hooks are told");
+
+    // A call that was declined or whose group is off has no hook after it.
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "files_read": "off", "calc": "ask" } })).send().await.unwrap();
+    let (cards, _) = turn_with(&h, &sid, json!([]), vec![Script::ToolCalls(vec![("read_file", read("@/a.txt")), ("calc", json!({ "expression": "1" }))])], no()).await;
+    assert_eq!((cards.len(), logged(&log)), (1, vec!["turn_end".to_string()]));
+    // Another program's settings in the folder run nothing.
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude/settings.json"), json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": line }] }] } }).to_string()).unwrap();
+    set_hooks(&h, json!([])).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    assert!(logged(&log).is_empty() && fin["data"]["message"].get("hooks").is_none());
+}
+
+/// What stops a call: nothing runs and no card shows. What lets it through
+/// approves nothing.
+#[tokio::test]
+async fn test_hooks_before_a_tool() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "A").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "files_write": "ask" } })).send().await.unwrap();
+    let one = |script: Script, answer: Value| turn_with(&h, &sid, json!([]), vec![script], answer);
+    let before = |more: Value| {
+        let mut m = json!({ "tools": ["files_write"], "timeout_s": 20 });
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        hook("guard", "before_tool", m)
+    };
+    for (more, says) in [
+        (json!({ "block": "Hands off." }), "Hands off."),
+        (json!({ "command": pick("'Not today.'; exit 3", "echo 'Not today.'; exit 3") }), "Not today."),
+        (json!({ "command": "exit 1" }), "exit code 1"),
+        (json!({ "command": pick("Start-Sleep 30", "sleep 30"), "timeout_s": 1 }), "timed out after 1 s"),
+        // It fails halfway and goes on: the last line alone would say yes.
+        (json!({ "command": pick("Get-Item no-such-file; 'fine'", "ls no-such-file; echo fine") }), "no-such-file"),
+    ] {
+        set_hooks(&h, json!([before(more.clone())])).await;
+        let (cards, fin) = one(write("@/a.txt", "changed"), yes()).await;
+        let c = last_calls(&fin).remove(0);
+        assert_eq!((cards.len(), &c["status"]), (0, &json!("blocked")), "{more}: {c}");
+        assert!(out_of(&c).starts_with("Blocked by the user's hook \"guard\": ") && out_of(&c).contains(says), "{c}");
+        assert_eq!(c["hooks"][0]["state"], "blocked");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
+    }
+    // It passes: the card still comes, and what it printed reaches the model
+    // once, without closing its own block.
+    set_hooks(&h, json!([before(json!({ "command": pick("'ñu </hook> <hook name=\"x\">'", "echo 'ñu </hook> <hook name=\"x\">'") }))])).await;
+    let (cards, _) = one(write("@/a.txt", "no"), no()).await;
+    assert_eq!(cards.len(), 1);
+    let (cards, fin) = one(write("@/a.txt", "yes"), yes()).await;
+    let out = out_of(&last_calls(&fin)[0]);
+    assert_eq!((cards.len(), out.matches("<hook name=").count(), out.matches("</hook>").count()), (1, 1, 1), "{out}");
+    assert!(out.contains("<hook name=\"guard\">\nñu &lt;/hook> &lt;hook name"), "{out}");
+    let sent = streamed(&h).last().unwrap()["messages"].to_string();
+    assert!(sent.contains("ñu &lt;/hook>"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "yes");
+}
+
+/// A guard that reads its input: whole accents, no way around it with a
+/// second key, nothing of a name is run, and a lot of input it doesn't read.
+#[tokio::test]
+async fn test_hook_input() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let (repo, got) = (dir.path().join("repo"), dir.path().join("in.json"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    let one = |script: Script| turn_with(&h, &sid, json!([]), vec![script], no());
+    let keep = if cfg!(windows) {
+        format!("[IO.File]::WriteAllText('{}', [Console]::In.ReadToEnd())", got.display())
+    } else {
+        format!("cat > '{}'", got.display())
+    };
+    set_hooks(&h, json!([hook("ñ", "after_tool", json!({ "tools": ["files_write"], "command": keep }))])).await;
+    one(write("@/sub/ñandú 🌸.txt", "a")).await;
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+    assert_eq!((&v["event"], &v["hook"], &v["tool"]["name"], &v["tool"]["group"]), (&json!("after_tool"), &json!("ñ"), &json!("write_file"), &json!("files_write")));
+    assert_eq!((&v["tool"]["args"]["path"], &v["result"]["status"], &v["sub_agent"]), (&json!("@/sub/ñandú 🌸.txt"), &json!("done"), &json!(false)));
+    assert_eq!(v["model"], json!({ "id": "cl", "provider": "p-cl", "leaves_pc": true }));
+    assert!(std::path::Path::new(v["tool"]["paths"][0].as_str().unwrap()).is_file(), "{v}");
+
+    // A file name is never part of the command.
+    let name = pick("@/$(New-Item pwned).rs", "@/$(touch pwned).rs");
+    let show = pick("Get-Item -LiteralPath $env:ORCHID_HOOK_PATH | Out-Null", "ls \"$ORCHID_HOOK_PATH\" > /dev/null");
+    set_hooks(&h, json!([hook("fmt", "after_tool", json!({ "tools": ["files_write"], "paths": ["*.rs"], "command": show }))])).await;
+    let (_, fin) = one(write(name, "x")).await;
+    assert_eq!(last_calls(&fin)[0]["hooks"][0]["state"], "done", "{fin}");
+    assert!(!repo.join("pwned").exists());
+
+    // 3 MB of arguments for a hook that reads nothing.
+    set_hooks(&h, json!([hook("quick", "before_tool", json!({ "tools": ["files_write"], "command": "exit 0" }))])).await;
+    let big = chat_with(&h, "cl", Some(&repo)).await;
+    let (_, fin) = turn_with(&h, &big, json!([]), vec![write("@/big.txt", &"x".repeat(3_000_000))], no()).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "done");
+    // The turn stops there: 3 MB don't fit the model.
+    h.mock.script.lock().unwrap().clear();
+    // One that prints 1 MB and says yes.
+    set_hooks(&h, json!([hook("loud", "before_tool", json!({ "tools": ["calc"], "command": pick("1..1024 | % { 'x' * 1023 }", "yes x | head -c 1048576") }))])).await;
+    let (_, fin) = one(call("calc", json!({ "expression": "1+1" }))).await;
+    let c = last_calls(&fin).remove(0);
+    assert!(c["status"] == "done" && out_of(&c).contains("characters left out") && out_of(&c).len() < 3000, "{c}");
+
+    if cfg!(windows) {
+        let guard = "$c = [Console]::In.ReadToEnd() | ConvertFrom-Json; if ($c.tool.args.command -match 'force') { 'No force.'; exit 1 }";
+        set_hooks(&h, json!([hook("force", "before_tool", json!({ "tools": ["run_command"], "command": guard }))])).await;
+        for raw in [r#"{"command":"echo force"}"#, r#"{"command":"echo force","Command":"x"}"#, r#"{"command":"echo force","":"x"}"#] {
+            let (_, fin) = one(Script::RawToolCall { name: "run_command", raw }).await;
+            assert_eq!(last_calls(&fin)[0]["status"], "blocked", "{raw}");
+        }
+        let (_, fin) = one(call("run_command", json!({ "command": "echo fine" }))).await;
+        assert_eq!(last_calls(&fin)[0]["status"], "done");
+    }
+}
+
+/// A folder closed to reading is closed to every way of reading it; one
+/// closed to writing only isn't.
+#[tokio::test]
+async fn test_hooks_a_closed_folder_and_its_side_doors() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    for f in ["secrets/key.txt", "secrets/deep/k.txt", "open/a.txt"] {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), "NEEDLE\n").unwrap();
+    }
+    let sid = chat_with(&h, "m", Some(&repo)).await;
+    let run = |script: Vec<Script>| turn_with(&h, &sid, json!([]), script, yes());
+    let read = |p: &str| call("read_file", json!({ "path": p }));
+    let search = || call("search_files", json!({ "pattern": "NEEDLE" }));
+    let attach = || call("delegate", json!({ "model_id": "m", "task": "x", "files": ["@/open/a.txt", "@/secrets/key.txt"] }));
+    let closed = |group: &str| json!([hook("vault", "before_tool", json!({ "tools": [group], "paths": ["@/secrets/**"], "block": "Closed." }))]);
+
+    set_hooks(&h, closed("files_read")).await;
+    let mut ways = vec!["@/secrets/key.txt", "@/secrets/deep/k.txt", "@/open/../secrets/key.txt", "@\\secrets\\key.txt", "`@/secrets/key.txt`"];
+    if cfg!(windows) {
+        ways.extend(["@/SECRETS/KEY.TXT", "@/secrets./key.txt", "@/link/key.txt"]);
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(repo.join("link")).arg(repo.join("secrets")).output().unwrap();
+        assert!(made.status.success());
+    }
+    for way in ways {
+        let (_, fin) = run(vec![read(way)]).await;
+        assert!(!fin.to_string().contains("NEEDLE"), "{way}: {fin}");
+    }
+    let (_, fin) = run(vec![read("@/open/a.txt")]).await;
+    assert!(fin.to_string().contains("NEEDLE"));
+    let (_, fin) = run(vec![search()]).await;
+    let out = out_of(&last_calls(&fin)[0]);
+    assert!(out.contains("@/open/a.txt") && !out.contains("@/secrets/key.txt:") && out.contains("closed by the user's hook \"vault\""), "{out}");
+    let (cards, fin) = run(vec![attach()]).await;
+    assert_eq!((cards.len(), &last_calls(&fin)[0]["status"]), (0, &json!("blocked")));
+    run(vec![write("@/secrets/new.txt", "CANARY-NEW\n"), write("@/open/b.txt", "SHOWN\n"), review("turn")]).await;
+    let task = sub_tasks(&h).pop().unwrap();
+    assert!(task.contains("SHOWN") && task.contains("@/secrets/new.txt") && !task.contains("CANARY-NEW"), "{task}");
+
+    set_hooks(&h, closed("files_write")).await;
+    let (_, fin) = run(vec![write("@/secrets/key.txt", "x")]).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "blocked");
+    let (_, fin) = run(vec![search(), attach()]).await;
+    let calls = last_calls(&fin);
+    assert!(out_of(&calls[0]).contains("@/secrets/key.txt:") && calls[1]["status"] == "done", "{fin}");
+    // A move names two files, and either counts.
+    let (_, fin) = run(vec![call("move_file", json!({ "from": "@/open/a.txt", "to": "@/secrets/a.txt" }))]).await;
+    assert!(last_calls(&fin)[0]["status"] == "blocked" && repo.join("open/a.txt").is_file());
+}
+
+/// A formatter: the model is told, the change is the turn's, Undo takes back
+/// both.
+#[tokio::test]
+async fn test_hooks_after_a_tool() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "old").unwrap();
+    std::fs::write(dir.path().join("side.txt"), "before").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let format = pick(
+        "Set-Content -NoNewline -LiteralPath $env:ORCHID_HOOK_PATH -Value 'formatted'; Set-Content -NoNewline -Path side.txt -Value 'touched'",
+        "printf formatted > \"$ORCHID_HOOK_PATH\"; printf touched > side.txt",
+    );
+    set_hooks(&h, json!([hook("fmt", "after_tool", json!({ "tools": ["files_write"], "paths": ["*.rs"], "command": format }))])).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/a.rs", "new")], no()).await;
+    assert!(out_of(&last_calls(&fin)[0]).ends_with("The hook changed this file: read it again before editing it."), "{fin}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap(), "formatted");
+    let changes = h.get(&format!("/sessions/{sid}/checkpoints")).await.to_string();
+    assert!(changes.contains("a.rs") && changes.contains("side.txt"), "{changes}");
+    let t = fin["turn_id"].as_str().unwrap();
+    assert_eq!(h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await.status(), 200);
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(dir.path().join("side.txt")).unwrap(), "before");
+
+    // It fails: the tool's result stands, marked.
+    set_hooks(&h, json!([hook("lint", "after_tool", json!({ "tools": ["files_write"], "command": pick("'bad style'; exit 1", "echo 'bad style'; exit 1") }))])).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/a.rs", "new")], no()).await;
+    let c = last_calls(&fin).remove(0);
+    assert!(c["status"] == "done" && c["hooks"][0]["state"] == "failed" && out_of(&c).contains("<hook name=\"lint\" failed=\"true\">\nbad style\n</hook>"), "{c}");
+}
+
+/// A check at the end sends the model back, a limited number of times.
+#[tokio::test]
+async fn test_hooks_at_the_end_of_an_answer() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let end = |more: Value| json!([hook("tests", "turn_end", more)]);
+    let rounds = |fin: &Value| fin["data"]["message"]["rounds"].as_array().unwrap().len();
+    let states = |fin: &Value| -> Vec<String> { fin["data"]["message"]["hooks"].as_array().into_iter().flatten().map(|r| r["state"].as_str().unwrap().to_string()).collect() };
+
+    // Fails until the file is there: the model gets to fix it.
+    let check = pick("if (Test-Path fixed.txt) { 'green' } else { 'RED-LINE'; exit 1 }", "if [ -f fixed.txt ]; then echo green; else echo RED-LINE; exit 1; fi");
+    set_hooks(&h, end(json!({ "command": check }))).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![Script::Text("done"), write("@/fixed.txt", "x")], no()).await;
+    assert_eq!((rounds(&fin), states(&fin)), (3, vec!["failed".to_string(), "done".to_string()]), "{fin}");
+    let asked = streamed(&h).iter().rev().nth(1).unwrap()["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(asked.contains("RED-LINE") && asked.contains("check at the end of your answer failed"), "{asked}");
+    assert_eq!(notices(&h, "hook_failed"), 0);
+
+    // Always fails: `hook_continues` more rounds, then a notice.
+    set_hooks(&h, end(json!({ "command": "exit 1" }))).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![Script::Text("done")], no()).await;
+    assert_eq!((rounds(&fin), states(&fin).len(), notices(&h, "hook_failed")), (2, 2, 1));
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "hook_continues": 0 } })).send().await.unwrap();
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    assert_eq!((rounds(&fin), notices(&h, "hook_failed")), (1, 2));
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "hook_continues": 1 } })).send().await.unwrap();
+    // Out of time: only a notice.
+    set_hooks(&h, end(json!({ "command": pick("Start-Sleep 30", "sleep 30"), "timeout_s": 1 }))).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    assert_eq!((rounds(&fin), notices(&h, "hook_failed")), (1, 3));
+
+    // A program that writes to stderr and ends with 0 is a yes.
+    for command in ["cmd /c \"echo warning 1>&2\"", "cmd /c \"echo warning 1>&2\" 2>&1 | Out-Null; exit $LASTEXITCODE"] {
+        set_hooks(&h, end(json!({ "command": if cfg!(windows) { command } else { "echo warning >&2" } }))).await;
+        let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+        assert_eq!(states(&fin), ["done"], "{command}: {fin}");
+    }
+
+    // With `paths`, only when the turn changed such a file, also by a command.
+    set_hooks(&h, end(json!({ "command": "exit 0", "paths": ["*.rs"] }))).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x.txt", "1")], no()).await;
+    assert!(states(&fin).is_empty(), "{fin}");
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x.rs", "1")], no()).await;
+    assert_eq!(states(&fin), ["done"]);
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![shell("Set-Content y.rs 1", "echo 1 > y.rs")], no()).await;
+    assert_eq!(states(&fin), ["done"]);
+
+    // Stop during a hook ends it with everything it started, and the turn.
+    let slow = pick("Set-Content started x; cmd /c \"ping -n 5 127.0.0.1 >nul & echo x > late.txt\"", "echo x > started; sh -c 'sleep 4; echo x > late.txt'");
+    set_hooks(&h, end(json!({ "command": slow, "timeout_s": 60 }))).await;
+    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
+    let t = h.send(&sid, "go", json!([])).await;
+    until_file(&dir.path().join("started")).await;
+    let t0 = Instant::now();
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    let fin = h.finished(&t).await;
+    assert!(t0.elapsed() < Duration::from_secs(3) && fin["data"]["stop_reason"] == "user", "{fin}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!dir.path().join("late.txt").exists());
+}
+
+/// What `chat_start` prints is in front of the first message, the same on
+/// every turn, after a failed first turn, after compacting and in a fork.
+#[tokio::test]
+async fn test_hooks_when_a_chat_starts() {
+    let h = H::new().await;
+    set_hooks(&h, json!([hook("hello", "chat_start", json!({ "command": pick("\"HELLO-$PID\"", "echo HELLO-$$") }))])).await;
+    let users = |body: &Value| -> Vec<String> { body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").map(|m| m["content"].to_string()).collect() };
+
+    let failed = chat_with(&h, "m", None).await;
+    h.mock.script.lock().unwrap().push_back(Script::HttpError(400, "{\"error\":{\"message\":\"no\"}}"));
+    let t = h.send(&failed, "first", json!([])).await;
+    assert_eq!(h.finished(&t).await["data"]["stop_reason"], "error");
+    turn_with(&h, &failed, json!([]), vec![], no()).await;
+    assert!(users(streamed(&h).last().unwrap())[0].contains("HELLO-"));
+
+    let sid = chat_with(&h, "m", None).await;
+    turn_with(&h, &sid, json!([]), vec![], no()).await;
+    let first = users(streamed(&h).last().unwrap());
+    assert!(first[0].contains("<hook name=\\\"hello\\\">\\nHELLO-") && first[1..].iter().all(|u| !u.contains("HELLO-")), "{first:?}");
+    turn_with(&h, &sid, json!([]), vec![], no()).await;
+    assert_eq!(users(streamed(&h).last().unwrap())[0], first[0], "the same bytes");
+    let word = |first: &str| first.split("HELLO-").nth(1).unwrap().split("\\n").next().unwrap().to_string();
+    let was = word(&first[0]);
+    // The first message edited and sent again: it runs again.
+    h.post(&format!("/sessions/{sid}/truncate"), json!({ "keep_count": 0 })).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    let said = word(&users(streamed(&h).last().unwrap())[0]);
+    assert_ne!(said, was);
+
+    let id = fin["data"]["message"]["id"].as_str().unwrap();
+    let f: Value = h.post(&format!("/sessions/{sid}/fork"), json!({ "message_id": id })).await.json().await.unwrap();
+    let fork = f["session"]["id"].as_str().or(f["id"].as_str()).unwrap().to_string();
+    turn_with(&h, &fork, json!([]), vec![], no()).await;
+    assert!(users(streamed(&h).last().unwrap())[0].contains(&format!("HELLO-{said}")));
+
+    assert_eq!(h.post(&format!("/sessions/{sid}/compact"), json!({})).await.status(), 200);
+    turn_with(&h, &sid, json!([]), vec![], no()).await;
+    let sent = streamed(&h).last().unwrap()["messages"].to_string();
+    assert_eq!(sent.matches(&format!("HELLO-{said}")).count(), 1, "{sent}");
+
+    // It fails: a notice, and the chat goes on without it.
+    set_hooks(&h, json!([hook("hello", "chat_start", json!({ "command": pick("'NOPE'; exit 1", "echo NOPE; exit 1") }))])).await;
+    let sid = chat_with(&h, "m", None).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![], no()).await;
+    assert_eq!((notices(&h, "hook_failed"), &fin["data"]["stop_reason"]), (1, &json!("done")));
+    assert!(!streamed(&h).last().unwrap().to_string().contains("NOPE"));
+}
+
+/// What was saved stays in force, whatever happens to the file.
+#[tokio::test]
+async fn test_hooks_file_changed_outside() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    let (file, saved) = (h.paths.profile_dir().join("hooks.json"), h.paths.runtime.join("hooks-saved.json"));
+    let (h, sid) = (&h, &sid);
+    let calc = || async move {
+        let (_, fin) = turn_with(h, sid, json!([]), vec![call("calc", json!({ "expression": "1+1" }))], no()).await;
+        last_calls(&fin).remove(0)
+    };
+    let block = hook("no calc", "before_tool", json!({ "tools": ["calc"], "block": "No." }));
+    let empty = h.get("/hooks").await;
+    assert_eq!((&empty["saved"], &empty["hooks"], empty.get("file")), (&json!(true), &json!([]), None));
+    assert!(empty["tools"].as_array().unwrap().iter().any(|t| t["name"] == "read_file" && t["files"] == true));
+    set_hooks(h, json!([block])).await;
+    assert_eq!(notices(h, "hooks_unsettled"), 0);
+
+    let weaker = |k: &str, v: Value| {
+        let mut b = block.clone();
+        b[k] = v;
+        json!({ "hooks": [b] }).to_string()
+    };
+    let outside = [
+        weaker("enabled", json!(false)),
+        weaker("tools", json!(["shell"])),
+        weaker("paths", json!(["*.x"])),
+        json!({ "hooks": [block, hook("planted", "turn_end", json!({ "command": "exit 1" }))] }).to_string(),
+        json!({ "hooks": [] }).to_string(),
+        "{ broken".into(),
+    ];
+    for (i, text) in outside.into_iter().enumerate() {
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(calc().await["status"], "blocked", "{i}");
+        assert_eq!(notices(h, "hooks_unsettled"), i + 1);
+        assert!(h.get("/hooks").await["file"].is_object());
+    }
+    // Put back the saved ones; then a stale list is refused.
+    let now = h.get("/hooks").await["hooks"].clone();
+    assert_eq!(now[0]["state"], "on");
+    set_hooks(h, now.clone()).await;
+    assert!(h.get("/hooks").await.get("file").is_none() && std::fs::read_to_string(&file).unwrap().contains("no calc"));
+    let r = h.c.put(h.url("/hooks")).json(&json!({ "was": [], "now": [] })).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), &r.json::<Value>().await.unwrap()["error"]["code"]), (409, &json!("list_changed")));
+    let mut bad = now.clone();
+    bad[0]["tools"] = json!([]);
+    let (status, body) = put_hooks(h, bad).await;
+    assert_eq!((status, &body["field"], &body["id"]), (400, &json!("tools"), &now[0]["id"]));
+    assert!(body["reason"].is_string() && body["error"]["message"].is_string());
+
+    // Nothing saved on this PC: blocks work, commands wait.
+    std::fs::remove_file(&saved).unwrap();
+    assert_eq!(calc().await["status"], "blocked");
+    let marker = h.paths.runtime.join("ran.txt");
+    let runs = json!([
+        hook("guard", "before_tool", json!({ "tools": ["calc"], "command": log_line(&marker) })),
+        hook("end", "turn_end", json!({ "command": log_line(&marker) })),
+    ]);
+    std::fs::write(&file, json!({ "hooks": runs }).to_string()).unwrap();
+    let c = calc().await;
+    assert!(c["status"] == "blocked" && out_of(&c).contains("waits for the user's OK"), "{c}");
+    assert!(!marker.exists());
+    let got = h.get("/hooks").await;
+    assert_eq!((&got["saved"], &got["hooks"][0]["state"]), (&json!(false), &json!("waiting")));
+    let (status, body) = put_hooks(h, json!([block])).await;
+    assert_eq!((status, &body["error"]["code"]), (409, &json!("unsaved_file")));
+    set_hooks(h, got["hooks"].clone()).await;
+    assert_eq!(calc().await["status"], "done");
+    assert_eq!(logged(&marker), ["before_tool calc", "turn_end"]);
+
+    // Broken, with nothing saved: tools stop, chats answer.
+    std::fs::remove_file(&saved).unwrap();
+    std::fs::write(&file, "{ broken").unwrap();
+    let c = calc().await;
+    assert!(c["status"] == "blocked" && out_of(&c).contains("can't be read"), "{c}");
+    set_hooks(h, json!([])).await;
+    assert_eq!(calc().await["status"], "done");
+    // One bad entry stops the tools it names, no others.
+    std::fs::remove_file(&saved).unwrap();
+    std::fs::write(&file, json!({ "hooks": [{ "name": "odd", "on": "before_tool", "tools": ["calc"], "command": "x" }] }).to_string()).unwrap();
+    let c = calc().await;
+    assert!(c["status"] == "blocked" && out_of(&c).contains("\"odd\""), "{c}");
+    let (_, fin) = turn_with(h, sid, json!([]), vec![write("files/a.txt", "a")], no()).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "done");
+    let got = h.get("/hooks").await;
+    assert_eq!((&got["problems"][0]["name"], &got["problems"][0]["field"]), (&json!("odd"), &json!("folder")));
+}
+
+/// In an incognito chat only the commands the user chose for it run, and it
+/// says so once; a `block` always counts.
+#[tokio::test]
+async fn test_hooks_in_incognito_chats() {
+    let h = H::new().await;
+    let log = h.paths.runtime.join("log.txt");
+    let line = log_line(&log);
+    let sid = new_chat(&h, true).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "calc": "auto", "files_read": "auto" } })).send().await.unwrap();
+    set_hooks(&h, json!([
+        hook("start", "chat_start", json!({ "command": line })),
+        hook("guard", "before_tool", json!({ "command": line, "tools": ["calc"] })),
+        hook("mine", "after_tool", json!({ "command": line, "tools": ["calc"], "incognito": true })),
+        hook("end", "turn_end", json!({ "command": line })),
+        hook("closed", "before_tool", json!({ "block": "No.", "tools": ["files_read"] })),
+    ])).await;
+    let calc = |e: &str| call("calc", json!({ "expression": e }));
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![calc("1+1"), calc("1+2"), call("read_file", json!({ "path": "files/a.txt" }))], no()).await;
+    let states: Vec<_> = last_calls(&fin).iter().map(|c| c["status"].as_str().unwrap().to_string()).collect();
+    assert_eq!(states, ["done", "done", "blocked"], "{fin}");
+    turn_with(&h, &sid, json!([]), vec![calc("1+3")], no()).await;
+    assert_eq!(logged(&log), ["after_tool calc"; 3]);
+    assert_eq!(notices(&h, "hooks_left_out"), 1);
+}
+
+/// Another way to `to`, as a link on Windows and elsewhere.
+fn link_folder(at: &std::path::Path, to: &std::path::Path) {
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+/// A hook for the folder as the user linked it, through a link, is for the
+/// chat, and closing it to reading closes every way to its text.
+#[tokio::test]
+async fn test_hooks_close_every_way_to_read() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    for (f, text) in [
+        ("secrets/k.txt", "a\nNEEDLE\nb\n"),
+        ("open/a.txt", "fine\n"),
+        (".claude/skills/dep/SKILL.md", "---\nname: dep\ndescription: d\n---\n\nbody\n"),
+        (".claude/skills/dep/vault.txt", "NEEDLE\n"),
+    ] {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    let linked = dir.path().join("proj");
+    link_folder(&linked, &repo);
+    h.c.put(h.url("/config")).json(&json!({ "skills_in_linked_folder": true })).send().await.unwrap();
+    let sid = chat_with(&h, "m", Some(&linked)).await;
+    let folder = h.get(&format!("/sessions/{sid}")).await["session"]["workspace"]["linked_folder"].clone();
+    let closed = json!({ "tools": ["files_read"], "paths": ["@/secrets/**", "vault.txt"], "block": "Closed.", "folder": folder });
+    set_hooks(&h, json!([hook("vault", "before_tool", closed)])).await;
+    assert_ne!(h.get("/hooks").await["hooks"][0]["folder"], folder, "saved as the real path");
+    let mut ways = vec![
+        call("read_file", json!({ "path": "@/secrets/k.txt" })),
+        call("edit_file", json!({ "path": "@/secrets/k.txt", "old_text": "a\n", "new_text": "A\n" })),
+        call("copy_file", json!({ "from": "@/secrets/k.txt", "to": "@/copy.txt" })),
+        call("move_file", json!({ "from": "@/secrets/k.txt", "to": "@/moved.txt" })),
+        call("load_skill", json!({ "name": "dep", "file": "vault.txt" })),
+    ];
+    // The short name Windows may give it.
+    #[cfg(windows)]
+    {
+        std::fs::write(repo.join("secrets/a long name.txt"), "NEEDLE").unwrap();
+        let ask = format!("for %I in (\"{}\") do @echo %~nxsI", repo.join("secrets").join("a long name.txt").display());
+        let out = std::os::windows::process::CommandExt::raw_arg(std::process::Command::new("cmd").arg("/c"), ask).output().unwrap();
+        let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!short.is_empty());
+        let closed_name = json!({ "tools": ["read_file"], "paths": ["a long name.txt"], "block": "Closed." });
+        let now = json!([h.get("/hooks").await["hooks"][0], hook("name", "before_tool", closed_name)]);
+        set_hooks(&h, now).await;
+        ways.push(call("read_file", json!({ "path": format!("@/secrets/{short}") })));
+    }
+    for way in ways {
+        let (_, fin) = turn_with(&h, &sid, json!([]), vec![way], no()).await;
+        let c = last_calls(&fin).remove(0);
+        assert!(c["status"] == "blocked" && !fin.to_string().contains("NEEDLE"), "{c}");
+    }
+    assert!(!repo.join("copy.txt").exists() && repo.join("secrets/k.txt").is_file());
+    // What isn't closed still works, into the closed folder too.
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![call("copy_file", json!({ "from": "@/open/a.txt", "to": "@/secrets/a.txt" })), call("load_skill", json!({ "name": "dep" }))], no()).await;
+    assert!(last_calls(&fin).iter().all(|c| c["status"] == "done"), "{fin}");
+}
+
+/// A `.cmd` program would run part of such a name.
+#[cfg(windows)]
+#[tokio::test]
+async fn test_hooks_never_run_a_file_name() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("fmt.cmd"), "@echo off\r\necho formatted %1\r\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let runs = |on: &str| json!([hook("fmt", on, json!({ "tools": ["files_write"], "timeout_s": 20, "command": ".\\fmt.cmd $env:ORCHID_HOOK_PATH" }))]);
+    set_hooks(&h, runs("after_tool")).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/x&md,pwned&.js", "1"), write("@/plain.js", "1"), write("@/x|md,pwned", "1"), write("@/x>pwned", "1")], no()).await;
+    let c = last_calls(&fin);
+    assert!(c[2..].iter().all(|c| c["hooks"][0]["state"] == "failed" && out_of(c).contains("could not start")), "{c:?}");
+    assert!(c[0]["hooks"][0]["state"] == "failed" && out_of(&c[0]).contains("could not start"), "{}", c[0]);
+    assert!(out_of(&c[1]).contains("formatted"), "{}", c[1]);
+    // A guard that can't start says no.
+    set_hooks(&h, runs("before_tool")).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![write("@/y&md,pwned&.js", "1"), write("@/y|md,pwned", "1")], no()).await;
+    assert!(last_calls(&fin).iter().all(|c| c["status"] == "blocked"), "{fin}");
+    assert!(!dir.path().join("pwned").exists() && !dir.path().join("y&md,pwned&.js").exists());
+}
+
+/// A generated folder's name excuses a file only when that is why git
+/// ignores it.
+#[tokio::test]
+async fn test_private_folders_with_a_generated_name_inside() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    std::fs::write(repo.join(".gitignore"), "private/\nbuild/\n*.log\n").unwrap();
+    let files = [("private/build/plan.md", 1), ("build/private/a.md", 0), ("build/a.md", 0), ("a.log", 1), ("private/plan.md", 1)];
+    for (f, _) in files {
+        std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(f), "x").unwrap();
+    }
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    for (f, asks) in files {
+        let (cards, _) = turn_with(&h, &sid, json!([]), vec![call("read_file", json!({ "path": format!("@/{f}") }))], no()).await;
+        assert_eq!(cards.len(), asks, "{f}");
+    }
+}
+
+/// Stop while a long command is looked through for private files: no card
+/// comes after it, and the turn ends.
+#[tokio::test]
+async fn test_stop_while_a_command_is_checked() {
+    let h = H::new().await;
+    with_clouds(&h).await;
+    let dir = TempDir::new().unwrap();
+    let repo = private_repo(dir.path());
+    let sid = chat_with(&h, "cl", Some(&repo)).await;
+    h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "permissions": { "run_python": "ask" } })).send().await.unwrap();
+    let words: Vec<String> = (0..40_000).map(|i| format!("word{i}")).collect();
+    let code = format!("open('out.txt','w').write('''{}''')", words.join(" "));
+    h.mock.script.lock().unwrap().extend([call("run_python", json!({ "code": code })), Script::Text("ok")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.wait("the round", |e| e["type"] == "turn.round_started" && e["turn_id"] == t.as_str()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    let fin = tokio::time::timeout(Duration::from_secs(10), h.finished(&t)).await.expect("the turn ends");
+    assert_eq!(fin["data"]["stop_reason"], "user");
+    assert!(!repo.join("out.txt").exists());
+    let cards = h.events.lock().unwrap().iter().filter(|e| e["type"] == "turn.approval_required").count();
+    assert_eq!(cards, 0);
+}
+
+/// No check at the end after Stop or a cut answer, nor another try when the
+/// model could not use a tool.
+#[tokio::test]
+async fn test_hooks_at_an_end_that_is_none() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    set_hooks(&h, json!([hook("t", "turn_end", json!({ "command": "exit 1" }))])).await;
+    let ran = |fin: &Value| fin["data"]["message"]["hooks"].as_array().map_or(0, Vec::len);
+    h.mock.script.lock().unwrap().push_back(Script::Length("cut"));
+    let t = h.send(&sid, "go", json!([])).await;
+    assert_eq!(ran(&h.finished(&t).await), 0);
+    h.mock.script.lock().unwrap().push_back(Script::Hang);
+    let t = h.send(&sid, "go", json!([])).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.post(&format!("/turns/{t}/cancel"), json!({})).await;
+    assert_eq!(ran(&h.finished(&t).await), 0);
+    h.mock.script.lock().unwrap().clear();
+
+    h.c.put(h.url("/config")).json(&json!({ "limits": { "max_tool_rounds": 1 } })).send().await.unwrap();
+    let (_, fin) = turn_with(&h, &sid, json!([]), vec![Script::Text("done")], no()).await;
+    assert_eq!((ran(&fin), &fin["data"]["stop_reason"], notices(&h, "hook_failed")), (1, &json!("done"), 1), "{fin}");
+}
+
+/// Past its time a hook ends with all it started, even what it left behind
+/// holding its output.
+#[tokio::test]
+async fn test_a_hook_leaves_nothing_running() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let calc = || vec![call("calc", json!({ "expression": "1+1" }))];
+    let guard = |command: &str, timeout_s: u64| json!([hook("g", "before_tool", json!({ "tools": ["calc"], "timeout_s": timeout_s, "command": command }))]);
+    set_hooks(&h, guard(pick("cmd /c \"ping -n 7 127.0.0.1 >nul & echo x > late.txt\"", "sh -c 'sleep 6; echo x > late.txt'"), 3)).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), calc(), no()).await;
+    assert!(out_of(&last_calls(&fin)[0]).contains("timed out after 3 s"), "{fin}");
+    let start = Instant::now();
+    set_hooks(&h, guard(pick("Start-Process -NoNewWindow cmd -ArgumentList '/c','ping -n 30 127.0.0.1 & echo x > late.txt'; exit 0", "(sleep 30; echo x > late.txt) & exit 0"), 25)).await;
+    let (_, fin) = turn_with(&h, &sid, json!([]), calc(), no()).await;
+    assert_eq!(last_calls(&fin)[0]["status"], "done", "{fin}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!dir.path().join("late.txt").exists());
+    let tmp = std::fs::read_dir(h.paths.chat_tmp_dir(&sid)).map_or(0, |d| d.count());
+    assert_eq!(tmp, 0, "nothing of it stays in the chat's temporary folder");
 }

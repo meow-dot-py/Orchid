@@ -2,8 +2,10 @@
 
 mod changes;
 mod history;
+mod hooks;
 pub mod loop_guard;
 mod mentions;
+mod private;
 mod prompt;
 pub mod questions;
 mod stream;
@@ -16,7 +18,7 @@ pub use mentions::resolve_mentions;
 pub use prompt::build_system_prompt;
 pub use summarize::{auto_title, compact_session, refresh_session_recap};
 pub use think_split::ThinkStreamSplitter;
-pub use turn::{stream_chat_turn, TurnCtx, TurnMode};
+pub use turn::{stream_chat_turn, TurnCtx, TurnMode, TurnModel};
 
 use serde_json::Value;
 use std::future::Future;
@@ -24,6 +26,7 @@ use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
+pub(crate) use hooks::CONTEXT_KEY as HOOK_CONTEXT_KEY;
 pub(crate) use subagent::target_of as delegate_target;
 
 /// Whether a `delegate` call asks for the diff of the changes (05 §13).

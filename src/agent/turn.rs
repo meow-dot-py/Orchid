@@ -7,12 +7,13 @@ use super::history::{estimate_tokens, history_to_wire, sanitize_thinking_text, H
 use super::think_split::find_lone_close_tag;
 use super::subagent;
 use super::mentions::resolve_mentions;
+use super::{hooks, private};
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
 use crate::inference::engine::{EngineState, LlamaEngine};
 use crate::inference::generation::{anti_repeat, apply_guards, apply_to_payload, resolve, GenerationPolicy, ResolveInput, Resolved};
-use crate::inference::providers::{endpoint_for, Endpoint, ProviderError};
+use crate::inference::providers::{endpoint_for, leaves_pc, Endpoint, ProviderError};
 use crate::platform::credentials::CredentialStore;
 use crate::library::checkpoints;
 use crate::library::ids::new_ulid;
@@ -21,13 +22,13 @@ use crate::library::schema::{GenerationMode, ModelRef};
 use crate::library::{
     append_message, get_meta, read_messages, save_meta, truncate_messages, utc_now_iso,
     AssistantMessage, LoopInfo, MessageRecord, Round, SessionLocks, SessionMeta, StopReason,
-    ToolCallRecord, ToolStatus, UserMessage,
+    HookRun, ToolCallRecord, ToolStatus, UserMessage,
 };
 use crate::permissions::{effective_permission, ExecutionController, PermissionLevel};
 use crate::platform::paths::RuntimePaths;
 use crate::profile::config::{get_model_by_id, load_config, ModelProfile};
 use crate::profile::families::load_families;
-use crate::tools::{build_approval_preview, dispatch_tool, find_tool_def, get_active_schemas};
+use crate::tools::{build_approval_preview, dispatch_tool_with, find_tool_def, get_active_schemas};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -58,6 +59,29 @@ pub enum TurnMode {
     RetryAntiRepeat,
 }
 
+/// The model that gets a call's result.
+#[derive(Debug, Clone, Default)]
+pub struct TurnModel {
+    pub id: String,
+    pub provider: String,
+    /// Providers outside this PC that the result goes to: the model's own,
+    /// and for a sub-agent also the main model's, which gets its answer.
+    /// Empty: nothing leaves this PC (05 §5.1).
+    pub sends_to: Vec<String>,
+}
+
+impl TurnModel {
+    pub(super) fn new(paths: &RuntimePaths, model: &ModelProfile, main: Option<&TurnModel>) -> Self {
+        let mut sends_to: Vec<String> = leaves_pc(paths, model).then(|| model.provider.clone()).into_iter().collect();
+        for p in main.map(|m| m.sends_to.as_slice()).unwrap_or_default() {
+            if !sends_to.contains(p) {
+                sends_to.push(p.clone());
+            }
+        }
+        Self { id: model.id.clone(), provider: model.provider.clone(), sends_to }
+    }
+}
+
 /// Everything a turn needs, shared by its helpers.
 pub struct TurnCtx<'a> {
     pub paths: &'a RuntimePaths,
@@ -78,6 +102,9 @@ pub struct TurnCtx<'a> {
     /// Held for every change to this turn's checkpoint, which its sub-agents
     /// share: they run in parallel. `true` once the turn has closed it.
     pub checkpoint: Arc<Mutex<bool>>,
+    /// Filled in once the turn knows its model.
+    pub model: TurnModel,
+    pub sub_agent: bool,
 }
 
 impl TurnCtx<'_> {
@@ -97,7 +124,7 @@ impl TurnCtx<'_> {
     }
 
     /// Run `f` on the session's metadata under its lock, unless deleted.
-    async fn with_meta(&self, f: impl FnOnce(&mut SessionMeta)) {
+    pub(super) async fn with_meta(&self, f: impl FnOnce(&mut SessionMeta)) {
         let lock = self.locks.lock_for(self.session_id);
         let _g = lock.lock().await;
         if self.locks.is_deleted(self.session_id) {
@@ -118,7 +145,7 @@ impl TurnCtx<'_> {
         append_message(self.paths, self.session_id, record).map_err(|e| e.to_string())
     }
 
-    async fn notice(&self, code: &str, message: &str, action: Option<&str>) {
+    pub(super) async fn notice(&self, code: &str, message: &str, action: Option<&str>) {
         self.send("turn.notice", json!({ "level": "warn", "code": code, "message": message, "action": action })).await;
     }
 }
@@ -172,7 +199,7 @@ fn last_assistant(records: &[MessageRecord]) -> Option<&AssistantMessage> {
     }
 }
 
-pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[String]) {
+pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &[String]) {
     let paths = ctx.paths;
     let cfg = match load_config(paths) {
         Ok(c) => c,
@@ -186,6 +213,8 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
         Ok(m) => m,
         Err(e) => return ctx.fail(e).await,
     };
+    ctx.model = TurnModel::new(paths, &model, None);
+    let ctx = ctx;
     let ctx_len = if meta.model.ctx > 0 { meta.model.ctx } else { model.default_ctx };
     let ep = match endpoint_for(paths, &cfg, ctx.creds, &model) {
         Ok(ep) => ep,
@@ -218,6 +247,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
     let mut telemetry = Value::Null;
     let mut stop_reason = StopReason::Done;
     let mut user_saved = ctx.mode != TurnMode::Normal;
+    let mut hook_runs: Vec<HookRun> = Vec::new();
 
     let result: Result<(), ProviderError> = async {
         // 1. Engine (local models only): wake or reload as needed.
@@ -265,7 +295,10 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             }))
             .await?;
             user_saved = true;
+            private::allow_mentioned(&ctx, mentions).await;
+            hooks::chat_start(&ctx, &mut hook_runs, &stop).await;
         }
+        hooks::notice_unsettled(&ctx).await;
 
         let meta = get_meta(paths, ctx.session_id).map_err(|e| e.to_string())?;
         let records = read_messages(paths, ctx.session_id).map_err(|e| e.to_string())?;
@@ -320,6 +353,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             earlier.chain(rounds).flat_map(|r| &r.tool_calls).filter(|c| c.name == tool && !refused(c)).map(|c| c.status).collect()
         };
         let mut skill_nudged = false;
+        let mut hook_continues = 0usize;
         if ctx.mode == TurnMode::RetryAntiRepeat {
             resolved.samplers = anti_repeat(resolved.samplers);
         }
@@ -575,6 +609,26 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     ctx.notice("skill_unfinished", &format!("/{name} was not finished: its \"{tool}\" step failed every time."), None).await;
                 }
             }
+            // The user's checks at the end of an answer (05 §18).
+            if res.tool_calls.is_empty() && !stop.is_cancelled() {
+                // Without tools left it could fix nothing.
+                let tools_next = round_idx + 1 - free_rounds < max_rounds;
+                let again = tools_next && hook_continues < cfg.limits.hook_continues;
+                let failed = hooks::turn_end(&ctx, !tools_allowed, again, &mut hook_runs, &stop).await;
+                if let Some(text) = failed.filter(|_| !stop.is_cancelled()) {
+                    hook_continues += 1;
+                    let round = &rounds[round_idx];
+                    let mut said = json!({ "role": "assistant", "content": wire_content_for(round) });
+                    if !round.signed_thinking.is_empty() {
+                        said[crate::inference::anthropic::SIGNED_THINKING] = Value::Array(round.signed_thinking.clone());
+                    }
+                    for m in [said, json!({ "role": "user", "content": text })] {
+                        wire.push(m.clone());
+                        added_since.push(m);
+                    }
+                    continue;
+                }
+            }
             let round = &rounds[round_idx];
             if res.tool_calls.is_empty() || stop.is_cancelled() {
                 if !tools_allowed {
@@ -621,21 +675,20 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
                     }
                     continue;
                 }
-                let force_ask = asks_for_install(&ctx, &cfg, tc);
-                match authorize_tool(&ctx, tc, round_idx, &stop, force_ask).await {
+                match authorize_tool(&ctx, tc, round_idx, &stop).await {
                     Authorized::Finished(rec) => slots[i] = Some(rec),
                     Authorized::Ready(mut rec, def) => match def.name {
                         "list_models" => {
                             rec.output = subagent::list_models_output(&ctx, &model, &ep);
                             rec.status = ToolStatus::Done;
-                            slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
+                            slots[i] = Some(complete_tool(&ctx, round_idx, rec, &stop).await);
                         }
                         "ask_user" => slots[i] = Some(ask_user(&ctx, rec, round_idx, &stop).await),
                         // Earlier in this turn (earlier turns: load_skill_tool).
                         "load_skill" if rounds.iter().flat_map(|r| &r.tool_calls).any(|c| c.name == "load_skill" && c.status == ToolStatus::Done && c.args == rec.args) => {
                             rec.status = ToolStatus::Done;
                             rec.output = format!("Already loaded earlier in this chat: skill {}.", rec.args["name"].as_str().unwrap_or(""));
-                            slots[i] = Some(finish_tool(&ctx, round_idx, rec).await);
+                            slots[i] = Some(complete_tool(&ctx, round_idx, rec, &stop).await);
                         }
                         _ => {
                             slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await);
@@ -724,6 +777,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
             telemetry: if telemetry.is_null() { json!({}) } else { telemetry.clone() },
             migrated: false,
             continues,
+            hooks: hook_runs,
         };
         if let Some(tot) = telemetry.get("total_ctx").and_then(|v| v.as_u64()) {
             ctx.with_meta(|m| m.usage.context_tokens = tot).await;
@@ -746,7 +800,7 @@ pub async fn stream_chat_turn(ctx: TurnCtx<'_>, user_text: &str, mentions: &[Str
 /// Snapshot what a tool may change before it runs (spec 05 §7). Returns
 /// whether a checkpoint covers this call.
 /// Off the async threads: it can walk and read the whole linked folder.
-async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
+pub(super) async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
     let (paths, session_id, turn_id) = (ctx.paths.clone(), ctx.session_id.to_string(), ctx.turn_id.clone());
     let (name, args, open) = (name.to_string(), args.clone(), ctx.checkpoint.clone());
     tokio::task::spawn_blocking(move || {
@@ -793,12 +847,13 @@ pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl
             continue;
         }
         if !vision.on {
-            rec.status = ToolStatus::Error;
-            rec.output = if vision.can_see {
-                "Vision is off for this chat, so the model can't see images. The user can turn it on with /vision.".into()
+            let why = if vision.can_see {
+                "Vision is off for this chat, so the model can't see images. The user can turn it on with /vision."
             } else {
-                "This model can't see images. Describe what you need from the file in words, or ask the user to switch to a model that sees images.".into()
+                "This model can't see images. Describe what you need from the file in words, or ask the user to switch to a model that sees images."
             };
+            rec.status = ToolStatus::Error;
+            rec.output = format!("{why}{}", rec.hook_text);
             continue;
         }
         let rel = rec.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -813,7 +868,7 @@ pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl
             }
             Err(e) => {
                 rec.status = ToolStatus::Error;
-                rec.output = e;
+                rec.output = format!("{e}{}", rec.hook_text);
             }
         }
     }
@@ -849,6 +904,8 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
         agent_id: None,
         agent_rounds: None,
         allowed_by: None,
+        hooks: Vec::new(),
+        hook_text: String::new(),
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
     };
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
@@ -903,8 +960,17 @@ pub(super) enum Authorized {
     Finished(ToolCallRecord),
 }
 
+/// A tool ran: the user's `after_tool` hooks, then its final record.
+pub(super) async fn complete_tool(ctx: &TurnCtx<'_>, round_idx: usize, mut rec: ToolCallRecord, stop: &CancellationToken) -> ToolCallRecord {
+    hooks::after_tool(ctx, &mut rec, stop).await;
+    finish_tool(ctx, round_idx, rec).await
+}
+
 /// Send the tool's final record to the UI and return it.
-pub(super) async fn finish_tool(ctx: &TurnCtx<'_>, round_idx: usize, rec: ToolCallRecord) -> ToolCallRecord {
+pub(super) async fn finish_tool(ctx: &TurnCtx<'_>, round_idx: usize, mut rec: ToolCallRecord) -> ToolCallRecord {
+    if matches!(rec.status, ToolStatus::Done | ToolStatus::Error | ToolStatus::Timeout) {
+        rec.output.push_str(&rec.hook_text);
+    }
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
     rec
 }
@@ -945,22 +1011,35 @@ fn has_markup(v: &Value, markers: &[String]) -> bool {
 /// With `guards.ask_on_installs`, a `run_command` / `run_python` call flagged
 /// as installing or downloading asks even when its group is `auto`
 /// (05-agent §5, decision 0038).
-pub(super) fn asks_for_install(ctx: &TurnCtx<'_>, cfg: &crate::profile::config::AppConfig, tc: &Value) -> bool {
-    if !cfg.guards.ask_on_installs {
-        return false;
-    }
-    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-    let raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-    crate::tools::exec_web::installs_flagged(ctx.paths, name, raw)
+fn asks_for_install(ctx: &TurnCtx<'_>, rec: &ToolCallRecord) -> bool {
+    load_config(ctx.paths).unwrap_or_default().guards.ask_on_installs && crate::tools::exec_web::installs_flagged(ctx.paths, &rec.name, &rec.args)
 }
 
 /// Permission step: fresh level check, and an approval card when the level
-/// is `ask` (or `force_ask`, e.g. a first cloud delegation).
-pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken, force_ask: bool) -> Authorized {
-    match check_tool(ctx, tc, round_idx).await {
-        Ok(checked) => approve_tool(ctx, checked, round_idx, stop, force_ask, None).await,
-        Err(rec) => Authorized::Finished(*rec),
-    }
+/// is `ask`, or when something in the call asks whatever the level is.
+pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, stop: &CancellationToken) -> Authorized {
+    let checked = match check_tool(ctx, tc, round_idx).await {
+        Ok(c) => c,
+        Err(rec) => return Authorized::Finished(*rec),
+    };
+    let checked = match pass_hooks(ctx, checked, round_idx, stop).await {
+        Ok(c) => c,
+        Err(rec) => return Authorized::Finished(*rec),
+    };
+    let private = private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await;
+    let force_ask = asks_for_install(ctx, &checked.rec);
+    approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await
+}
+
+/// What a call's approval card is about, beyond the call itself.
+#[derive(Default)]
+struct Card {
+    /// Shown even on `auto` (e.g. a first cloud delegation).
+    force_ask: bool,
+    /// Private files a cloud model would see: these always ask.
+    private: Option<private::Ask>,
+    /// More fields for the preview.
+    preview: Option<Value>,
 }
 
 /// A call whose arguments are readable and whose group is not off.
@@ -1001,6 +1080,8 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
         agent_id: None,
         agent_rounds: None,
         allowed_by: None,
+        hooks: Vec::new(),
+        hook_text: String::new(),
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
     };
 
@@ -1032,11 +1113,38 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
     Ok(Checked { rec, def, level })
 }
 
-/// The approval card, when one is due. `preview`: fields added to the card's.
-async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, force_ask: bool, preview: Option<Value>) -> Authorized {
+/// The user's `before_tool` hooks. `Err`: one of them blocked the call.
+async fn pass_hooks(ctx: &TurnCtx<'_>, mut checked: Checked, round_idx: usize, stop: &CancellationToken) -> Result<Checked, Box<ToolCallRecord>> {
+    let Err(why) = hooks::before_tool(ctx, &mut checked.rec, stop).await else {
+        // They can take a while: Plan mode or a permission may have changed.
+        checked.level = group_level(ctx, checked.def.group);
+        if checked.level != PermissionLevel::Off {
+            return Ok(checked);
+        }
+        checked.rec.output = "Permission revoked.".into();
+        return Err(Box::new(finish_tool(ctx, round_idx, checked.rec).await));
+    };
+    let mut rec = checked.rec;
+    (rec.status, rec.output) = if stop.is_cancelled() { (ToolStatus::Cancelled, "Cancelled by user.".into()) } else { (ToolStatus::Blocked, why) };
+    Err(Box::new(finish_tool(ctx, round_idx, rec).await))
+}
+
+/// The approval card, when one is due.
+async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, about: Card) -> Authorized {
+    let Card { force_ask, private, preview } = about;
+    let force_ask = force_ask || private.is_some();
     let Checked { mut rec, def, level } = checked;
     let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group);
     let cfg = load_config(ctx.paths).unwrap_or_default();
+    let cancelled = |mut rec: ToolCallRecord| async move {
+        rec.status = ToolStatus::Cancelled;
+        rec.output = "Cancelled by user.".to_string();
+        Authorized::Finished(finish_tool(ctx, round_idx, rec).await)
+    };
+    // Stop came while the checks before this ran.
+    if stop.is_cancelled() {
+        return cancelled(rec).await;
+    }
 
     // Always-allowed commands (05 §5, decision 0046): only on `ask`, only
     // for the command that would run, and never when something else asks.
@@ -1056,7 +1164,10 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
         }
         let approval_id = handle.approval_id.clone();
         let mut card = build_approval_preview(ctx.paths, ctx.session_id, &name, &args);
-        if let Some(more) = preview {
+        if let Some(ask) = &private {
+            ctx.ctrl.set_approval_in_chat(&approval_id, &ask.offers);
+        }
+        for more in preview.into_iter().chain(private.as_ref().map(|a| a.preview(ctx))) {
             crate::profile::defaults::merge_json(&mut card, more);
         }
         ctx.send(
@@ -1072,17 +1183,22 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
             }),
         )
         .await;
-        let approved = handle.rx.await.unwrap_or(false);
-        ctx.ctrl.pop_approval(&approval_id);
+        // Stop also ends a card made just after it.
+        let approved = tokio::select! {
+            _ = stop.cancelled() => false,
+            a = handle.rx => a.unwrap_or(false),
+        };
+        let in_chat = ctx.ctrl.pop_approval(&approval_id);
         if stop.is_cancelled() {
-            rec.status = ToolStatus::Cancelled;
-            rec.output = "Cancelled by user.".to_string();
-            return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+            return cancelled(rec).await;
         }
         if !approved {
             rec.status = ToolStatus::Declined;
             rec.output = "The user declined this action. Don't try it again unless they ask.".to_string();
             return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        }
+        if let (Some(ask), Some(what)) = (&private, in_chat) {
+            ask.remember(ctx, &what).await;
         }
     }
     Authorized::Ready(rec, def)
@@ -1104,7 +1220,8 @@ async fn authorize_delegate(
         rec.output = why;
         Err(Box::new(finish_tool(ctx, round_idx, rec).await))
     };
-    let mut checked = check_tool(ctx, tc, round_idx).await?;
+    let checked = check_tool(ctx, tc, round_idx).await?;
+    let mut checked = pass_hooks(ctx, checked, round_idx, stop).await?;
     let changes = match subagent::prepare(ctx, model, ep, &checked.rec.args, stop).await {
         Ok(c) => c,
         Err(e) => return refused(checked.rec, e).await,
@@ -1116,7 +1233,8 @@ async fn authorize_delegate(
     }
     let force_ask = subagent::needs_cloud_confirmation(ctx, &checked.rec.args);
     let preview = changes.as_ref().map(|c| json!({ "changes": c.preview() }));
-    match approve_tool(ctx, checked, round_idx, stop, force_ask, preview).await {
+    let private = private::ask_for(ctx, "delegate", &checked.rec.args, &subagent::sends_to(ctx, &checked.rec.args), stop).await;
+    match approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, preview }).await {
         Authorized::Finished(rec) => Err(Box::new(rec)),
         // Checked again: a setting may have changed while the card waited.
         Authorized::Ready(rec, _) => match subagent::plan(ctx, model, ep, &rec.args) {
@@ -1155,6 +1273,7 @@ async fn ask_user(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, round_idx: usize, 
         Some(text) => {
             rec.status = ToolStatus::Done;
             rec.output = text;
+            return complete_tool(ctx, round_idx, rec, stop).await;
         }
         None => {
             rec.status = ToolStatus::Cancelled;
@@ -1175,13 +1294,15 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
         ctx.send("turn.tool_running", ev).await;
     }
     // Re-check after the approval wait: Plan mode or a revoked group wins.
-    let result = if stop.is_cancelled() || group_level(ctx, def.group) == PermissionLevel::Off {
+    let ran = !stop.is_cancelled() && group_level(ctx, def.group) != PermissionLevel::Off;
+    let result = if !ran {
         json!({ "error": true, "output": "Permission revoked." })
     } else {
         if checkpoint_before(ctx, &name, &args).await {
             rec.checkpoint = Some(ctx.turn_id.clone());
         }
-        dispatch_tool(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl).await
+        let closed: Option<Arc<dyn crate::tools::files::Closed>> = if name == "search_files" { Some(Arc::new(private::ClosedFiles::of(ctx))) } else { None };
+        dispatch_tool_with(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl, closed).await
     };
     rec.status = if stop.is_cancelled() {
         ToolStatus::Cancelled
@@ -1200,6 +1321,9 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
     rec.artifacts_changed = result.get("artifacts_changed").and_then(|v| v.as_bool()).unwrap_or(false);
     if def.group == "files_write" && rec.artifacts_changed {
         ctx.wrote.store(true, Ordering::Relaxed);
+    }
+    if ran {
+        return complete_tool(ctx, round_idx, rec, stop).await;
     }
     finish_tool(ctx, round_idx, rec).await
 }

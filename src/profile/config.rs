@@ -35,6 +35,9 @@ pub struct Guards {
     /// A call flagged as installing or downloading asks even on `auto`
     /// (05-agent §5, decision 0038).
     pub ask_on_installs: bool,
+    /// Ask before a cloud model sees a private file (05-agent §5.1,
+    /// decision 0049).
+    pub ask_on_private_files: bool,
     /// Rewrite github.com `/blob/` and `/raw/` URLs to raw.githubusercontent.com
     /// in `fetch_url` (05-agent §9, §14).
     pub fetch_github_raw: bool,
@@ -75,6 +78,9 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.delegate_changes_max_chars", 2000, 500000, None, false),
     r("limits.run_python_timeout_s", 1, 3600, None, false),
     r("limits.run_command_timeout_s", 1, 3600, None, false),
+    r("limits.hook_timeout_s", 1, 3600, None, false),
+    r("limits.hook_output_max_chars", 200, 20000, None, false),
+    r("limits.hook_continues", 1, 5, Some("off"), false),
     r("limits.web_timeout_s", 1, 120, None, false),
     r("limits.fetch_cache_ttl_s", 5, 3600, Some("off"), false),
     r("limits.provider_retries", 1, 5, Some("off"), false),
@@ -187,6 +193,12 @@ pub struct Limits {
     /// longest one file's diff may take.
     pub delegate_changes_max_chars: usize,
     pub delegate_diff_timeout_s: u64,
+    /// Hooks (05 §18): longest run of one without its own limit, what the
+    /// model gets of its output, and how often a failing `turn_end` hook
+    /// sends the model back to work in one turn.
+    pub hook_timeout_s: u64,
+    pub hook_output_max_chars: usize,
+    pub hook_continues: usize,
     /// Messages that can wait in one chat's queue (spec 07-ui §7).
     pub queue_max_per_chat: usize,
     /// How long deleting a chat waits for its running turn to end

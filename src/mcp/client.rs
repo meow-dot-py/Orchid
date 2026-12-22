@@ -139,7 +139,7 @@ pub struct Conn {
     active: AtomicUsize,
     last_used: Mutex<Instant>,
     /// Turns that already compared its tools.
-    listed: Mutex<HashSet<String>>,
+    pub listed: tokio::sync::Mutex<HashSet<String>>,
 }
 
 /// Where the address wanted to send Orchid on to.
@@ -177,16 +177,6 @@ impl Conn {
     /// Resolves once it ended, whoever ended it.
     pub async fn ended(&self) {
         let _ = self.ended.clone().wait_for(|e| *e).await;
-    }
-
-    /// The first time in this turn, or since it started.
-    pub fn first_in(&self, turn_id: &str) -> bool {
-        lock(&self.listed).insert(turn_id.to_string())
-    }
-
-    /// It has to be compared again in this turn.
-    pub fn not_listed(&self, turn_id: &str) {
-        lock(&self.listed).remove(turn_id);
     }
 
     /// What it offers now, asked of the server itself.
@@ -436,7 +426,7 @@ async fn attempt(l: &Launch, launch: &Value, way: Way, stopper: &Stopper) -> Res
         is_program: program,
         active: AtomicUsize::new(0),
         last_used: Mutex::new(Instant::now()),
-        listed: Mutex::default(),
+        listed: Default::default(),
     })
 }
 

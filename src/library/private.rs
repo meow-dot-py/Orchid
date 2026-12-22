@@ -328,20 +328,72 @@ impl Checker {
             let parts = pieces(text, &mut words);
             words.extend(parts);
         }
+        self.named_in(words)
+    }
+
+    /// The same for a text that may be a path itself, spaces and all, as in
+    /// the arguments of an MCP server's tool.
+    pub fn in_text(&self, text: &str) -> Vec<PrivateFile> {
+        let mut words = Vec::new();
+        let mut rest = text.to_string();
+        for uri in text.split(|c: char| c.is_whitespace() || "\"'<>()".contains(c)).filter(|t| t.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"))) {
+            let Some(path) = reqwest::Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else { continue };
+            // Found as a path: its encoded form says nothing more.
+            if self.tool_path(&path).is_some() {
+                rest = rest.replace(uri, " ");
+            }
+            words.push(path.to_string_lossy().into_owned());
+        }
+        words.push(rest.trim().to_string());
+        let parts = pieces(&rest, &mut words);
+        words.extend(parts);
+        self.named_in(words)
+    }
+
+    fn named_in(&self, words: Vec<String>) -> Vec<PrivateFile> {
         let roots = Roots::of(self);
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<PrivateFile> = Vec::new();
+        // `my notes/.env` was also split at its space: `notes/.env` is no
+        // other file.
+        let spaced: Vec<String> = words.iter().filter(|w| w.contains(char::is_whitespace) && w.len() <= 1024 && self.names_private(w, &roots)).cloned().collect();
         for w in words {
             if w.is_empty() || w.len() > 1024 || !seen.insert(w.clone()) {
                 continue;
             }
             for f in self.named_by(&w, &roots) {
-                if !out.iter().any(|o| o.shown == f.shown) {
+                let part = f.abs.is_none() && spaced.iter().any(|s| s.ends_with(&w));
+                if !part && !out.iter().any(|o| o.shown == f.shown) {
                     out.push(f);
                 }
             }
         }
         out
+    }
+
+    /// A word is a private file here, allowed or not.
+    fn names_private(&self, word: &str, roots: &Roots) -> bool {
+        self.tried(word, roots).iter().any(|raw| roots.has(raw) && self.why(raw).is_some())
+    }
+
+    /// The tool paths a word can mean.
+    fn tried(&self, word: &str, roots: &Roots) -> Vec<String> {
+        let slashed = word.contains(['/', '\\']);
+        let path = word.replace('\\', "/");
+        let full = Path::new(word).is_absolute();
+        // `$env:ORCHID_FILES\x` is a file of `files/`.
+        let first = path.split('/').next().unwrap_or("").trim_matches(['$', '%']);
+        let from_files = (slashed && first.eq_ignore_ascii_case("ORCHID_FILES")).then(|| path.split_once('/').map_or("", |(_, r)| r).to_string());
+        match (&from_files, full) {
+            (Some(rel), _) => vec![format!("files/{rel}")],
+            (None, true) if Path::new(word).exists() => self.tool_path(Path::new(word)).into_iter().collect(),
+            (None, true) => Vec::new(),
+            (None, false) => {
+                let rel = path.trim_start_matches("./");
+                let linked = roots.linked.as_ref().map(|_| format!("@/{rel}"));
+                linked.into_iter().chain([format!("files/{rel}")]).collect()
+            }
+        }
     }
 
     fn named_by(&self, word: &str, roots: &Roots) -> Vec<PrivateFile> {
@@ -351,19 +403,7 @@ impl Checker {
         }
         let path = word.replace('\\', "/");
         let full = Path::new(word).is_absolute();
-        // `$env:ORCHID_FILES\x` is a file of `files/`.
-        let first = path.split('/').next().unwrap_or("").trim_matches(['$', '%']);
-        let from_files = (slashed && first.eq_ignore_ascii_case("ORCHID_FILES")).then(|| path.split_once('/').map_or("", |(_, r)| r).to_string());
-        let tried: Vec<String> = match (&from_files, full) {
-            (Some(rel), _) => vec![format!("files/{rel}")],
-            (None, true) if Path::new(word).exists() => self.tool_path(Path::new(word)).into_iter().collect(),
-            (None, true) => Vec::new(),
-            (None, false) => {
-                let rel = path.trim_start_matches("./");
-                let linked = roots.linked.as_ref().map(|_| format!("@/{rel}"));
-                linked.into_iter().chain([format!("files/{rel}")]).collect()
-            }
-        };
+        let tried = self.tried(word, roots);
         let (mut out, mut exists) = (Vec::new(), full && !tried.is_empty());
         for raw in tried.into_iter().filter(|raw| roots.has(raw)) {
             let Ok(w) = workspace::resolve(&self.paths, &self.meta, &raw, false) else { continue };

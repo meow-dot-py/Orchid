@@ -2048,10 +2048,6 @@ fn write_skill(paths: &RuntimePaths, name: &str, description: &str, body: &str) 
     std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")).unwrap();
 }
 
-fn streamed(h: &H) -> Vec<Value> {
-    h.mock.seen.lock().unwrap().iter().filter(|b| b["stream"] == true).cloned().collect()
-}
-
 /// The catalog goes in the system prompt only when there are skills; the
 /// model loads one, a second load says so, `/name` inlines it, a sub-agent
 /// gets skills only with the group, and compaction names what was loaded.
@@ -3495,70 +3491,6 @@ async fn test_changes_in_files_ignore_the_repository_around_the_home() {
 
 // ---- Phase 8.5: private files and hooks ------------------------------------------
 
-/// Models `m` (local), `cl` and `cl2` (cloud, two providers) and `pc` (a
-/// server on this PC), all answered by the same mock.
-async fn with_clouds(h: &H) {
-    let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
-    let mut reg = orchid::profile::config::load_models(&h.paths).unwrap();
-    for id in ["cl", "cl2", "pc"] {
-        reg.models.push(ModelProfile { id: id.into(), label: id.into(), provider: format!("p-{id}"), remote_model: Some(id.into()), ..ModelProfile::default() });
-    }
-    save_models(&h.paths, reg).unwrap();
-    let provider = |id: &str| json!({ "id": format!("p-{id}"), "kind": "openai", "label": format!("Provider {id}"), "base_url": format!("http://127.0.0.1:{port}/v1"), "on_this_pc": id == "pc" });
-    let r = h.c.put(h.url("/providers")).json(&json!({ "providers": [provider("cl"), provider("cl2"), provider("pc")] })).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    for id in ["cl", "cl2"] {
-        h.c.put(h.url(&format!("/providers/p-{id}/key"))).json(&json!({ "key": "k" })).send().await.unwrap();
-    }
-    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
-}
-
-const ALL_AUTO: [&str; 7] = ["files_read", "files_write", "shell", "run_python", "agents", "skills", "calc"];
-
-async fn chat_with(h: &H, model: &str, project: Option<&std::path::Path>) -> String {
-    let perms: serde_json::Map<String, Value> = ALL_AUTO.iter().map(|g| (g.to_string(), json!("auto"))).collect();
-    let mut patch = json!({ "permissions": perms, "model": { "model_id": model } });
-    if let Some(p) = project {
-        patch["workspace"] = json!({ "linked_folder": p.to_string_lossy(), "access": "read_write" });
-    }
-    h.new_session(patch).await
-}
-
-fn call(name: &'static str, args: Value) -> Script {
-    Script::ToolCall { name, args }
-}
-
-/// Run one turn; every approval card gets `answer`. Returns the cards and
-/// the finished event.
-async fn turn_with(h: &H, sid: &str, mentions: Value, script: Vec<Script>, answer: Value) -> (Vec<Value>, Value) {
-    h.mock.script.lock().unwrap().extend(script);
-    h.mock.script.lock().unwrap().push_back(Script::Text("ok"));
-    let t = h.send(sid, "go", mentions).await;
-    let mut answered: Vec<Value> = Vec::new();
-    let fin = loop {
-        let next = h
-            .wait("a card or the end", |e| {
-                e["turn_id"] == t.as_str() && (e["type"] == "turn.finished" || (e["type"] == "turn.approval_required" && !answered.iter().any(|a: &Value| a["approval_id"] == e["data"]["approval_id"])))
-            })
-            .await;
-        if next["type"] == "turn.finished" {
-            break next;
-        }
-        let r = h.post(&format!("/turns/{t}/approvals/{}", next["data"]["approval_id"].as_str().unwrap()), answer.clone()).await;
-        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
-        answered.push(next["data"].clone());
-    };
-    (answered, fin)
-}
-
-fn yes() -> Value {
-    json!({ "approved": true })
-}
-
-fn no() -> Value {
-    json!({ "approved": false })
-}
-
 /// A repository that ignores `docs/`, `*.log`, `data/` and `node_modules/`.
 fn private_repo(root: &std::path::Path) -> std::path::PathBuf {
     let repo = root.join("repo");
@@ -3851,25 +3783,6 @@ async fn test_private_check_is_quick_in_a_big_repository() {
 
 fn pick(win: &'static str, unix: &'static str) -> &'static str {
     if cfg!(windows) { win } else { unix }
-}
-
-fn hook(name: &str, on: &str, more: Value) -> Value {
-    let mut h = json!({ "name": name, "on": on, "folder": "*" });
-    for (k, v) in more.as_object().unwrap() {
-        h[k] = v.clone();
-    }
-    h
-}
-
-async fn put_hooks(h: &H, now: Value) -> (u16, Value) {
-    let was = h.get("/hooks").await["hooks"].clone();
-    let r = h.c.put(h.url("/hooks")).json(&json!({ "was": was, "now": now })).send().await.unwrap();
-    (r.status().as_u16(), r.json().await.unwrap())
-}
-
-async fn set_hooks(h: &H, now: Value) {
-    let (status, body) = put_hooks(h, now).await;
-    assert_eq!(status, 200, "{body}");
 }
 
 /// A command that adds a line with the moment and the tool to `log`.

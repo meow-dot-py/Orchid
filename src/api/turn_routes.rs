@@ -115,6 +115,7 @@ pub(crate) async fn start_turn_ep(
             locks: &st.session_locks,
             requests: &st.requests,
             creds: &st.creds,
+            mcp: &st.mcp,
             session_id: &sid,
             turn_id: tid,
             mode: body.mode,
@@ -123,6 +124,7 @@ pub(crate) async fn start_turn_ep(
             checkpoint: Default::default(),
             model: Default::default(),
             sub_agent: false,
+            groups: None,
             emit,
         };
         stream_chat_turn(ctx, &body.text, &body.mentions).await;

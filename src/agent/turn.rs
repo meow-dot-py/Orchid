@@ -7,7 +7,8 @@ use super::history::{estimate_tokens, history_to_wire, sanitize_thinking_text, H
 use super::think_split::find_lone_close_tag;
 use super::subagent;
 use super::mentions::resolve_mentions;
-use super::{hooks, private};
+use super::prompt::ForServers;
+use super::{hooks, mcp, private};
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
@@ -90,6 +91,7 @@ pub struct TurnCtx<'a> {
     pub locks: &'a SessionLocks,
     pub requests: &'a RequestLog,
     pub creds: &'a CredentialStore,
+    pub mcp: &'a crate::mcp::Manager,
     pub session_id: &'a str,
     pub turn_id: String,
     pub mode: TurnMode,
@@ -105,6 +107,8 @@ pub struct TurnCtx<'a> {
     /// Filled in once the turn knows its model.
     pub model: TurnModel,
     pub sub_agent: bool,
+    /// The only groups a sub-agent may use. `None`: whatever the chat allows.
+    pub groups: Option<std::collections::HashSet<String>>,
 }
 
 impl TurnCtx<'_> {
@@ -321,7 +325,13 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
             policy: GenerationPolicy::from_config(&cfg),
         });
         apply_guards(&mut resolved, &cfg.guards);
+        // The servers' tools, once for the whole turn: the system prompt is
+        // built once too (05 §19).
+        let servers = mcp::servers_of(paths, &meta, None);
+        let offer = mcp::offer_of(paths, &cfg, &servers, ctx_len);
         let history_opts = HistoryOpts {
+            servers: ForServers { block: offer.block, full_paths: servers.iter().any(|s| s.entry.local_files) },
+            locked_in_plan: mcp::locked_in_plan(&servers),
             strip_thinking: cfg.guards.strip_thinking_history,
             think_open: resolved.think_open.clone(),
             think_close: resolved.think_close.clone(),
@@ -403,6 +413,9 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                 get_meta(paths, ctx.session_id)
                     .map(|m| get_active_schemas(&m.permissions, false))
                     .unwrap_or_default()
+                    .into_iter()
+                    .chain(offer.schemas.iter().cloned())
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -656,12 +669,9 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                 if stop.is_cancelled() {
                     break;
                 }
-                let key = format!(
-                    "{}\u{0}{}",
-                    tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or(""),
-                    canonical_args(tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}")),
-                );
-                let seen = identical_calls.entry(key).or_insert(0);
+                let (real, args) = real_call(&ctx, tc);
+                let key = format!("{real}\u{0}{args}");
+                let seen = identical_calls.entry(key.clone()).or_insert(0);
                 *seen += 1;
                 if cfg.guards.repeat_call_block && *seen > MAX_IDENTICAL_TOOL_CALLS {
                     slots[i] = Some(blocked_repeat(&ctx, tc, round_idx).await);
@@ -691,11 +701,21 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                             slots[i] = Some(complete_tool(&ctx, round_idx, rec, &stop).await);
                         }
                         _ => {
-                            slots[i] = Some(execute_tool(&ctx, rec, def, round_idx, &stop).await);
+                            let done = execute_tool(&ctx, rec, def, round_idx, &stop).await;
                             recount(&mut identical_calls);
+                            // It may have changed what the server's other
+                            // calls return (04 §4.4 item 3).
+                            if let Some(slug) = crate::mcp::tools::slug_of(&done.name).filter(|_| done.status == ToolStatus::Done) {
+                                let same_server = crate::mcp::tools::prefix(slug);
+                                identical_calls.retain(|k, _| *k == key || !k.starts_with(&same_server));
+                            }
+                            slots[i] = Some(done);
                         }
                     },
                 }
+            }
+            if delegations.iter().any(|(_, _, p)| p.groups.iter().any(|g| g.starts_with(crate::mcp::GROUP))) {
+                identical_calls.retain(|k, _| !k.starts_with(crate::mcp::PREFIX));
             }
             for (i, rec) in subagent::run_all(&ctx, &model, round_idx, delegations).await {
                 slots[i] = Some(rec);
@@ -829,7 +849,8 @@ fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: 
             snap(&arg("to")) && a
         }
         "copy_file" => snap(&arg("to")),
-        "run_python" | "run_command" => {
+        // The last one: a server that works with files here.
+        "run_python" | "run_command" | crate::mcp::CALL => {
             let roots = checkpoints::turn_roots(paths, session_id, turn_id);
             checkpoints::snapshot_tree(paths, session_id, turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok()
         }
@@ -843,6 +864,16 @@ fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: 
 pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl Iterator<Item = &'a mut ToolCallRecord>, vision: crate::inference::vision::Vision) -> Vec<Value> {
     let mut parts: Vec<Value> = Vec::new();
     for rec in recs {
+        // Images an MCP server returned, saved in the chat (05 §19).
+        if !rec.images.is_empty() && !vision.on {
+            rec.output.push_str("\n[You can't see images in this chat.]");
+        }
+        for shown in rec.images.iter().filter(|_| vision.on) {
+            let read = crate::tools::files::check_view_image(paths, session_id, shown).ok();
+            if let Some((bytes, mime)) = read.and_then(|(_, abs, mime)| std::fs::read(&abs).ok().map(|b| (b, mime))) {
+                image_parts(&mut parts, shown, &bytes, mime);
+            }
+        }
         if rec.name != "view_image" || rec.status != ToolStatus::Done {
             continue;
         }
@@ -860,12 +891,7 @@ pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl
         match crate::tools::files::check_view_image(paths, session_id, &rel)
             .and_then(|(shown, abs, mime)| std::fs::read(&abs).map(|b| (shown, b, mime)).map_err(|e| e.to_string()))
         {
-            Ok((shown, bytes, mime)) => {
-                use base64::Engine as _;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                parts.push(json!({ "type": "text", "text": format!("Image {shown}:") }));
-                parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }));
-            }
+            Ok((shown, bytes, mime)) => image_parts(&mut parts, &shown, &bytes, mime),
             Err(e) => {
                 rec.status = ToolStatus::Error;
                 rec.output = format!("{e}{}", rec.hook_text);
@@ -873,6 +899,24 @@ pub(super) fn view_images<'a>(paths: &RuntimePaths, session_id: &str, recs: impl
         }
     }
     parts
+}
+
+fn image_parts(parts: &mut Vec<Value>, shown: &str, bytes: &[u8], mime: &str) {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    parts.push(json!({ "type": "text", "text": format!("Image {shown}:") }));
+    parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }));
+}
+
+/// The tool a call means and its arguments, the same for the same call
+/// however it was written.
+fn real_call(ctx: &TurnCtx<'_>, tc: &Value) -> (String, String) {
+    let of = |k: &str| tc.pointer(k).and_then(Value::as_str).unwrap_or("");
+    let (name, raw) = (of("/function/name"), of("/function/arguments"));
+    match serde_json::from_str(raw).ok().and_then(|args| mcp::meant(ctx, name, &args).ok().flatten()) {
+        Some(m) => (m.name, m.args.to_string()),
+        None => (name.to_string(), canonical_args(raw)),
+    }
 }
 
 /// Arguments as compact JSON with sorted keys, so `{"a":1,"b":2}` and
@@ -895,11 +939,18 @@ const FREE_ROUND_TOOLS: &[&str] = &["update_tasks"];
 /// The 4th identical call in a turn: not run, and the model is told why.
 async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> ToolCallRecord {
     let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    let meant = mcp::meant(ctx, &name, &args).ok().flatten();
+    let raw = serde_json::from_str::<Value>(raw_args).ok().and_then(|args| kept_text(raw_args, &args));
+    let (name, args, called_as) = meant.map_or((name, args, None), |m| (m.name, m.args, m.called_as));
     let rec = ToolCallRecord {
         call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
-        name: tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        raw_args: serde_json::from_str(raw_args).ok().and_then(|args| kept_text(raw_args, &args)),
-        args: serde_json::from_str(raw_args).unwrap_or_else(|_| json!({})),
+        raw_args: if called_as.is_some() { Some(raw_args.to_string()) } else { raw },
+        mcp: find_tool_def(ctx.paths, &name).and_then(|d| d.mcp).map(|t| t.record()),
+        name,
+        args,
+        called_as,
         status: ToolStatus::Blocked,
         output: format!(
             "Blocked: this exact call already ran {MAX_IDENTICAL_TOOL_CALLS} times in this turn and its result will not change. Use the earlier results, or try something different."
@@ -1025,7 +1076,9 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
         Ok(c) => c,
         Err(rec) => return Authorized::Finished(*rec),
     };
-    let private = private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await;
+    // A server elsewhere opens no file here.
+    let elsewhere = checked.def.mcp.as_ref().is_some_and(|t| !t.server.on_this_pc());
+    let private = if elsewhere { None } else { private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await };
     let force_ask = asks_for_install(ctx, &checked.rec);
     approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await
 }
@@ -1065,14 +1118,30 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
     if cfg.guards.output_cleanup {
         strip_trailers(&mut args, &cfg.call_arg_trailers);
     }
+    let mut clean = parsed.as_ref().ok().filter(|p| **p == args).and_then(|p| kept_text(raw_args, p));
+    // A server's tool, also when it was called through `mcp_call`: from here
+    // on the call is the real tool's.
+    let (mut name, mut called_as, mut refused) = (name, None, None);
+    match mcp::meant(ctx, &name, &args) {
+        Ok(None) => {}
+        Ok(Some(m)) => {
+            if m.called_as.is_some() {
+                clean = Some(if parsed.as_ref().is_ok_and(|p| *p == args) { raw_args.to_string() } else { args.to_string() });
+            }
+            (name, args, called_as) = (m.name, m.args, m.called_as);
+        }
+        Err(why) => refused = Some(why),
+    }
     let def = find_tool_def(ctx.paths, &name);
     let group = def.as_ref().map(|d| d.group.clone()).unwrap_or("unknown".into());
     let mut rec = ToolCallRecord {
         call_id: call_id.clone(),
         name: name.clone(),
         // Cleaned arguments go back to the model clean.
-        raw_args: parsed.as_ref().ok().filter(|p| **p == args).and_then(|p| kept_text(raw_args, p)),
+        raw_args: clean,
         args: args.clone(),
+        called_as,
+        mcp: def.as_ref().and_then(|d| d.mcp.as_ref()).map(|t| t.record()),
         status: ToolStatus::Blocked,
         output: String::new(),
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
@@ -1093,10 +1162,33 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
         return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     }
 
+    if let Some(why) = refused {
+        (rec.status, rec.output) = (ToolStatus::Error, why);
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
+    }
+    // A sub-agent has its own list, shorter than the chat's.
+    if let Some(groups) = &ctx.groups {
+        let has_servers = || groups.iter().any(|g| g.starts_with(crate::mcp::GROUP));
+        // One of its servers, whose tool changed or is gone: said below.
+        let its_own = || def.is_none() && mcp::group_of(ctx.paths, &name).is_some_and(|g| groups.contains(&g));
+        if !groups.contains(&*group) && !(name == crate::mcp::DESCRIBE && has_servers()) && !its_own() {
+            rec.output = format!("Blocked: '{name}' is not among this sub-agent's tools.");
+            return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
+        }
+    }
     let level = group_level(ctx, &group);
-    let plan_locked = get_meta(ctx.paths, ctx.session_id).map(|m| m.plan_mode).unwrap_or(false)
-        && crate::permissions::PLAN_LOCKED_GROUPS.contains(&&*group);
-    let Some(def) = def.filter(|_| level != PermissionLevel::Off) else {
+    let meta = get_meta(ctx.paths, ctx.session_id).ok();
+    let locks = |d: &crate::tools::ToolDef, m: &SessionMeta| match &d.mcp {
+        Some(t) => t.server.level_in(m, false) != PermissionLevel::Off && !t.server.in_plan,
+        None => crate::permissions::PLAN_LOCKED_GROUPS.contains(&&*d.group),
+    };
+    let plan_locked = meta.as_ref().is_some_and(|m| m.plan_mode && def.as_ref().is_some_and(|d| locks(d, m)));
+    if def.is_none() && name.starts_with(crate::mcp::PREFIX) {
+        rec.output = mcp::why_not(ctx, &name);
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
+    }
+    let off = |d: &crate::tools::ToolDef| level == PermissionLevel::Off || d.mcp.as_ref().is_some_and(|t| t.mode == crate::mcp::Mode::Off);
+    let Some(def) = def.filter(|d| !off(d)) else {
         rec.output = if plan_locked {
             format!("Plan mode is on, so {name} can't run. Describe this step in the plan instead; it can run after the user leaves Plan mode.")
         } else {
@@ -1104,6 +1196,12 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
         };
         return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     };
+    if let Some(t) = &def.mcp {
+        if let Some(why) = mcp::blocked_offline(ctx.paths, t).or_else(|| mcp::missing(ctx, t, &rec.args)) {
+            (rec.status, rec.output) = (ToolStatus::Error, why);
+            return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
+        }
+    }
     Ok(Checked { rec, def, level })
 }
 
@@ -1126,8 +1224,9 @@ async fn pass_hooks(ctx: &TurnCtx<'_>, mut checked: Checked, round_idx: usize, s
 /// The approval card, when one is due.
 async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, stop: &CancellationToken, about: Card) -> Authorized {
     let Card { force_ask, private, preview } = about;
-    let force_ask = force_ask || private.is_some();
     let Checked { mut rec, def, level } = checked;
+    let server = def.mcp.clone().map(|t| (mcp::asks(ctx, &t), t));
+    let force_ask = force_ask || private.is_some() || server.as_ref().is_some_and(|(a, _)| a.force);
     let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group.clone());
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let cancelled = |mut rec: ToolCallRecord| async move {
@@ -1151,7 +1250,8 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
         }
     }
 
-    if level == PermissionLevel::Ask || force_ask {
+    let allowed_here = server.as_ref().is_some_and(|(a, _)| a.allowed);
+    if (level == PermissionLevel::Ask && !allowed_here) || force_ask {
         let handle = ctx.ctrl.create_approval(ctx.session_id, &group);
         if name == "run_command" {
             ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
@@ -1161,7 +1261,14 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
         if let Some(ask) = &private {
             ctx.ctrl.set_approval_in_chat(&approval_id, &ask.offers);
         }
-        for more in preview.into_iter().chain(private.as_ref().map(|a| a.preview(ctx))) {
+        // Not on a card that is also about a private file, nor for a tool
+        // that always asks: it would promise what doesn't hold.
+        let can_allow = server.as_ref().is_some_and(|(_, t)| private.is_none() && level == PermissionLevel::Ask && t.mode == crate::mcp::Mode::On);
+        if can_allow {
+            ctx.ctrl.set_approval_in_chat(&approval_id, &["tool"]);
+        }
+        let about_server = server.as_ref().map(|(a, t)| mcp::preview(t, &args, a, can_allow));
+        for more in preview.into_iter().chain(about_server).chain(private.as_ref().map(|a| a.preview(ctx))) {
             crate::profile::defaults::merge_json(&mut card, more);
         }
         ctx.send(
@@ -1190,6 +1297,9 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
             rec.status = ToolStatus::Declined;
             rec.output = "The user declined this action. Don't try it again unless they ask.".to_string();
             return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
+        }
+        if let Some((_, t)) = &server {
+            mcp::approved(ctx, t, in_chat.as_deref() == Some("tool")).await;
         }
         if let (Some(ask), Some(what)) = (&private, in_chat) {
             ask.remember(ctx, &what).await;
@@ -1286,6 +1396,19 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
             ev["allowed_by"] = json!(entry);
         }
         ctx.send("turn.tool_running", ev).await;
+    }
+    if let Some(t) = &def.mcp {
+        return match mcp::run(ctx, &mut rec, t, round_idx, stop).await {
+            true => complete_tool(ctx, round_idx, rec, stop).await,
+            false => finish_tool(ctx, round_idx, rec).await,
+        };
+    }
+    if name == crate::mcp::DESCRIBE {
+        (rec.status, rec.output) = match mcp::describe(ctx, &args) {
+            Ok(text) => (ToolStatus::Done, text),
+            Err(why) => (ToolStatus::Error, why),
+        };
+        return complete_tool(ctx, round_idx, rec, stop).await;
     }
     // Re-check after the approval wait: Plan mode or a revoked group wins.
     let ran = !stop.is_cancelled() && group_level(ctx, &def.group) != PermissionLevel::Off;

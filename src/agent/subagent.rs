@@ -10,7 +10,8 @@
 use super::changes::{self, Changes, Scope};
 use super::stream::{build_provider_client, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::history::{estimate_tokens, CHARS_PER_TOKEN};
-use super::turn::{authorize_tool, complete_tool, execute_tool, finish_tool, view_images, Authorized, TurnCtx, TurnMode, TurnModel};
+use super::turn::{authorize_tool, complete_tool, execute_tool, view_images, Authorized, TurnCtx, TurnMode, TurnModel};
+use super::mcp;
 use super::EmitFn;
 use crate::inference::generation::{apply_to_payload, resolve, GenerationPolicy, ResolveInput};
 use crate::inference::providers::{endpoint_for, is_cloud, leaves_pc, load_providers, Endpoint};
@@ -221,8 +222,14 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_else(|| DEFAULT_TOOLS.iter().map(|s| s.to_string()).collect());
     // Never more than the main session allows right now; never `agents`.
+    let servers = crate::mcp::servers(ctx.paths);
+    let by_id = |g: String| match g.strip_prefix(crate::mcp::GROUP).and_then(|s| servers.iter().find(|x| x.entry.slug == s)) {
+        Some(s) => s.entry.group(),
+        None => g,
+    };
     let groups: HashSet<String> = requested
         .into_iter()
+        .map(by_id)
         // Never a question card: nobody is there to answer a sub-agent (05 §16).
         .filter(|g| g != "agents" && g != "questions" && level_of(ctx.paths, &meta, g, meta.plan_mode) != PermissionLevel::Off)
         .collect();
@@ -335,7 +342,7 @@ fn child_emit(parent: &EmitFn, agent_id: &str) -> EmitFn {
         let kind = match kind.strip_prefix("turn.") {
             Some("approval_required" | "hook") | None => kind,
             // Said once per chat, so it can't get lost here.
-            Some("notice") if data["code"] == super::hooks::LEFT_OUT => kind,
+            Some("notice") if data["code"] == super::hooks::LEFT_OUT || data["code"] == mcp::TOOLS_CHANGED => kind,
             Some(rest) => format!("agent.{rest}"),
         };
         if let Some(obj) = data.as_object_mut() {
@@ -564,6 +571,7 @@ async fn agent_rounds(
         locks: ctx.locks,
         requests: ctx.requests,
         creds: ctx.creds,
+        mcp: ctx.mcp,
         session_id: ctx.session_id,
         turn_id: ctx.turn_id.clone(),
         mode: TurnMode::Normal,
@@ -573,6 +581,7 @@ async fn agent_rounds(
         checkpoint: ctx.checkpoint.clone(),
         model: TurnModel::new(paths, target, Some(&ctx.model)),
         sub_agent: true,
+        groups: Some(plan.groups.clone()),
     };
 
     let started_at = utc_now_iso();
@@ -591,6 +600,14 @@ async fn agent_rounds(
             }
         }
     }
+    // The servers it was given, for its own model's context (05 §19).
+    let meta = get_meta(paths, ctx.session_id).ok();
+    let servers: Vec<_> = meta.as_ref().map(|m| mcp::servers_of(paths, m, Some(&plan.groups))).unwrap_or_default();
+    let offer = mcp::offer_of(paths, cfg, &servers, ctx_len);
+    sys_parts.extend(offer.block);
+    if servers.iter().any(|s| s.entry.local_files) {
+        sys_parts.extend(meta.as_ref().and_then(|m| super::prompt::workspace_note(paths, m, true)));
+    }
     if !plan.instructions.is_empty() {
         sys_parts.push(plan.instructions.clone());
     }
@@ -604,7 +621,6 @@ async fn agent_rounds(
     };
     let mut wire = vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": wire_user_text })];
 
-    let meta = get_meta(paths, ctx.session_id).ok();
     let schemas: Vec<Value> = meta
         .as_ref()
         .map(|m| get_active_schemas(&m.permissions, m.plan_mode))
@@ -614,6 +630,7 @@ async fn agent_rounds(
             let name = s.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
             find_tool_def(paths, name).is_some_and(|d| plan.groups.contains(&*d.group))
         })
+        .chain(offer.schemas)
         .collect();
 
     let families = load_families(paths);
@@ -731,24 +748,10 @@ async fn agent_rounds(
             if stop.is_cancelled() {
                 break;
             }
-            let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-            let allowed = find_tool_def(paths, name).is_some_and(|d| plan.groups.contains(&*d.group));
-            let mut rec = if !allowed {
-                let mut blocked = ToolCallRecord {
-                    call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
-                    name: name.to_string(),
-                    args: json!({}),
-                    status: ToolStatus::Blocked,
-                    output: format!("Blocked: '{name}' is not among this sub-agent's tools."),
-                    ..ToolCallRecord::default()
-                };
-                blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
-                finish_tool(&child, r, blocked).await
-            } else {
-                match authorize_tool(&child, tc, r, stop).await {
-                    Authorized::Finished(rec) => rec,
-                    Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
-                }
+            // Refuses what isn't in `child.groups`.
+            let mut rec = match authorize_tool(&child, tc, r, stop).await {
+                Authorized::Finished(rec) => rec,
+                Authorized::Ready(rec, def) => execute_tool(&child, rec, def, r, stop).await,
             };
             // A local sub-agent shares the loaded model, so its projector;
             // a cloud one follows its own model (04 §2.4).
@@ -804,7 +807,7 @@ fn save_transcript(
     let mut header = json!({
         "type": "agent", "id": agent_id, "at": started_at, "parent_turn_id": ctx.turn_id,
         "model": { "provider": plan.target.provider, "model_id": plan.target.id }, "effort": plan.effort,
-        "task": plan.task, "instructions": plan.instructions, "tools": plan.groups.iter().collect::<Vec<_>>(), "files": plan.files,
+        "task": plan.task, "instructions": plan.instructions, "tools": plan.groups.iter().map(|g| mcp::shown_group(ctx.paths, g)).collect::<Vec<_>>(), "files": plan.files,
         "rounds_used": rounds_used, "files_opened": files_opened,
     });
     if let Some(c) = &plan.changes {

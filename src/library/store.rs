@@ -326,6 +326,17 @@ pub fn update_meta_with(paths: &RuntimePaths, id: &str, patch: &Value, rename_no
             crate::profile::defaults::merge_json(&mut doc[k.as_str()], v.clone());
         }
     }
+    // `null` takes a group out: a preset's level for all MCP servers counts
+    // only where the chat has none for the server itself (05 §19).
+    if let Some(groups) = doc["permissions"].as_object_mut() {
+        groups.retain(|_, level| !level.is_null());
+    }
+    // What the chat allows can only be taken back here, never given.
+    if let Some(keep) = obj.get("mcp_allowed").and_then(Value::as_array) {
+        if let Some(allowed) = doc["mcp_allowed"].as_array_mut() {
+            allowed.retain(|a| keep.contains(a));
+        }
+    }
     let mut next: SessionMeta = serde_json::from_value(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid patch: {e}")))?;
 

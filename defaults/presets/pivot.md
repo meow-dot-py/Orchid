@@ -10,6 +10,7 @@ permissions:
   files_write: off
   run_python: off
   shell: off
+  mcp: off
 ---
 
 Minimal read-only brainstorming mode. Keep answers sharp, compact, and strictly non-destructive.

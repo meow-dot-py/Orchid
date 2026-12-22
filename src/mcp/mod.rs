@@ -3,7 +3,9 @@
 
 pub mod client;
 pub mod entry;
+pub mod forms;
 pub mod manager;
+pub mod results;
 pub mod secrets;
 pub mod store;
 pub mod tools;

@@ -46,3 +46,4 @@ pub fn fake_engine_forward_args(mock_port: u16) -> Vec<String> {
 
 pub mod api;
 pub mod gguf_writer;
+pub mod mcp;

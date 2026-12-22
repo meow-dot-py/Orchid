@@ -265,19 +265,17 @@ impl Manager {
         let conn = self.get(entry).await?;
         let using = conn.in_use();
         let mut news = false;
-        if conn.first_in(turn_id) {
-            let offered = match conn.offered(Duration::from_secs(self.limits().mcp_start_timeout_s)).await {
-                Ok(o) => o,
-                Err(f) => {
-                    conn.not_listed(turn_id);
-                    return Err(f);
-                }
-            };
+        // Held meanwhile: a second call of the turn must not get past it.
+        let mut listed = conn.listed.lock().await;
+        if !listed.contains(turn_id) {
+            let offered = conn.offered(Duration::from_secs(self.limits().mcp_start_timeout_s)).await?;
+            listed.insert(turn_id.to_string());
             news = store::note(&self.0.paths, &entry.id, Some(&offered), None);
             if news {
                 self.publish(&entry.id);
             }
         }
+        drop(listed);
         Ok((conn, using, news))
     }
 

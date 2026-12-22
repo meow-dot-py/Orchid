@@ -193,7 +193,15 @@ pub fn find_tool_def(paths: &RuntimePaths, name: &str) -> Option<ToolDef> {
     if name.starts_with(mcp::PREFIX) {
         return mcp::servers(paths).iter().find_map(|s| s.tool(name)).map(ToolDef::from);
     }
+    if name == mcp::DESCRIBE {
+        return Some(ToolDef::own(mcp::DESCRIBE, mcp::DESCRIBE, "Read the descriptions and parameters of MCP servers' tools.", false));
+    }
     all_tool_defs().into_iter().find(|t| t.name == name)
+}
+
+/// One of Orchid's own tools.
+pub fn is_own(name: &str) -> bool {
+    all_tool_defs().iter().any(|t| t.name == name)
 }
 
 /// The level of a group in a chat. An MCP server is named by its id
@@ -204,6 +212,8 @@ pub fn level_of(paths: &RuntimePaths, meta: &SessionMeta, group: &str, plan_mode
             .iter()
             .find(|s| s.entry.id == server || s.entry.slug == server)
             .map_or(PermissionLevel::Off, |s| s.entry.level_in(meta, plan_mode)),
+        // It only tells about tools the chat can use.
+        None if group == mcp::DESCRIBE => PermissionLevel::Auto,
         None => effective_permission(group, &meta.permissions, plan_mode),
     }
 }
@@ -304,7 +314,7 @@ fn tool_parameters(name: &str) -> Value {
                 "task": { "type": "string", "description": "What to do and what to return. The sub-agent sees nothing else." },
                 "effort": { "type": "string", "description": "Optional reasoning effort level supported by the target model (see list_models effort_levels)" },
                 "instructions": { "type": "string", "description": "Optional extra system prompt (role, style)" },
-                "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool groups it may use, e.g. [\"files_read\", \"calc\"]; default read-only. Never more than this chat allows." },
+                "tools": { "type": "array", "items": { "type": "string" }, "description": "Tool groups it may use, e.g. [\"files_read\", \"calc\"]; default read-only. An MCP server is mcp:<server>, only when named. Never more than this chat allows." },
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to attach: files/… or @/…" },
                 "changes": { "type": "string", "enum": ["turn", "chat"], "description": "For a review: attaches the real diff, as Orchid recorded it. turn: since the user's last message. chat: everything this chat changed." }
             },

@@ -20,7 +20,40 @@ pub(crate) fn load_prompt_file(paths: &RuntimePaths, rel: &str) -> Option<String
     }
 }
 
+/// What a turn adds to the system prompt for MCP servers (05 §19).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ForServers {
+    /// `<mcp_servers>`.
+    pub block: Option<String>,
+    /// A server of the chat works with files on this PC: it needs full paths.
+    pub full_paths: bool,
+}
+
 pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> String {
+    system_prompt(paths, session, &ForServers::default())
+}
+
+/// The workspace note: the model learns `@/` exists even without a rules file
+/// (05-agent §2 item 6). The folder name only, unless a server on this PC
+/// needs the full path.
+pub(crate) fn workspace_note(paths: &RuntimePaths, session: &SessionMeta, full_paths: bool) -> Option<String> {
+    let linked = crate::library::workspace::linked_dir(session);
+    let mut lines = Vec::new();
+    if let Some(dir) = &linked {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let access = if crate::library::workspace::linked_read_only(session) { "read-only" } else { "read-write" };
+        lines.push(format!("A folder is linked as @/ (\"{name}\"), {access}. Its paths start at @/, e.g. @/README.md (the folder's name is not part of the path). Session files are files/… (no @)."));
+    }
+    if full_paths {
+        let files = crate::library::session_root(paths, &session.id).map(|r| r.join("files")).ok();
+        let shown = |p: &std::path::Path| crate::platform::paths::strip_verbatim(p).to_string_lossy().into_owned();
+        let at: Vec<String> = [linked.as_deref().map(|d| format!("@/ is {}", shown(d))), files.as_deref().map(|d| format!("files/ is {}", shown(d)))].into_iter().flatten().collect();
+        lines.push(format!("MCP servers don't know @/ or files/: give them full paths. {}.", at.join(", and ")));
+    }
+    (!lines.is_empty()).then(|| format!("<workspace>\n{}\n</workspace>", lines.join("\n")))
+}
+
+pub(crate) fn system_prompt(paths: &RuntimePaths, session: &SessionMeta, servers: &ForServers) -> String {
     let mut parts = Vec::new();
 
     // 1. Instructions
@@ -57,6 +90,8 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
             }
         }
     }
+    // 2c. MCP servers whose tools aren't all sent in full (05 §19).
+    parts.extend(servers.block.clone());
     // 3. Rules file of the linked folder (ORCHID.md, AGENTS.md or CLAUDE.md)
     if let Some((name, text)) = crate::library::workspace::rules_file(session) {
         if !text.trim().is_empty() {
@@ -65,15 +100,8 @@ pub fn build_system_prompt(paths: &RuntimePaths, session: &SessionMeta) -> Strin
 </rules_file>", text.trim()));
         }
     }
-    // 3b. Workspace note: the model learns @/ exists even without a rules
-    // file (05-agent §2 item 6). The folder name only, never the full path.
-    if let Some(dir) = crate::library::workspace::linked_dir(session) {
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let access = if crate::library::workspace::linked_read_only(session) { "read-only" } else { "read-write" };
-        parts.push(format!(
-            "<workspace>\nA folder is linked as @/ (\"{name}\"), {access}. Its paths start at @/, e.g. @/README.md (the folder's name is not part of the path). Session files are files/… (no @).\n</workspace>"
-        ));
-    }
+    // 3b. Workspace note.
+    parts.extend(workspace_note(paths, session, servers.full_paths));
     // 4. About me snapshot
     if session.about_me.enabled {
         if let Some(snap) = session.about_me.snapshot.as_deref().map(str::trim) {

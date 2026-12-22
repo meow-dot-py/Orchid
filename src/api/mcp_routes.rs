@@ -282,8 +282,7 @@ pub(crate) async fn start_mcp_ep(State(state): State<AppState>, AxumPath(id): Ax
         return Err(api_code(StatusCode::CONFLICT, "off", "This server is switched off."));
     }
     let now = uuid::Uuid::new_v4().to_string();
-    let (conn, _using, _) = state.mcp.ready(&entry, &now).await.map_err(|f| failed(f, state.mcp.log(&id)))?;
-    conn.not_listed(&now);
+    state.mcp.ready(&entry, &now).await.map_err(|f| failed(f, state.mcp.log(&id)))?;
     Ok(Json(json!({ "state": state.mcp.state(&id).0 })))
 }
 

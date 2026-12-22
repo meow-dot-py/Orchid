@@ -865,7 +865,8 @@ async fn a_server_that_works_with_files() {
     std::fs::write(project.path().join("a.txt"), "before").unwrap();
     let saved = serve(&h, &stub, "One", json!({})).await;
     let sid = chat_with(&h, "m", Some(project.path())).await;
-    let full = project.path().to_string_lossy().into_owned();
+    // The temp folder can be written in short form (`RUNNER~1`).
+    let full = orchid::platform::paths::strip_verbatim(&project.path().canonicalize().unwrap()).to_string_lossy().into_owned();
     let write = |t: &str| vec![use_tool(Way::Full, "mcp__one__write", json!({ "path": project.path().join("a.txt"), "text": t }))];
 
     let (_, fin) = turn_with(&h, &sid, json!([]), write("one"), yes()).await;

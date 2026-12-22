@@ -373,10 +373,7 @@ fn test_edit_file_line_endings() {
         let edits: Vec<_> = edits.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let out = run_edit_file_many(&paths, &s.id, "a.txt", &edits);
         let after = std::fs::read_to_string(&file).unwrap();
-        out.map(|_| after.clone()).map_err(|e| {
-            assert_eq!(after, before, "nothing was changed");
-            e
-        })
+        out.inspect_err(|_| assert_eq!(after, before, "nothing was changed")).map(|_| after.clone())
     };
     for (what, before, edits, after) in [
         ("several lines", "a\r\nb\r\nc\r\n", &[("a\nb", "a\nx\nb")][..], "a\r\nx\r\nb\r\nc\r\n"),
@@ -400,7 +397,24 @@ fn test_edit_file_line_endings() {
     assert!(err.contains("matched 2 times"), "{err}");
     let err = edit("a\r\nb\r\n", &[("a\nb", "x\ny"), ("a\nb", "z")]).unwrap_err();
     assert!(err.contains("edit 2 of 2") && err.contains("not found"), "{err}");
+    // Matches that overlap are several places too.
+    for file in ["x\r\n}\r\n}\r\n}\r\n", "x\n}\n}\n}\n"] {
+        let err = edit(file, &[("}\n}", "}\nNEW\n}")]).unwrap_err();
+        assert!(err.contains("matched 2 times"), "{err}");
+    }
+    assert!(edit("éé\r\né", &[("é\né", "é")]).is_ok());
+    assert!(edit("ééé", &[("éé", "x")]).unwrap_err().contains("matched 2 times"));
+    // An edit of the endings alone changes nothing, and says so.
+    std::fs::write(&file, "a\r\nb\r\n").unwrap();
+    let out = run_edit_file(&paths, &s.id, "a.txt", "a\r\nb", "a\nb").unwrap();
+    assert!(out["output"].as_str().unwrap().starts_with("Nothing changed") && out["artifacts_changed"] == false, "{out}");
+    // Not UTF-8 (Windows-1252 here): refused, and not a byte is touched.
+    let old = b"se\xF1or\r\nx\r\ny\r\n";
+    std::fs::write(&file, old).unwrap();
+    let err = run_edit_file(&paths, &s.id, "a.txt", "x\ny", "x\nz").unwrap_err();
+    assert!(err.contains("not UTF-8") && std::fs::read(&file).unwrap() == old, "{err}");
     // The approval card shows the edit, not an error.
+    std::fs::write(&file, "a\r\nb\r\n").unwrap();
     let card = preview_edit_file(&paths, &s.id, &serde_json::json!({ "path": "a.txt", "old_text": "a\nb", "new_text": "a\nx" }));
     let card = card["diff"].as_str().unwrap();
     assert!(card.contains("-b") && card.contains("+x") && !card.contains("-a"), "{card}");

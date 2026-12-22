@@ -591,7 +591,10 @@ pub fn compute_edit_patch(
 fn replace_once(text: &str, old: &str, new: &str) -> Result<String, usize> {
     let lf = |s: &str| s.replace("\r\n", "\n");
     let (plain, old_lf, new_lf) = (lf(text), lf(old), lf(new));
-    let found: Vec<usize> = plain.match_indices(&old_lf).map(|(at, _)| at).collect();
+    // Matches that overlap count too: two `}` lines fit twice in three.
+    let step = old_lf.chars().next().map_or(1, char::len_utf8);
+    let next = |from: usize| plain[from..].find(&old_lf).map(|i| from + i);
+    let found: Vec<usize> = std::iter::successors(next(0), |at| next(at + step)).collect();
     let [at] = found[..] else { return Err(found.len()) };
 
     // What both texts share at the ends is left alone, whatever its endings.
@@ -630,7 +633,9 @@ pub fn compute_edits_patch(
         return Err(not_found(&meta, &w));
     }
     let bytes = fs::read(&target).map_err(|e| format!("Failed reading {rel_path}: {e}"))?;
-    let original = String::from_utf8_lossy(&bytes).into_owned();
+    let original = String::from_utf8(bytes).map_err(|_| {
+        format!("{rel_path} is not UTF-8 text: edit_file would damage its other characters, so nothing was changed. Change it with a script that reads and writes it in its own encoding.")
+    })?;
     if edits.is_empty() {
         return Err("No edits given".into());
     }
@@ -712,12 +717,17 @@ pub fn run_edit_file_many(paths: &RuntimePaths, session_id: &str, rel_path: &str
     let (meta, w) = ws(paths, session_id, rel_path)?;
     check_writable(&meta, &w)?;
     let (updated, diff) = compute_edits_patch(paths, session_id, rel_path, edits)?;
-    let same = fs::read(&w.abs).is_ok_and(|now| now == updated.as_bytes());
+    if fs::read(&w.abs).is_ok_and(|now| now == updated.as_bytes()) {
+        return Ok(json!({
+            "output": format!("Nothing changed in {}: the new text is what it already says (line endings don't count).", w.display()),
+            "artifacts_changed": false,
+        }));
+    }
     write_bytes(&w, updated.as_bytes())?;
     let what = if edits.len() > 1 { format!("{} edits", edits.len()) } else { "edit".to_string() };
     Ok(json!({
         "output": format!("Applied {what} to {}:\n{diff}", w.display()),
-        "artifacts_changed": !same,
+        "artifacts_changed": true,
     }))
 }
 

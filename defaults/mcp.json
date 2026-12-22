@@ -1,0 +1,13 @@
+{
+  "list_chars": 100,
+  "full_max_tools": 100,
+  "message_max_mb": 64,
+  "try_minutes": 10,
+  "log_lines": 200,
+  "image_max_mb": 10,
+  "images_max": 4,
+  "stop_grace_s": 3,
+  "secret_min_chars": 6,
+  "secret_max_bytes": 2560,
+  "secret_names": ["token", "key", "secret", "password", "passwd", "pwd", "credential", "auth", "bearer", "cookie"]
+}

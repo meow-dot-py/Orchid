@@ -23,7 +23,7 @@ fn found(state: &AppState, session_id: Option<&str>) -> ApiResult<skills::Found>
     let mut f = skills::find(&state.paths, &cfg, meta.as_ref());
     // For a chat: without the skills its permissions leave no use for.
     if let Some(meta) = &meta {
-        let (able, unable): (Vec<_>, Vec<_>) = f.skills.into_iter().partition(|s| skills::has_what_it_needs(s, meta));
+        let (able, unable): (Vec<_>, Vec<_>) = f.skills.into_iter().partition(|s| skills::has_what_it_needs(&state.paths, s, meta));
         f.skills = able;
         f.skipped.extend(unable.into_iter().map(|s| skills::Skipped {
             reason: format!("Needs the permission \"{}\", which is off in this chat", s.needs.unwrap_or_default()),

@@ -157,10 +157,18 @@ export function useDraftSettings({
   const selectPreset = async (name: string) => {
     const p = presets.find((x) => x.name === name);
     if (!p) return;
+    // Its level for all MCP servers is this preset's or none, and counts only
+    // where the chat has none for the server itself (05 §19).
     const nextPerms: Record<string, PermissionLevel> = { ...permissions, ...p.permissions };
+    const mcp = p.permissions?.mcp ?? config?.permission_defaults.mcp;
+    const drop = Object.keys(nextPerms).filter((k) => (k === 'mcp' ? !mcp : k.startsWith('mcp:') && p.permissions?.mcp));
+    drop.forEach((k) => delete nextPerms[k]);
+    if (mcp) nextPerms.mcp = mcp;
     setPreset(name);
     setPermissions(nextPerms);
-    if (activeSession) await patchActive({ preset: name, permissions: nextPerms });
+    // `null` takes it out of the saved chat.
+    const gone = Object.fromEntries(drop.map((k) => [k, null])) as unknown as Record<string, PermissionLevel>;
+    if (activeSession) await patchActive({ preset: name, permissions: { ...nextPerms, ...gone } });
     showToast(`Loaded preset: ${name}.md (system + permissions)`);
   };
 

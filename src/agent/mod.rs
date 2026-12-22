@@ -4,6 +4,7 @@ mod changes;
 mod history;
 mod hooks;
 pub mod loop_guard;
+mod mcp;
 mod mentions;
 mod private;
 mod prompt;

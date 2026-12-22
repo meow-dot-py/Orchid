@@ -5,6 +5,7 @@ pub mod events;
 pub mod inference;
 pub mod library;
 pub mod lifecycle;
+pub mod mcp;
 pub mod permissions;
 pub mod platform;
 pub mod profile;

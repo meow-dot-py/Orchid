@@ -6,8 +6,9 @@
 use super::config::AppConfig;
 use super::presets::parse_frontmatter;
 use crate::library::SessionMeta;
-use crate::permissions::{effective_permission, PermissionLevel};
+use crate::permissions::PermissionLevel;
 use crate::platform::paths::{user_home_dir, RuntimePaths};
+use crate::tools::{find_tool_def, level_of};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -213,8 +214,8 @@ pub fn find(paths: &RuntimePaths, cfg: &AppConfig, session: Option<&SessionMeta>
 
 /// Whether `s` can work with this chat's permissions. Plan mode doesn't
 /// count: the catalog must stay the same when it is switched (05 §2).
-pub fn has_what_it_needs(s: &Skill, session: &SessionMeta) -> bool {
-    s.needs.as_deref().is_none_or(|g| effective_permission(g, &session.permissions, false) != PermissionLevel::Off)
+pub fn has_what_it_needs(paths: &RuntimePaths, s: &Skill, session: &SessionMeta) -> bool {
+    s.needs.as_deref().is_none_or(|g| level_of(paths, session, g, false) != PermissionLevel::Off)
 }
 
 /// The skills a chat offers: switched on, able to work with its permissions,
@@ -224,7 +225,7 @@ pub fn for_chat(paths: &RuntimePaths, cfg: &AppConfig, session: &SessionMeta) ->
     let mut skills: Vec<Skill> = find(paths, cfg, Some(session))
         .skills
         .into_iter()
-        .filter(|s| s.on && has_what_it_needs(s, session) && allowed.as_ref().is_none_or(|a| a.contains(&s.name)))
+        .filter(|s| s.on && has_what_it_needs(paths, s, session) && allowed.as_ref().is_none_or(|a| a.contains(&s.name)))
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
@@ -318,7 +319,7 @@ pub fn load_skill_tool(paths: &RuntimePaths, session_id: &str, args: &Value) -> 
     let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty());
     let skills = for_chat(paths, &cfg, &session);
     let Some(skill) = skills.iter().find(|s| s.name == name) else {
-        if let Some(group) = find(paths, &cfg, Some(&session)).skills.iter().find(|s| s.name == name && s.on && !has_what_it_needs(s, &session)).and_then(|s| s.needs.clone()) {
+        if let Some(group) = find(paths, &cfg, Some(&session)).skills.iter().find(|s| s.name == name && s.on && !has_what_it_needs(paths, s, &session)).and_then(|s| s.needs.clone()) {
             return Err(format!("The skill \"{name}\" needs the permission \"{group}\", which is off in this chat."));
         }
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
@@ -380,7 +381,7 @@ pub fn typed_finish(paths: &RuntimePaths, session: &SessionMeta, mentions: &[Str
     let name = mentions.iter().rev().find_map(|m| m.strip_prefix("skill:"))?;
     let cfg = super::config::load_config(paths).ok()?;
     let skill = for_chat(paths, &cfg, session).into_iter().find(|s| s.name == name)?;
-    skill.finish.filter(|t| crate::tools::find_tool_def(t).is_some()).map(|tool| (skill.name, tool))
+    skill.finish.filter(|t| find_tool_def(paths, t).is_some()).map(|tool| (skill.name, tool))
 }
 
 /// The body to inline for a `skill:<name>` mention (`/name` in the composer).

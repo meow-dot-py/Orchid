@@ -21,6 +21,7 @@ import type { TurnAction } from '../../api/wire';
 import { MarkdownView } from './MarkdownView';
 import { SentChanges } from './SentChanges';
 import { SubAgentCard } from './SubAgentCard';
+import { McpImages, McpNote } from './McpCard';
 import { QuestionCard, type QuestionAnswer } from './QuestionCard';
 import { OrchidIcon } from '../../ui/OrchidIcon';
 
@@ -192,13 +193,17 @@ function ThinkBlock({
 
 function ToolStepCard({
   step,
+  sessionId,
   onApprove,
   onCancel,
 }: {
   step: ToolStep;
+  sessionId: string | null;
   onApprove: (id: string, ok: boolean, extra?: ApproveExtra) => void | Promise<void>;
   onCancel: () => void;
 }) {
+  const about = step.preview?.mcp;
+  const title = step.mcp ? `${step.mcp.server} · ${step.mcp.tool}` : about ? `${about.server} · ${about.tool}` : step.name;
   const [open, setOpen] = useState(false);
   const [runSec, setRunSec] = useState(0);
 
@@ -264,7 +269,7 @@ function ToolStepCard({
               <Terminal className="w-3.5 h-3.5 text-orchid-amber shrink-0" />
             )}
             <span className="font-mono text-xs font-medium text-obsidian-text truncate">
-              {step.name} {step.preview.path ? `· ${step.preview.path}` : ''}
+              {title} {step.preview.path ? `· ${step.preview.path}` : ''}
             </span>
             {step.is_subprocess && <p>Runs with your Windows account permissions, including access to files and the network.</p>}
             {step.preview.private && (
@@ -297,6 +302,7 @@ function ToolStepCard({
         </div>
 
         {step.preview.private && <PrivateNote ask={step.preview.private} />}
+        {about && <McpNote ask={about} />}
         <div className="p-3 bg-obsidian-bg font-mono text-[11.5px] leading-relaxed overflow-x-auto max-h-56 overflow-y-auto">
           {isDiff && step.preview.diff ? (
             <div className="space-y-0.5">
@@ -323,7 +329,7 @@ function ToolStepCard({
                 : step.preview.code ??
                   `${step.preview.note ? `${step.preview.note}
 
-` : ''}${JSON.stringify(step.preview.args ?? step.args, null, 2)}`}
+` : ''}${JSON.stringify(about?.args ?? step.preview.args ?? step.args, null, 2)}`}
             </pre>
             </>
           )}
@@ -344,6 +350,7 @@ function ToolStepCard({
             {step.output}
           </div>
         )}
+        <McpImages images={step.images} sessionId={sessionId} />
 
         <div className="px-3.5 py-2 border-t border-obsidian-border flex items-center justify-between gap-2 bg-obsidian-surface">
           <span className="font-mono text-[10.5px] text-obsidian-muted">
@@ -354,7 +361,7 @@ function ToolStepCard({
                   ? 'Exact block patch'
                   : step.preview.note || 'Review before running'
               : isRunning
-                ? 'Running in the workspace…'
+                ? step.starting ? `Starting ${step.mcp?.server}…` : step.mcp ? `Waiting for ${step.mcp.server}…` : 'Running in the workspace…'
                 : 'Finished'}
           </span>
           <div className="flex items-center gap-2">
@@ -365,8 +372,17 @@ function ToolStepCard({
                   onClick={() => onApprove(step.approval_id!, false)}
                   className="px-3 py-1 rounded-md bg-obsidian-elevated hover:bg-obsidian-border text-xs text-obsidian-muted hover:text-obsidian-text transition"
                 >
-                  {step.preview.private ? 'Decline' : 'Reject'}
+                  {step.preview.private || about ? 'Decline' : 'Reject'}
                 </button>
+                {about?.remember.includes('tool') && (
+                  <button
+                    type="button"
+                    onClick={() => onApprove(step.approval_id!, true, { inChat: 'tool' })}
+                    className="px-3 py-1 rounded-md bg-obsidian-elevated hover:bg-obsidian-border text-xs text-obsidian-text transition"
+                  >
+                    Allow this tool in this chat
+                  </button>
+                )}
                 {(step.preview.private?.remember || []).map((what) => (
                   <button
                     key={what}
@@ -383,7 +399,7 @@ function ToolStepCard({
                   className="px-3 py-1 rounded-md bg-orchid-blue hover:bg-blue-500 text-xs font-medium text-white flex items-center gap-1.5 transition"
                 >
                   {isDiff ? <Check className="w-3.5 h-3.5" /> : <Play className="w-3 h-3" />}
-                  <span>{step.preview.private ? 'Allow' : isDiff ? 'Approve Patch' : 'Run'}</span>
+                  <span>{step.preview.private ? 'Allow' : isDiff ? 'Approve Patch' : about ? 'Approve' : 'Run'}</span>
                 </button>
               </>
             )}
@@ -429,7 +445,7 @@ function ToolStepCard({
             </span>
           ) : (
             <>
-              <span className="text-obsidian-text shrink-0">{step.name}</span>
+              <span className="text-obsidian-text shrink-0">{title}</span>
               <span className="text-obsidian-muted truncate">({argsPreview})</span>
               {step.allowed_by && (
                 <span
@@ -454,6 +470,7 @@ function ToolStepCard({
           {step.output || '(no output)'}
         </div>
       )}
+      <McpImages images={step.images} sessionId={sessionId} />
       <HookLines hooks={step.hooks} className="px-3 pb-1.5" />
     </div>
   );
@@ -642,7 +659,7 @@ export function ChatStream({
           </h1>
           {incognito && (
             <p data-testid="incognito-note" className="mt-3 w-full max-w-md mx-auto text-xs leading-relaxed text-obsidian-muted text-balance">
-              Deleted from this PC when you close it or quit Orchid. Not in search, no recap. A cloud provider still receives what you send.
+              Deleted from this PC when you close it or quit Orchid. Not in search, no recap. A cloud provider or MCP server still receives what is sent to it.
             </p>
           )}
         </div>
@@ -795,10 +812,13 @@ export function ChatStream({
                 // each round), so later rounds after a tool read right too.
                 const thinkTok = msg.think_tokens || 0;
                 const writeTok = msg.content_tokens || 0;
+                const starting = msg.rounds?.flatMap((r) => r.steps).find((st) => st.status === 'running' && st.starting)?.mcp?.server;
                 const live: LivePhase | null = !isCurrentStream
                   ? null
                   : msg.hook_running
                   ? { phase: `Hook: ${msg.hook_running}` }
+                  : starting
+                  ? { phase: `Starting ${starting}…` }
                   : msg.reading
                     ? { phase: 'Reading', done: msg.reading.done, total: msg.reading.total }
                     : writeTok > 0
@@ -855,6 +875,7 @@ export function ChatStream({
                                 <ToolStepCard
                                   key={st.call_id}
                                   step={st}
+                                  sessionId={sessionId}
                                   onApprove={onApproveTool}
                                   onCancel={onCancelRun}
                                 />

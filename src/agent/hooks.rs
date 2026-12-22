@@ -301,9 +301,10 @@ fn blocked_by(name: &str, why: &str) -> String {
 // ---- tools --------------------------------------------------------------------
 
 /// The call as hooks get it.
-fn tool_input(rec: &ToolCallRecord, files: &[Named]) -> Value {
+fn tool_input(paths: &RuntimePaths, rec: &ToolCallRecord, files: &[Named]) -> Value {
+    let def = find_tool_def(paths, &rec.name);
     let paths: Vec<_> = files.iter().filter_map(|f| f.abs.as_ref()).map(|p| p.to_string_lossy()).collect();
-    json!({ "name": rec.name, "group": find_tool_def(&rec.name).map(|d| d.group), "args": rec.args, "paths": paths })
+    json!({ "name": rec.name, "group": def.map(|d| d.group_name()), "args": rec.args, "paths": paths })
 }
 
 /// `before_tool`: `Err` is what the model gets instead of a result.
@@ -341,7 +342,7 @@ pub(super) async fn before_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, sto
                 return Err(blocked_by(&h.name, why));
             }
             Action::Command(command) => {
-                let ran = m.run(&h, command, &json!({ "tool": tool_input(rec, &files) }), &files, HookState::Blocked).await;
+                let ran = m.run(&h, command, &json!({ "tool": tool_input(ctx.paths, rec, &files) }), &files, HookState::Blocked).await;
                 rec.hooks.push(m.record(&h.name, ran.state(HookState::Blocked), ran.ms, None));
                 if !ran.ok() {
                     return Err(blocked_by(&h.name, &ran.why()));
@@ -400,7 +401,7 @@ pub(super) async fn after_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, stop
         return;
     }
     // A formatter would make the model's next edit miss.
-    let written = files.last().and_then(|f| f.abs.clone()).filter(|_| find_tool_def(&rec.name).is_some_and(|d| d.group == "files_write"));
+    let written = files.last().and_then(|f| f.abs.clone()).filter(|_| find_tool_def(ctx.paths, &rec.name).is_some_and(|d| d.group == "files_write"));
     // A copy can be huge; what the model wrote is not.
     let with_text = matches!(rec.name.as_str(), "write_file" | "edit_file");
     let look = || {
@@ -408,7 +409,7 @@ pub(super) async fn after_tool(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, stop
         async move { tokio::task::spawn_blocking(move || Seen::of(&written?, with_text)).await.ok().flatten() }
     };
     let before = look().await;
-    let input = json!({ "tool": tool_input(rec, &files), "result": { "status": rec.status, "exit_code": rec.exit_code, "output": rec.output } });
+    let input = json!({ "tool": tool_input(ctx.paths, rec, &files), "result": { "status": rec.status, "exit_code": rec.exit_code, "output": rec.output } });
     for h in hooks {
         let Action::Command(command) = &h.action else { continue };
         let ran = m.run(&h, command, &input, &files, HookState::Failed).await;

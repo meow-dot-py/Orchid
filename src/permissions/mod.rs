@@ -421,13 +421,12 @@ impl ExecutionController {
         guard.approvals.remove(approval_id).and_then(|e| e.picked)
     }
 
-    pub fn revoke_disabled(&self, session_id: &str, permissions: &PermissionMap, plan_mode: bool) {
+    /// Decline the cards still waiting that `gone` picks, by session and
+    /// permission group: what they ask for may no longer run.
+    pub fn revoke(&self, gone: impl Fn(&str, &str) -> bool) {
         let mut guard = self.inner.lock().unwrap();
-        for entry in guard.approvals.values_mut() {
-            if entry.session_id == session_id
-                && effective_permission(&entry.group, permissions, plan_mode)
-                    == PermissionLevel::Off
-            {
+        for entry in guard.approvals.values_mut().filter(|e| e.tx.is_some()) {
+            if gone(&entry.session_id, &entry.group) {
                 if let Some(tx) = entry.tx.take() {
                     let _ = tx.send(false);
                 }

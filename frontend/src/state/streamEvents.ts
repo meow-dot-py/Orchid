@@ -110,6 +110,7 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           approval_id: String(d.approval_id),
           preview: d.preview as ToolStep['preview'],
           is_subprocess: Boolean(d.is_subprocess),
+          ...(d.mcp ? { mcp: d.mcp as ToolStep['mcp'] } : {}),
         }),
       }));
     case 'turn.question':
@@ -138,6 +139,7 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           output: '',
           started_at: Date.now(),
           ...(d.allowed_by ? { allowed_by: String(d.allowed_by) } : {}),
+          ...(d.mcp ? { mcp: d.mcp as ToolStep['mcp'], starting: Boolean(d.starting) } : {}),
         }),
       }));
     // Sub-agent progress (05 §13), attached to its delegate call.

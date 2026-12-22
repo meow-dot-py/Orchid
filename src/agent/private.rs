@@ -56,7 +56,7 @@ pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, provide
         return None;
     }
     let mut offers = Vec::new();
-    let can_remember = matches!(name, "read_file" | "view_image" | "edit_file" | "copy_file" | "move_file" | "run_command" | "run_python");
+    let can_remember = matches!(name, "read_file" | "view_image" | "edit_file" | "copy_file" | "move_file" | "run_command" | "run_python") || name.starts_with(crate::mcp::PREFIX);
     if let ([f], true) = (files.as_slice(), can_remember) {
         if let Some(abs) = &f.abs {
             offers.push("file");
@@ -68,6 +68,19 @@ pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, provide
     Some(Ask { files, providers: providers.to_vec(), offers })
 }
 
+/// Every text in a call's arguments, at any depth, names included.
+fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| {
+            out.push(k);
+            texts(x, out);
+        }),
+        _ => {}
+    }
+}
+
 fn files_of(c: &Checker, name: &str, args: &Value) -> Vec<PrivateFile> {
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
@@ -76,6 +89,19 @@ fn files_of(c: &Checker, name: &str, args: &Value) -> Vec<PrivateFile> {
         "copy_file" | "move_file" => c.check(arg("from")).into_iter().collect(),
         "run_command" => c.in_command(arg("command"), false),
         "run_python" => c.in_command(arg("code"), true),
+        // A server on this PC, which may open what the arguments name.
+        n if n.starts_with(crate::mcp::PREFIX) => {
+            let (mut all, mut out): (Vec<&str>, Vec<PrivateFile>) = Default::default();
+            texts(args, &mut all);
+            for t in all {
+                for f in c.in_text(t) {
+                    if !out.iter().any(|o| o.shown == f.shown) {
+                        out.push(f);
+                    }
+                }
+            }
+            out
+        }
         "delegate" => {
             let files = args.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
             let mut out: Vec<PrivateFile> = Vec::new();

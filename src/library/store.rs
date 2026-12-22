@@ -250,6 +250,8 @@ pub fn create_session_in(paths: &RuntimePaths, req: NewSession<'_>, incognito: b
         usage: Usage::default(),
         title_is_provisional: provisional,
         incognito,
+        mcp_allowed: Vec::new(),
+        mcp_confirmed: Vec::new(),
         extra: Map::new(),
     };
     meta.model.provider = provider_of(paths, &meta.model.model_id);
@@ -322,6 +324,17 @@ pub fn update_meta_with(paths: &RuntimePaths, id: &str, patch: &Value, rename_no
     for (k, v) in obj {
         if PATCHABLE.contains(&k.as_str()) {
             crate::profile::defaults::merge_json(&mut doc[k.as_str()], v.clone());
+        }
+    }
+    // `null` takes a group out: a preset's level for all MCP servers counts
+    // only where the chat has none for the server itself (05 §19).
+    if let Some(groups) = doc["permissions"].as_object_mut() {
+        groups.retain(|_, level| !level.is_null());
+    }
+    // What the chat allows can only be taken back here, never given.
+    if let Some(keep) = obj.get("mcp_allowed").and_then(Value::as_array) {
+        if let Some(allowed) = doc["mcp_allowed"].as_array_mut() {
+            allowed.retain(|a| keep.contains(a));
         }
     }
     let mut next: SessionMeta = serde_json::from_value(doc)

@@ -4,7 +4,7 @@
 
 use super::think_split::{find_lone_close_tag, find_open_tag};
 use super::mentions::resolve_mentions;
-use super::prompt::build_system_prompt;
+use super::prompt::{system_prompt, ForServers};
 use crate::library::{MessageRecord, SessionMeta};
 use crate::inference::anthropic::SIGNED_THINKING;
 use crate::platform::paths::RuntimePaths;
@@ -13,6 +13,15 @@ use serde_json::{json, Value};
 
 /// Appended to the last user message while Plan mode is on.
 pub(crate) const PLAN_NOTE: &str = "<mode>PLAN: read-only. Write, Python and shell tools are off. Analyze, read files and propose a clear step-by-step plan without modifying anything.</mode>";
+
+/// The same, naming the chat's servers that are locked too.
+fn plan_note(locked: &[String]) -> String {
+    if locked.is_empty() {
+        return PLAN_NOTE.to_string();
+    }
+    let names = locked.iter().map(|n| n.replace(['<', '>'], "")).collect::<Vec<_>>().join(", ");
+    PLAN_NOTE.replace("</mode>", &format!(" So are the tools of these MCP servers: {names}.</mode>"))
+}
 
 /// Format a frozen RFC 3339 timestamp (`UserMessage.at`) in the host's local
 /// time for the model wire (`[Day YYYY-MM-DD HH:MM ±HH:MM]`). Returns `None`
@@ -35,6 +44,9 @@ pub(crate) struct HistoryOpts {
     pub strip_thinking: bool,
     pub think_open: String,
     pub think_close: String,
+    pub servers: ForServers,
+    /// Servers whose tools Plan mode locks.
+    pub locked_in_plan: Vec<String>,
 }
 
 impl Default for HistoryOpts {
@@ -43,6 +55,8 @@ impl Default for HistoryOpts {
             strip_thinking: true,
             think_open: "<think>".to_string(),
             think_close: "</think>".to_string(),
+            servers: ForServers::default(),
+            locked_in_plan: Vec::new(),
         }
     }
 }
@@ -125,7 +139,7 @@ pub(crate) fn history_to_wire(
 ) -> Vec<Value> {
     let mut wire = vec![json!({
         "role": "system",
-        "content": build_system_prompt(paths, session),
+        "content": system_prompt(paths, session, &opts.servers),
     })];
 
     // Records up to the compaction point are replaced by its summary.
@@ -221,13 +235,11 @@ pub(crate) fn history_to_wire(
                         .tool_calls
                         .iter()
                         .map(|c| {
+                            let args = c.raw_args.clone().unwrap_or_else(|| c.args.to_string());
                             let mut call = json!({
                                 "id": c.call_id,
                                 "type": "function",
-                                "function": {
-                                    "name": c.name,
-                                    "arguments": serde_json::to_string(&c.args).unwrap_or_else(|_| "{}".into()),
-                                }
+                                "function": { "name": c.called_as.as_ref().unwrap_or(&c.name), "arguments": args }
                             });
                             // Gemini's thought signature and the like; the
                             // send step keeps them only for that provider.
@@ -266,7 +278,7 @@ pub(crate) fn history_to_wire(
         append_to_last_user(&mut wire, &note);
     }
     if session.plan_mode {
-        append_to_last_user(&mut wire, PLAN_NOTE);
+        append_to_last_user(&mut wire, &plan_note(&opts.locked_in_plan));
     }
     wire
 }

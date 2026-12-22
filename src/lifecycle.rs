@@ -5,7 +5,7 @@
 //!
 //! 1. cancel active turns
 //! 2. stop the HTTP server
-//! 3. unload the engine
+//! 3. unload the engine and stop the MCP servers
 //! 4. the UI host releases the WebView before returning
 //! 5. wipe the portable runtime (in `main`, after the tokio runtime is dropped)
 
@@ -31,6 +31,7 @@ pub async fn shutdown_services(state: &AppState, server: Option<ServerHandle>) {
         let _ = tokio::time::timeout(Duration::from_secs(2), srv.join).await;
     }
 
-    // 3. Unload the engine (graceful stop, then Job Object close).
-    let _ = state.engine.unload().await;
+    // 3. Unload the engine and stop the MCP servers, at the same time
+    // (graceful stop, then Job Object close).
+    let _ = tokio::join!(state.engine.unload(), state.mcp.stop_all());
 }

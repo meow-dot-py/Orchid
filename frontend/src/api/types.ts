@@ -313,7 +313,7 @@ export interface PrivateAsk {
   /** What can be allowed for the rest of the chat. */
   remember: InChat[];
 }
-export type InChat = 'file' | 'folder';
+export type InChat = 'file' | 'folder' | 'tool';
 
 /** How a card is allowed: its command from now on, or its file in this chat. */
 export interface ApproveExtra {
@@ -344,6 +344,8 @@ export interface ToolStep {
     installs?: string[];
     /** run_command: the entry Always allow would save, or null (05 §5). */
     always_allow?: { entry: string; folder: string } | null;
+    /** A tool of an MCP server (05 §19). */
+    mcp?: McpAsk;
     /** Private files that would go to a cloud model (05 §5.1). */
     private?: PrivateAsk;
     /** Generic previews (e.g. delegate): one line on what happens. */
@@ -353,6 +355,12 @@ export interface ToolStep {
     changes?: { scope: 'turn' | 'chat'; files: SentChange[] };
   };
   is_subprocess?: boolean;
+  /** Its MCP server and the tool's own name there (05 §19). */
+  mcp?: { server_id: string; server: string; tool: string };
+  /** The server is being started for this call. */
+  starting?: boolean;
+  /** Images it returned, as paths in the chat. */
+  images?: string[];
   started_at?: number;
   /** The always-allowed entry that let it run without asking (05 §5). */
   allowed_by?: string;
@@ -549,7 +557,110 @@ export interface HooksInfo {
   problems: { id: string; name: string; field: string; reason: string }[];
   examples: HookEntry[];
   tools: { name: string; group: string; files: boolean }[];
+  /** The MCP servers, as a hook names them. */
+  servers: { group: string; label: string; tools: string[] }[];
   folders: string[];
+}
+
+/** What a server says about a tool; nobody checks it. */
+export type McpClaims = Partial<Record<'read_only' | 'destructive' | 'idempotent' | 'open_world', boolean>> | null;
+/** The part of an approval card about an MCP server's tool. */
+export interface McpAsk {
+  server: string;
+  tool: string;
+  description: string;
+  claims: McpClaims;
+  on_this_pc: boolean;
+  /** Who gets the call, when it isn't a program. */
+  host?: string;
+  first_use: boolean;
+  args: Record<string, unknown>;
+  remember: string[];
+}
+/** An entry of mcp.json; fields this build doesn't know are kept. */
+export interface McpEntry {
+  id?: string;
+  slug?: string;
+  name: string;
+  enabled?: boolean;
+  type: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  folder: string;
+  level?: PermissionLevel;
+  /** Only the tools that aren't simply on. */
+  tools?: Record<string, 'on' | 'ask' | 'off'>;
+  timeout_s?: number | null;
+  local_files?: boolean;
+  stop_offline?: boolean;
+  in_plan?: boolean;
+  use_instructions?: boolean;
+  never_full?: boolean;
+  [more: string]: unknown;
+}
+export interface McpSaid {
+  description: string;
+  parameters: unknown;
+  claims: McpClaims;
+}
+export interface McpTool extends McpSaid {
+  name: string;
+  full_name: string;
+  hash: string;
+  /** Not in a try. */
+  level?: 'on' | 'ask' | 'off';
+  state?: 'ok' | 'new' | 'changed' | 'gone' | 'unusable';
+  reason?: string;
+  was?: McpSaid;
+}
+export interface McpServer {
+  entry: McpEntry;
+  state: 'off' | 'waiting' | 'stopped' | 'starting' | 'running' | 'failed';
+  error?: string;
+  /** The entry breaks a rule. */
+  problem?: { field: string; reason: string };
+  on_this_pc?: boolean;
+  secrets?: { name: string; set: boolean }[];
+  tools?: McpTool[];
+  /** The user has seen what it offers. */
+  tried?: boolean;
+  instructions?: string;
+  new_instructions?: string;
+  /** What was saved here, when the file says something else. */
+  differs?: McpEntry;
+  /** It is for this chat's folder. */
+  here: boolean;
+}
+export interface McpAllowed {
+  server: string;
+  tool: string;
+  hash: string;
+}
+export interface McpInfo {
+  servers: McpServer[];
+  folders: string[];
+  /** The tools allowed in this chat. */
+  allowed: McpAllowed[];
+  secret_names: string[];
+  secret_min_chars: number;
+  error?: string;
+}
+export interface McpTry {
+  try_id: string;
+  protocol: string;
+  tools: McpTool[];
+  unusable: { name: string; reason: string }[];
+  instructions?: string;
+}
+export interface McpPasted {
+  entries: McpEntry[];
+  /** Where the pasted text holds a key, and the name it got. */
+  secrets_found: { entry: number; name: string; path: (string | number)[]; start: number; end: number }[];
+  problems: { entry?: number; field: string; reason: string }[];
 }
 
 /** One skill (05-agent §15). */

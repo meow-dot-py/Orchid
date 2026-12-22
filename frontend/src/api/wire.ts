@@ -60,6 +60,8 @@ export interface ToolCallWire {
   agent_rounds?: number;
   allowed_by?: string;
   hooks?: HookRun[];
+  mcp?: { server_id: string; server: string; tool: string };
+  images?: string[];
 }
 
 export interface RoundWire {

@@ -39,14 +39,14 @@ export function SubAgentCard({ step, sessionId }: { step: ToolStep; sessionId: s
     if (!sessionId || !agentId || transcript !== null) return;
     try {
       const t = await api.agentTranscript(sessionId, agentId);
-      const savedRounds = (t.messages[1]?.rounds || []) as { content?: string; tool_calls?: { name: string; status: string; output: string }[] }[];
+      const savedRounds = (t.messages[1]?.rounds || []) as { content?: string; tool_calls?: { name: string; status: string; output: string; mcp?: { server: string; tool: string } }[] }[];
       const hdr = (t.header || {}) as { rounds_used?: number; files_opened?: string[]; changes?: { files: string[] } };
       const rUsed = typeof hdr.rounds_used === 'number' ? hdr.rounds_used : savedRounds.length;
       const files = Array.isArray(hdr.files_opened) ? hdr.files_opened : [];
       setTranscriptMeta({ rounds_used: rUsed, files_opened: files, changes: hdr.changes });
       const metaLine = `Rounds: ${rUsed}${files.length ? ` · Files opened: ${files.join(', ')}` : ''}`;
       const lines = savedRounds.flatMap((r) => [
-        ...(r.tool_calls || []).map((c) => `· ${c.name} (${c.status}): ${c.output.split('\n')[0].slice(0, 160)}`),
+        ...(r.tool_calls || []).map((c) => `· ${c.mcp ? `${c.mcp.server} · ${c.mcp.tool}` : c.name} (${c.status}): ${c.output.split('\n')[0].slice(0, 160)}`),
         ...(r.content ? [r.content] : []),
       ]);
       setTranscript([metaLine, ...(lines.length ? lines : ['(empty)'])].join('\n\n'));

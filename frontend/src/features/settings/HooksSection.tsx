@@ -18,7 +18,8 @@ const WHEN: Array<[HookMoment, string]> = [
 ];
 const ofTools = (on: HookMoment) => on === 'before_tool' || on === 'after_tool';
 // Tasks have no permission of their own, so Permissions doesn't list them.
-const groupName = (g: string) => (g === 'tasks' ? 'Task list' : TOOL_GROUPS.find(([id]) => id === g)?.[1] || g);
+const groupName = (g: string) =>
+  g === 'tasks' ? 'Task list' : g === 'mcp' ? 'All MCP servers' : g.startsWith('mcp:') ? `MCP server ${g.slice(4)}` : TOOL_GROUPS.find(([id]) => id === g)?.[1] || g;
 const toolName = (t: string) => (t === '*' ? 'any tool' : groupName(t));
 
 /** One line: when, for what, where. */
@@ -381,6 +382,7 @@ function HookForm({
                 </div>
               );
             })}
+          {!tools.includes('*') && <ServerTools info={info} tools={tools} onChange={(t) => set({ tools: t })} />}
           {err('tools') && <div className="text-[11px] text-orchid-crimson">{err('tools')}</div>}
         </fieldset>
       )}
@@ -391,7 +393,7 @@ function HookForm({
           hint={
             h.on === 'turn_end'
               ? 'One per line. Runs only if the answer changed one of these. Empty: always. For example *.rs or @/src/**'
-              : 'One per line. Empty: any call. *.rs is a file name, @/secrets/** a place in the linked folder, files/** the chat’s own files. Commands name no file, so they never match.' + (canBlock ? ' Reading a file also counts when it is copied, moved, edited or given to a sub-agent.' : '')
+              : 'One per line. Empty: any call. *.rs is a file name, @/secrets/** a place in the linked folder, files/** the chat’s own files. Commands and MCP servers’ tools name no file Orchid can see, so they never match.' + (canBlock ? ' Reading a file also counts when it is copied, moved, edited or given to a sub-agent.' : '')
           }
         >
           <textarea rows={2} spellCheck={false} value={files} onChange={(e) => setFiles(e.target.value)} placeholder={'*.rs\n@/secrets/**'} className={box} />
@@ -479,5 +481,39 @@ function Check({ label, checked, onChange, mono }: { label: string; checked: boo
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="accent-orchid-blue" />
       {label}
     </label>
+  );
+}
+
+/** The tools of MCP servers a hook is for: all, a server's, or some of them
+ * (05 §19). */
+function ServerTools({ info, tools, onChange }: { info: HooksInfo; tools: string[]; onChange: (tools: string[]) => void }) {
+  const flip = (t: string, on: boolean, inside: string[] = []) => onChange(on ? [...tools.filter((x) => !inside.includes(x)), t] : tools.filter((x) => x !== t));
+  const known = info.servers.flatMap((s) => [s.group, ...s.tools]);
+  // Of a server that is gone: still there to take out.
+  const others = tools.filter((t) => t !== 'mcp' && t.startsWith('mcp') && !known.includes(t));
+  if (!info.servers.length && !others.length && !tools.includes('mcp')) return null;
+  return (
+    <div data-testid="hook-servers" className="space-y-0.5">
+      <Check label={groupName('mcp')} checked={tools.includes('mcp')} onChange={(on) => flip('mcp', on, known)} />
+      {!tools.includes('mcp') &&
+        info.servers.map((s) => (
+          <div key={s.group} className="pl-5">
+            <Check label={s.label} checked={tools.includes(s.group)} onChange={(on) => flip(s.group, on, s.tools)} />
+            {!tools.includes(s.group) && s.tools.length > 0 && (
+              <details className="pl-5 text-[11px] text-obsidian-muted" open={s.tools.some((t) => tools.includes(t)) || undefined}>
+                <summary className="cursor-pointer">Only some of its tools</summary>
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 max-h-40 overflow-y-auto">
+                  {s.tools.map((t) => (
+                    <Check key={t} mono label={t} checked={tools.includes(t)} onChange={(on) => flip(t, on)} />
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+        ))}
+      {others.map((t) => (
+        <Check key={t} mono label={t} checked onChange={(on) => flip(t, on)} />
+      ))}
+    </div>
   );
 }

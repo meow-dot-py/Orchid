@@ -9,7 +9,9 @@ use crate::library::{
     read_recap, reload_about_me, truncate_messages, update_meta, update_meta_with, write_recap, MessageRecord,
     NewSession,
 };
+use crate::permissions::PermissionLevel;
 use crate::profile::config::load_config;
+use crate::tools::level_of;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -237,9 +239,7 @@ pub(crate) async fn patch_session_ep(
         std::io::ErrorKind::NotFound => not_found(e),
         _ => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     })?;
-    state
-        .controller
-        .revoke_disabled(&id, &meta.permissions, meta.plan_mode);
+    state.controller.revoke(|s, group| s == id && level_of(&state.paths, &meta, group, meta.plan_mode) == PermissionLevel::Off);
     state.publish("session.updated", Some(&id), json!({ "session": meta }));
     Ok(Json(json!({ "session": meta })))
 }

@@ -26,6 +26,7 @@ import { ChatStream } from './features/chat/ChatStream';
 import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
 import { refreshModelFit } from './state/modelFit';
 import { visionOf } from './state/vision';
+import { mcpUpdated } from './state/mcp';
 import { onDownloadProgress, refreshDownloads } from './state/downloads';
 import { Composer } from './features/composer/Composer';
 import { ArtifactsDrawer } from './features/panels/ArtifactsDrawer';
@@ -314,6 +315,9 @@ export default function App() {
           }
           break;
         }
+        case 'mcp.updated':
+          mcpUpdated();
+          break;
         case 'download.progress':
           onDownloadProgress(ev.data);
           break;
@@ -569,10 +573,10 @@ export default function App() {
     ...(activeSession && !activeSession.incognito
       ? [{ id: 'a-export', group: 'Actions', label: 'Export this chat as Markdown', run: () => api.exportSession(activeSession.id).then((r) => showToast(`Exported to ${r.path}`)) }]
       : []),
-    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'hooks', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
+    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'hooks', 'mcp', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
       id: `s-${t}`,
       group: 'Settings',
-      label: `Settings: ${t[0].toUpperCase()}${t.slice(1)}`,
+      label: `Settings: ${t === 'mcp' ? 'MCP servers' : `${t[0].toUpperCase()}${t.slice(1)}`}`,
       run: () => {
         setSettingsTab(t);
         setSettingsOpen(true);
@@ -755,22 +759,22 @@ export default function App() {
             </div>
           )}
 
-          {chat.hookNotice && (
+          {chat.settleNotice && (
             <div className="px-4 pb-2">
-              <div data-testid="hook-notice" role="alert" className="max-w-3xl mx-auto flex items-center gap-3 rounded-lg border border-orchid-amber/40 bg-orchid-amber/10 px-3 py-2 text-xs text-obsidian-text">
-                <span className="flex-1">{chat.hookNotice}</span>
+              <div data-testid={`${chat.settleNotice.tab === 'mcp' ? 'mcp' : 'hook'}-notice`} role="alert" className="max-w-3xl mx-auto flex items-center gap-3 rounded-lg border border-orchid-amber/40 bg-orchid-amber/10 px-3 py-2 text-xs text-obsidian-text">
+                <span className="flex-1">{chat.settleNotice.text}</span>
                 <button
                   type="button"
                   onClick={() => {
-                    chat.dismissHookNotice();
-                    setSettingsTab('hooks');
+                    setSettingsTab(chat.settleNotice!.tab);
+                    chat.dismissSettleNotice();
                     setSettingsOpen(true);
                   }}
                   className="shrink-0 text-orchid-amber hover:underline"
                 >
-                  Open Hooks
+                  {chat.settleNotice.tab === 'mcp' ? 'Open MCP servers' : 'Open Hooks'}
                 </button>
-                <button type="button" onClick={chat.dismissHookNotice} className="shrink-0 text-obsidian-muted hover:text-obsidian-text">
+                <button type="button" onClick={chat.dismissSettleNotice} className="shrink-0 text-obsidian-muted hover:text-obsidian-text">
                   Dismiss
                 </button>
               </div>
@@ -865,6 +869,10 @@ export default function App() {
             offline={Boolean(config?.offline)}
             onSlashCommand={handleSlashCommand}
             onSetPermission={drafts.setPermission}
+            onOpenMcp={() => {
+              setSettingsTab('mcp');
+              setSettingsOpen(true);
+            }}
             onSelectDraftModel={drafts.selectModel}
             onChangeDraftCtx={drafts.changeCtx}
             onChangeEffort={drafts.changeEffort}

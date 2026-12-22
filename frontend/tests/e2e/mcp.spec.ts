@@ -145,7 +145,7 @@ test('mcp: paste the JSON of two servers, and settle a file changed outside', as
   await paste.getByRole('button', { name: 'Read it' }).click();
   await expect(paste.locator('.text-orchid-crimson')).toBeVisible();
   await paste.getByRole('textbox').fill(
-    JSON.stringify({ mcpServers: { local: { command: STUB, args: [file()], env: { API_KEY: 'pasted-key-1' } }, far: { url, headers: { Authorization: 'Bearer pasted-key-2' } } } })
+    JSON.stringify({ mcpServers: { local: { command: STUB, args: [file()], env: { API_KEY: 'pasted-key-1' } }, far: { url: `${url}?api_key=pasted-key-3&mode=a`, headers: { Authorization: 'Bearer pasted-key-2' } } } })
   );
   await paste.getByRole('button', { name: 'Read it' }).click();
   const form = page.getByTestId('mcp-form');
@@ -155,6 +155,15 @@ test('mcp: paste the JSON of two servers, and settle a file changed outside', as
     if (name === 'far') {
       await expect(form.getByLabel('Header value')).toHaveValue('Bearer ${secret:AUTHORIZATION}');
       await expect(form).toContainText('already sends the headers and keys');
+      await expect(form.getByTestId('mcp-secrets').getByLabel('API_KEY')).toHaveValue('pasted-key-3');
+      const address = form.getByLabel('Address', { exact: true });
+      await expect(address).toHaveValue(`${url}?api_key=${'${secret:API_KEY}'}&mode=a`);
+      // One typed there as it is.
+      const warning = form.getByText('The address holds what looks like a key');
+      await expect(warning).toHaveCount(0);
+      await address.fill(`${url}?api_key=typed`);
+      await expect(warning).toBeVisible();
+      await address.fill(`${url}?api_key=${'${secret:API_KEY}'}&mode=a`);
     }
     await form.getByRole('button', { name: 'Connect' }).click();
     await expect(form.getByTestId('mcp-offered')).toBeVisible();

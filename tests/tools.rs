@@ -359,6 +359,67 @@ fn test_file_tools_audit_fixes() {
     assert!(err.contains("Session files are written files/"), "{err}");
 }
 
+/// read_file hides line endings, so edit_file matches without them, gives new
+/// lines the ending around them and leaves every other byte alone (05 §7).
+#[test]
+fn test_edit_file_line_endings() {
+    use orchid::tools::files::{preview_edit_file, run_edit_file_many};
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::for_test(tmp.path(), false);
+    let s = create_session(&paths, NewSession { title: Some("endings"), preset: "code", model_id: None, ctx: None }).unwrap();
+    let file = files_dir_for(&paths, &s.id).unwrap().join("a.txt");
+    let edit = |before: &str, edits: &[(&str, &str)]| {
+        std::fs::write(&file, before).unwrap();
+        let edits: Vec<_> = edits.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let out = run_edit_file_many(&paths, &s.id, "a.txt", &edits);
+        let after = std::fs::read_to_string(&file).unwrap();
+        out.inspect_err(|_| assert_eq!(after, before, "nothing was changed")).map(|_| after.clone())
+    };
+    for (what, before, edits, after) in [
+        ("several lines", "a\r\nb\r\nc\r\n", &[("a\nb", "a\nx\nb")][..], "a\r\nx\r\nb\r\nc\r\n"),
+        ("one line becomes two", "a\r\nb\r\n", &[("b", "x\nb")], "a\r\nx\r\nb\r\n"),
+        ("the ending itself", "a\r\nb\r\nc", &[("a\n", "")], "b\r\nc"),
+        ("two lines joined", "a\r\nb\r\nc", &[("a\nb", "ab")], "ab\r\nc"),
+        ("at the end, no last ending", "a\r\nb", &[("b", "b\nc\n")], "a\r\nb\r\nc\r\n"),
+        ("the model sends CRLF", "a\nb\nc\n", &[("a\r\nb", "a\r\nx\r\nb")], "a\nx\nb\nc\n"),
+        ("CRLF on both sides", "a\r\nb\r\n", &[("a\r\nb", "x\r\ny")], "x\r\ny\r\n"),
+        ("a file with both keeps both", "a\r\nb\nc\r\nd\n", &[("a\nb\nc\nd", "a\nb\nX\nd")], "a\r\nb\nX\r\nd\n"),
+        ("one after another", "a\r\nb\r\n", &[("a\nb", "a\nn\nb"), ("n\nb", "n\nm")], "a\r\nn\r\nm\r\n"),
+        ("accents", "ñá\r\né\r\nü", &[("ñá\né", "ñó\nê"), ("ê\nü", "ê\n€\nü")], "ñó\r\nê\r\n€\r\nü"),
+        ("repeated text", "x\r\naa\r\ny", &[("aa", "aaa\naa")], "x\r\naaa\r\naa\r\ny"),
+        ("a file of one line", "ab", &[("b", "b\r\nc")], "ab\r\nc"),
+        ("nothing changes", "a\r\nb\r\n", &[("a\nb", "a\nb")], "a\r\nb\r\n"),
+    ] {
+        assert_eq!(edit(before, edits).as_deref(), Ok(after), "{what}");
+    }
+    // To the model both places look the same, so it has to say which.
+    let err = edit("a\r\nb\r\na\nb\n", &[("a\nb", "x")]).unwrap_err();
+    assert!(err.contains("matched 2 times"), "{err}");
+    let err = edit("a\r\nb\r\n", &[("a\nb", "x\ny"), ("a\nb", "z")]).unwrap_err();
+    assert!(err.contains("edit 2 of 2") && err.contains("not found"), "{err}");
+    // Matches that overlap are several places too.
+    for file in ["x\r\n}\r\n}\r\n}\r\n", "x\n}\n}\n}\n"] {
+        let err = edit(file, &[("}\n}", "}\nNEW\n}")]).unwrap_err();
+        assert!(err.contains("matched 2 times"), "{err}");
+    }
+    assert!(edit("éé\r\né", &[("é\né", "é")]).is_ok());
+    assert!(edit("ééé", &[("éé", "x")]).unwrap_err().contains("matched 2 times"));
+    // An edit of the endings alone changes nothing, and says so.
+    std::fs::write(&file, "a\r\nb\r\n").unwrap();
+    let out = run_edit_file(&paths, &s.id, "a.txt", "a\r\nb", "a\nb").unwrap();
+    assert!(out["output"].as_str().unwrap().starts_with("Nothing changed") && out["artifacts_changed"] == false, "{out}");
+    // Not UTF-8 (Windows-1252 here): refused, and not a byte is touched.
+    let old = b"se\xF1or\r\nx\r\ny\r\n";
+    std::fs::write(&file, old).unwrap();
+    let err = run_edit_file(&paths, &s.id, "a.txt", "x\ny", "x\nz").unwrap_err();
+    assert!(err.contains("not UTF-8") && std::fs::read(&file).unwrap() == old, "{err}");
+    // The approval card shows the edit, not an error.
+    std::fs::write(&file, "a\r\nb\r\n").unwrap();
+    let card = preview_edit_file(&paths, &s.id, &serde_json::json!({ "path": "a.txt", "old_text": "a\nb", "new_text": "a\nx" }));
+    let card = card["diff"].as_str().unwrap();
+    assert!(card.contains("-b") && card.contains("+x") && !card.contains("-a"), "{card}");
+}
+
 /// edit_file with several edits (all or nothing), write_file append, and
 /// search_files with root, path, case, context and documents (05 §7).
 #[test]

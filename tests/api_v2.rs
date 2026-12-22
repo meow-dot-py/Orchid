@@ -3447,7 +3447,8 @@ async fn test_parallel_sub_agents_keep_every_checkpoint() {
     let port = orchid::profile::config::load_config(&h.paths).unwrap().llama_port;
     h.c.put(h.url("/providers")).json(&json!({ "providers": [{ "id": "cl", "kind": "openai", "label": "Cl", "base_url": format!("http://127.0.0.1:{port}/v1") }] })).send().await.unwrap();
     h.c.put(h.url("/providers/cl/key")).json(&json!({ "key": "k" })).send().await.unwrap();
-    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false })).send().await.unwrap();
+    // A title renames the chat's folder, between finding it and writing in it.
+    h.c.put(h.url("/config")).json(&json!({ "confirm_cloud": false, "auto_title": false })).send().await.unwrap();
     let sid = h.new_session(json!({ "permissions": { "files_write": "auto", "shell": "auto", "agents": "auto" } })).await;
     let files = || orchid::library::locate(&h.paths, &sid).unwrap().join("files");
     for i in 0..300 {

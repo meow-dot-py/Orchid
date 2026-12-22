@@ -1827,11 +1827,12 @@ async fn test_phase_7_12_schemas_subagent_provenance_and_max_rounds() {
     let h = H::new().await;
     let sid = h.new_session(json!({ "model_id": "m" })).await;
     orchid::library::write_file_text(&h.paths, &sid, "info.txt", "hello provenance").unwrap();
-    h.c.patch(h.url(&format!("/sessions/{sid}")))
+    let r = h.c.patch(h.url(&format!("/sessions/{sid}")))
         .json(&json!({ "permissions": { "agents": "auto", "files_read": "auto", "files_write": "auto" } }))
         .send()
         .await
         .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 
     h.mock.script.lock().unwrap().extend([
         Script::ToolCall {
@@ -1846,7 +1847,7 @@ async fn test_phase_7_12_schemas_subagent_provenance_and_max_rounds() {
     // Sub-agent system prompt contains search-first efficiency preamble.
     let sub_req = h.mock.seen.lock().unwrap().iter().find(|b| {
         b["stream"] == true && b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You are a sub-agent")
-    }).cloned().expect("sub-agent request");
+    }).cloned().unwrap_or_else(|| panic!("no sub-agent request: {fin1}"));
     let sub_sys = sub_req["messages"][0]["content"].as_str().unwrap();
     assert!(sub_sys.contains("search_files") && sub_sys.contains("paging sequentially"), "{sub_sys}");
 

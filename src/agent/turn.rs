@@ -937,7 +937,8 @@ fn canonical_args(raw: &str) -> String {
 
 /// The arguments' text, when writing `args` out would give another one.
 fn kept_text(raw: &str, args: &Value) -> Option<String> {
-    (!raw.trim().is_empty() && args.to_string() != raw).then(|| raw.to_string())
+    let written = args.to_string();
+    (!raw.trim().is_empty() && written != raw).then(|| raw.to_string())
 }
 
 /// Tools whose rounds don't count toward the round limit: bookkeeping that

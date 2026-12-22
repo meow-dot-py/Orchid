@@ -167,6 +167,7 @@ fn answer(c: &Value, m: &Value, open: &Mutex<bool>) -> Option<Value> {
     }
 }
 
+#[allow(clippy::zombie_processes)] // The child it leaves is the point.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--sleep") {

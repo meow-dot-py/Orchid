@@ -125,6 +125,17 @@ const GROUPS: Array<{ title: string; hint?: string; rows: NumberRow[]; reviewer?
       { field: 'limits.hook_continues', label: 'Times a failing check sends the model back', hint: 'Per answer, for hooks that run when an answer ends. After that you get a notice.' },
     ],
   },
+  {
+    title: 'MCP servers',
+    hint: 'The servers are in Settings → MCP servers.',
+    rows: [
+      { field: 'limits.mcp_context_percent', label: "Share of the context for the servers' tools, %", hint: 'Tools that don\'t fit are sent as a list or as names, and the model looks up the ones it needs. 0: always names.' },
+      { field: 'limits.mcp_timeout_s', label: 'Stop a call after, seconds', hint: 'For servers without their own.' },
+      { field: 'limits.mcp_start_timeout_s', label: 'Give up starting a server after, seconds', hint: 'The first start may download it.' },
+      { field: 'limits.mcp_idle_stop_min', label: 'Stop an unused server after, minutes' },
+      { field: 'limits.mcp_text_max_chars', label: "Longest description or instructions a server can send, characters", hint: 'The rest is cut.' },
+    ],
+  },
 ];
 
 function read(cfg: AppConfig, field: string): number | null | undefined {

@@ -4,6 +4,11 @@ import type {
   ApproveExtra,
   HookEntry,
   HooksInfo,
+  McpEntry,
+  McpInfo,
+  McpPasted,
+  McpServer,
+  McpTry,
   SkillInfo,
   LeftFile,
   AgentConfigInfo,
@@ -359,6 +364,24 @@ export const api = {
   getHooks: () => req<HooksInfo>('/api/hooks'),
   /** Replace the list, if it is still `was`: the user's OK for all of it. */
   saveHooks: (was: HookEntry[], now: HookEntry[]) => req<HooksInfo>('/api/hooks', put({ was, now })),
+  getMcp: (sessionId?: string | null) => req<McpInfo>(`/api/mcp${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`),
+  /** Start or contact it, without saving. `id`: the saved one it changes. */
+  tryMcp: (entry: McpEntry, secrets: Record<string, string>, id = '') => req<McpTry>('/api/mcp/try', post({ entry, secrets, id })),
+  endMcpTry: (tryId: string) => req<{ ok: boolean }>(`/api/mcp/try/${encodeURIComponent(tryId)}`, { method: 'DELETE' }),
+  /** Save one server, if it is still `was` (`null`: a new one). */
+  saveMcp: (body: {
+    was: McpEntry | null;
+    entry: McpEntry;
+    secrets?: Record<string, string>;
+    try_id?: string;
+    accept?: { name: string; hash: string }[];
+    accept_instructions?: boolean;
+  }) => req<{ server: McpServer }>('/api/mcp', put(body)),
+  removeMcp: (was: McpEntry) => req<{ ok: boolean }>('/api/mcp', { method: 'DELETE', headers: jsonHeaders, body: JSON.stringify({ was }) }),
+  parseMcp: (text: string) => req<McpPasted>('/api/mcp/parse', post({ text })),
+  startMcp: (id: string) => req<{ state: string }>(`/api/mcp/${encodeURIComponent(id)}/start`, post()),
+  stopMcp: (id: string) => req<{ state: string }>(`/api/mcp/${encodeURIComponent(id)}/stop`, post()),
+  mcpLog: (id: string) => req<{ lines: string[] }>(`/api/mcp/${encodeURIComponent(id)}/log`),
   listSkills: (sessionId?: string | null) =>
     req<{ skills: SkillInfo[]; skipped: { folder: string; reason: string }[]; folder: string }>(
       `/api/skills${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`

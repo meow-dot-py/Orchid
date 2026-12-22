@@ -83,8 +83,8 @@ export function useChatTurn({
   liveRef.current = live;
   const sending = useRef(false);
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
-  /** Something to settle in Settings → Hooks (05 §18). */
-  const [hookNotice, setHookNotice] = useState<{ sessionId: string; text: string } | null>(null);
+  /** Something to settle in Settings: a hook (05 §18), a server's tools (§19). */
+  const [settleNotice, setSettleNotice] = useState<{ sessionId: string; text: string; tab: 'hooks' | 'mcp' } | null>(null);
   /** What the last turn start sent, for Retry after a failed load. */
   const lastSent = useRef<{ sessionId: string; text: string; mentions: string[]; mode?: TurnMode } | null>(null);
 
@@ -97,7 +97,8 @@ export function useChatTurn({
       if (cur.turnId && ev.turn_id && ev.turn_id !== cur.turnId) return;
 
       if (ev.type === 'turn.notice') {
-        if (ev.data.action === 'open_hooks') setHookNotice({ sessionId: cur.sessionId, text: String(ev.data.message || '') });
+        const tab = ev.data.action === 'open_hooks' ? 'hooks' : ev.data.action === 'open_mcp' ? 'mcp' : null;
+        if (tab) setSettleNotice({ sessionId: cur.sessionId, text: String(ev.data.message || ''), tab });
         else showToast(String(ev.data.message || ''));
         return;
       }
@@ -447,8 +448,8 @@ export function useChatTurn({
     loadFailure: loadFailure && activeSession && loadFailure.sessionId === activeSession.id ? loadFailure : null,
     retryLoadFailure,
     dismissLoadFailure: () => setLoadFailure(null),
-    hookNotice: hookNotice && hookNotice.sessionId === activeSession?.id ? hookNotice.text : null,
-    dismissHookNotice: () => setHookNotice(null),
+    settleNotice: settleNotice && settleNotice.sessionId === activeSession?.id ? settleNotice : null,
+    dismissSettleNotice: () => setSettleNotice(null),
     turnSession: live?.sessionId ?? null,
     streamingActive: live !== null,
     streamingMsg: live?.draft ?? null,

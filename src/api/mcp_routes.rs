@@ -8,8 +8,8 @@ use crate::mcp::manager::TryError;
 use crate::mcp::store::{self, Copy, Offered, SaveError, Written};
 use crate::mcp::tools::{full_name, map_texts, show_codes, Listed};
 use crate::mcp::{secrets, shipped};
-use crate::tools::exec_web::allow_list::known_folders;
-use axum::extract::{Path as AxumPath, State};
+use crate::tools::exec_web::allow_list::{folder_applies, folder_of, known_folders};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
@@ -95,12 +95,29 @@ fn server(state: &AppState, w: &Written, text_max: usize) -> Value {
     out
 }
 
-pub(crate) async fn list_mcp_ep(State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize)]
+pub(crate) struct ListQuery {
+    session_id: Option<String>,
+}
+
+/// `session_id`: also which servers are for that chat (without one, for a
+/// chat without a linked folder), and the tools allowed there.
+pub(crate) async fn list_mcp_ep(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Json<Value> {
     let l = store::load(&state.paths);
     let max = store::text_max(&state.paths);
+    let meta = q.session_id.and_then(|id| crate::library::get_meta(&state.paths, &id).ok());
+    let folder = meta.as_ref().map(folder_of).unwrap_or_default();
+    let shown = |w: &Written| {
+        let mut v = server(&state, w, max);
+        v["here"] = json!(w.entry.as_ref().is_ok_and(|e| folder_applies(&e.folder, &folder)));
+        v
+    };
     let mut out = json!({
-        "servers": l.servers.iter().map(|w| server(&state, w, max)).collect::<Vec<_>>(),
+        "servers": l.servers.iter().map(shown).collect::<Vec<_>>(),
         "folders": known_folders(&state.paths),
+        "allowed": meta.map(|m| m.mcp_allowed).unwrap_or_default(),
+        "secret_names": shipped().secret_names,
+        "secret_min_chars": shipped().secret_min_chars,
     });
     if let Some(e) = l.error {
         out["error"] = json!(e);

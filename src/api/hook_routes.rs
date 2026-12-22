@@ -20,6 +20,9 @@ pub(crate) async fn list_hooks_ep(State(state): State<AppState>) -> Json<Value> 
         "problems": l.problems(),
         "examples": hooks::examples(),
         "tools": tools,
+        "servers": crate::mcp::servers(&state.paths).iter().map(|s| json!({
+            "group": s.entry.group_name(), "label": s.entry.name, "tools": s.tools.iter().map(|t| &t.full_name).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "folders": known_folders(&state.paths),
     });
     if let Some(file) = &l.file {

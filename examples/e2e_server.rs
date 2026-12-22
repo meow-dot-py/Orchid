@@ -286,6 +286,14 @@ async fn cloud_chat(headers: axum::http::HeaderMap, Json(body): Json<Value>) -> 
         let events = [sse(json!({ "choices": [{ "delta": { "tool_calls": [call] } }] })), "data: [DONE]\n\n".to_string()];
         return Response::builder().header("Content-Type", "text/event-stream").body(Body::from(events.concat())).unwrap();
     }
+    // "CALLTOOL <name> <JSON>": that very call, for tools of MCP servers.
+    if let Some((name, args)) = last_user.split_once("CALLTOOL ").and_then(|(_, c)| c.trim().split_once(' ')) {
+        if body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["role"] != "tool") {
+            let call = json!({ "index": 0, "id": "c_named", "function": { "name": name, "arguments": args } });
+            let events = [sse(json!({ "choices": [{ "delta": { "tool_calls": [call] } }] })), "data: [DONE]\n\n".to_string()];
+            return Response::builder().header("Content-Type", "text/event-stream").body(Body::from(events.concat())).unwrap();
+        }
+    }
     let text = format!("Cloud answer to: {last_user}");
     // "CLOUDWAIT": a slow first token with no reasoning stream, like many APIs.
     let slow = last_user.contains("CLOUDWAIT");

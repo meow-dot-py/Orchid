@@ -88,6 +88,7 @@ interface ComposerProps {
   offline: boolean;
   onSlashCommand: (cmd: string) => void;
   onSetPermission: (key: string, level: PermissionLevel) => void;
+  onOpenMcp: () => void;
   onSelectDraftModel: (id: string) => void;
   onChangeDraftCtx: (ctx: number) => void;
   onChangeEffort: (e: EffortLevel) => void;
@@ -392,6 +393,11 @@ export function Composer(props: ComposerProps) {
         )}
         {popover === 'permissions' && (
           <PermissionsPopover
+            sessionId={props.session?.id ?? null}
+            onOpenMcp={() => {
+              setPopover(null);
+              props.onOpenMcp();
+            }}
             permissions={props.permissions}
             planMode={props.planMode}
             onChange={props.onSetPermission}
@@ -469,7 +475,7 @@ export function Composer(props: ComposerProps) {
               {props.incognito && (
                 <span
                   data-testid="incognito-chip"
-                  title="Deleted from this PC when you close it or quit Orchid. This doesn't hide anything from a cloud provider, or from programs and commands used in the chat."
+                  title="Deleted from this PC when you close it or quit Orchid. This doesn't hide anything from a cloud provider, or from programs, commands and MCP servers used in the chat."
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#E6E8EE]/50 font-mono text-[10.5px] text-[#E6E8EE]"
                 >
                   <VenetianMask className="w-3 h-3" />

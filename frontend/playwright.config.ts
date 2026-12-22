@@ -24,7 +24,8 @@ export default defineConfig({
     use: b === 'msedge' || b === 'chrome' ? { channel: b } : { browserName: b as 'chromium' | 'firefox' | 'webkit' },
   })),
   webServer: {
-    command: `cargo run --quiet --example e2e_server -- ${PORT}`,
+    // The MCP server the tests talk to is an example of its own.
+    command: `cargo build --quiet --example mcp_stub && cargo run --quiet --example e2e_server -- ${PORT}`,
     cwd: '..',
     url: `http://127.0.0.1:${PORT}/api/engine`,
     timeout: 300_000,

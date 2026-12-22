@@ -43,3 +43,23 @@ export function Toggle({ checked, onChange, label, hint }: { checked: boolean; o
     </label>
   );
 }
+
+/** A few choices in one row, one of them picked. */
+export function Segments({ label, value, options, onChange, disabled }: { label: string; value: string; options: Array<[string, string]>; onChange: (v: string) => void; disabled?: boolean }) {
+  return (
+    <div role="group" aria-label={label} className="inline-flex shrink-0 p-0.5 rounded-lg bg-obsidian-bg border border-obsidian-border">
+      {options.map(([v, text]) => (
+        <button
+          key={v}
+          type="button"
+          disabled={disabled}
+          aria-pressed={v === value}
+          onClick={() => v !== value && onChange(v)}
+          className={`px-2.5 py-0.5 rounded-md text-[11px] disabled:opacity-60 ${v === value ? 'bg-obsidian-elevated text-obsidian-text' : 'text-obsidian-muted hover:text-obsidian-text'}`}
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}

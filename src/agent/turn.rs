@@ -250,6 +250,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
     let mut rounds: Vec<Round> = Vec::new();
     let mut telemetry = Value::Null;
     let mut stop_reason = StopReason::Done;
+    let mut servers_in_full = false;
     let mut user_saved = ctx.mode != TurnMode::Normal;
     let mut hook_runs: Vec<HookRun> = Vec::new();
 
@@ -329,6 +330,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
         // built once too (05 §19).
         let servers = mcp::servers_of(paths, &meta, None);
         let offer = mcp::offer_of(paths, &cfg, &servers, ctx_len);
+        servers_in_full = offer.schemas.iter().any(|s| s.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| n.starts_with(crate::mcp::PREFIX)));
         let history_opts = HistoryOpts {
             servers: ForServers { block: offer.block, full_paths: servers.iter().any(|s| s.entry.local_files) },
             locked_in_plan: mcp::locked_in_plan(&servers),
@@ -756,7 +758,13 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
         Ok(()) => None,
     };
     let error_code = error.as_ref().map(|e| e.code);
-    let error = error.map(|e| e.message);
+    let error = error.map(|e| match e.code {
+        // Some providers refuse a tool's shape, or how many there are.
+        "provider" if servers_in_full && e.message.contains("HTTP 400") => {
+            format!("{} If the provider refuses the tools of your MCP servers, lower their share of the context (Settings → Agent), or switch on \"Never send in full\" for the server.", e.message)
+        }
+        _ => e.message,
+    });
 
     // Fold this turn's file changes into its checkpoint and apply retention.
     let roots = checkpoints::turn_roots(paths, ctx.session_id, &turn_id);

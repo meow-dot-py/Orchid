@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { contextPresets, fmtCtx, isCloudModel, ModelBadges, ModelList } from './ModelList';
 import { NumberInput } from '../../ui/NumberInput';
+import { McpPermissions } from './McpPermissions';
+import { LevelButtons, PlanLock, permRow } from './permissionParts';
 import { ChevronDown, ChevronRight, FilePenLine, Minimize2 } from 'lucide-react';
 import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
@@ -339,10 +341,14 @@ export function MentionPopover({
 }
 
 export function PermissionsPopover({
+  sessionId,
   permissions,
   planMode,
   onChange,
+  onOpenMcp,
 }: {
+  sessionId: string | null;
+  onOpenMcp: () => void;
   permissions: Record<string, PermissionLevel>;
   planMode: boolean;
   onChange: (key: string, level: PermissionLevel) => void;
@@ -377,42 +383,15 @@ export function PermissionsPopover({
         {PERM_GROUPS.map((g) => {
           const val = permissions[g.key] ?? 'off';
           const locked = planMode && PLAN_LOCKED.has(g.key);
-          const btnCls = (mode: PermissionLevel) => {
-            if (val !== mode) {
-              return 'px-1.5 py-0.5 rounded font-mono text-[10px] text-obsidian-muted hover:text-obsidian-text transition';
-            }
-            if (mode === 'off') return 'px-1.5 py-0.5 rounded font-mono text-[10px] bg-orchid-crimson/20 text-orchid-crimson';
-            if (mode === 'ask') return 'px-1.5 py-0.5 rounded font-mono text-[10px] bg-orchid-amber/20 text-orchid-amber';
-            return 'px-1.5 py-0.5 rounded font-mono text-[10px] bg-orchid-emerald/20 text-orchid-emerald';
-          };
-
           return (
-            <div
-              key={g.key}
-              className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-obsidian-bg border border-obsidian-border/80"
-            >
+            <div key={g.key} className={permRow}>
               <span className="font-mono text-[11px] text-obsidian-text truncate">{g.label}</span>
-              {locked ? (
-                <span className="px-2 py-0.5 rounded bg-orchid-amber/15 border border-orchid-amber/30 font-mono text-[10px] text-orchid-amber shrink-0">
-                  PLAN→OFF
-                </span>
-              ) : (
-                <div className="inline-flex items-center gap-0.5 p-0.5 rounded bg-obsidian-surface border border-obsidian-border shrink-0">
-                  <button type="button" onClick={() => onChange(g.key, 'off')} className={btnCls('off')}>
-                    OFF
-                  </button>
-                  <button type="button" onClick={() => onChange(g.key, 'ask')} className={btnCls('ask')}>
-                    ASK
-                  </button>
-                  <button type="button" onClick={() => onChange(g.key, 'auto')} className={btnCls('auto')}>
-                    AUTO
-                  </button>
-                </div>
-              )}
+              {locked ? <PlanLock /> : <LevelButtons label={g.label} value={val} onChange={(level) => onChange(g.key, level)} />}
             </div>
           );
         })}
       </div>
+      <McpPermissions sessionId={sessionId} permissions={permissions} planMode={planMode} onChange={onChange} onOpenSettings={onOpenMcp} />
     </div>
   );
 }

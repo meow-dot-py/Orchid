@@ -103,7 +103,7 @@ export function McpSection({ config, linkedFolder, keiki, onToast }: { config: A
           keiki={keiki}
           onCancel={() => setView(from?.entry.id && from.state !== 'waiting' ? { at: 'server', id: from.entry.id } : { at: 'list' })}
           onSaved={(s) => {
-            const rest = pasted.map((p, i) => (i === view.pasted ? { ...p, done: true } : p));
+            const rest = pasted.map((p, i) => (i === view.pasted ? { ...p, secrets: {}, done: true } : p));
             const more = rest.some((p) => !p.done);
             setPasted(more ? rest : []);
             void reload().then(() => setView(more ? { at: 'list' } : { at: 'server', id: String(s.entry.id) }));
@@ -252,7 +252,7 @@ function Paste({ onCancel, onFound }: { onCancel: () => void; onFound: (list: Pa
   };
   return (
     <div data-testid="mcp-paste" className="mt-3 rounded-lg border border-obsidian-border bg-obsidian-bg/40 p-4 space-y-3">
-      <Field label="JSON from the server's page" error={error} hint={'The block that starts with "mcpServers". Nothing runs yet, and keys in it are kept apart from the file.'}>
+      <Field label="JSON from the server's page" error={error} hint={'The block that starts with "mcpServers". Nothing runs yet. Keys that Orchid recognizes are kept apart from the file; the next step shows which.'}>
         <textarea
           autoFocus
           rows={8}

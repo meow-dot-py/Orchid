@@ -34,6 +34,8 @@ struct Inner {
     starts: AtomicU64,
     closing: AtomicBool,
     sweeping: AtomicBool,
+    /// Offline was switched on.
+    went_offline: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -60,6 +62,16 @@ enum State {
 }
 
 /// A server that was started from the form and isn't saved yet.
+/// A connection to call a tool on.
+pub struct Ready {
+    pub conn: Arc<Conn>,
+    _using: InUse,
+    pub news: bool,
+    /// What it offers now, by name and hash. Orchid's copy says it too, but
+    /// a full disk must not make a changed tool look like the accepted one.
+    pub tools: Arc<HashMap<String, String>>,
+}
+
 pub struct Tried {
     pub id: String,
     /// `Entry::launch` and the secrets it was tried with.
@@ -69,6 +81,7 @@ pub struct Tried {
     pub conn: Arc<Conn>,
     pub offered: Offered,
     pub at: Instant,
+    blocked_offline: bool,
     log: Log,
 }
 
@@ -93,6 +106,7 @@ impl Manager {
             starts: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             sweeping: AtomicBool::new(false),
+            went_offline: tokio::sync::Notify::new(),
         }))
     }
 
@@ -261,22 +275,24 @@ impl Manager {
     /// The connection, with its tools compared with the accepted ones: at
     /// each start, and at the first call of each turn. The flag says that
     /// something new differs.
-    pub async fn ready(&self, entry: &Entry, turn_id: &str) -> Result<(Arc<Conn>, InUse, bool), Fail> {
+    pub async fn ready(&self, entry: &Entry, turn_id: &str) -> Result<Ready, Fail> {
         let conn = self.get(entry).await?;
         let using = conn.in_use();
         let mut news = false;
         // Held meanwhile: a second call of the turn must not get past it.
         let mut listed = conn.listed.lock().await;
-        if !listed.contains(turn_id) {
+        if !listed.turns.contains(turn_id) {
             let offered = conn.offered(Duration::from_secs(self.limits().mcp_start_timeout_s)).await?;
-            listed.insert(turn_id.to_string());
+            listed.turns.insert(turn_id.to_string());
+            listed.tools = Arc::new(offered.tools.iter().map(|t| (t.name.clone(), t.hash())).collect());
             news = store::note(&self.0.paths, &entry.id, Some(&offered), None);
             if news {
                 self.publish(&entry.id);
             }
         }
+        let tools = listed.tools.clone();
         drop(listed);
-        Ok((conn, using, news))
+        Ok(Ready { conn, _using: using, news, tools })
     }
 
     // ---- ending ---------------------------------------------------------------------
@@ -298,6 +314,22 @@ impl Manager {
             }
         }
         ended.iter().for_each(|id| self.publish(id));
+        if let Some(t) = lock(&self.0.tried).take_if(|t| t.blocked_offline) {
+            t.conn.stopper.stop(End::Offline);
+        }
+        self.0.went_offline.notify_waiters();
+    }
+
+    /// Ends when Offline closes this entry.
+    async fn until_offline(&self, entry: &Entry) {
+        loop {
+            // Before looking, so nothing is missed in between.
+            let told = self.0.went_offline.notified();
+            if entry.blocked_offline() && self.offline() {
+                return;
+            }
+            told.await;
+        }
     }
 
     /// Orchid is closing: all of them at once, killed after the grace.
@@ -355,8 +387,9 @@ impl Manager {
     pub async fn try_one(&self, entry: &Entry, id: &str, given: BTreeMap<String, String>) -> Result<(String, Offered, Protocol), TryError> {
         let log = Log::default();
         let failed = |fail: Fail| TryError::Failed { fail, log: log.lines() };
+        let offline = || failed(Fail::new("offline", "Offline is on. Switch it off to reach this server."));
         if entry.blocked_offline() && self.offline() {
-            return Err(failed(Fail::new("offline", "Offline is on. Switch it off to reach this server.")));
+            return Err(offline());
         }
         let running = {
             let slots = lock(&self.0.slots);
@@ -377,15 +410,27 @@ impl Manager {
         let launch = entry.launch();
         let how = self.launch(entry, secrets.clone(), log.clone());
         let stopper = Stopper::default();
-        let conn = Arc::new(connect(&how, launch.clone(), None, stopper.clone()).await.map_err(failed)?);
         // The page can go away while this waits.
-        let guard = StopOnDrop(Some(stopper));
-        let offered = conn.offered(how.limit).await.map_err(failed)?;
+        let guard = StopOnDrop(Some(stopper.clone()));
+        let reach = async {
+            let conn = Arc::new(connect(&how, launch.clone(), None, stopper).await?);
+            let offered = conn.offered(how.limit).await?;
+            Ok((conn, offered))
+        };
+        let (conn, offered) = tokio::select! {
+            r = reach => r.map_err(failed)?,
+            _ = self.until_offline(entry) => return Err(offline()),
+        };
         guard.keep();
         let (try_id, protocol) = (uuid::Uuid::new_v4().simple().to_string(), conn.protocol);
-        let t = Tried { id: try_id.clone(), launch, given, secrets, conn, offered: offered.clone(), at: Instant::now(), log };
+        let t = Tried { id: try_id.clone(), launch, given, secrets, conn, offered: offered.clone(), at: Instant::now(), blocked_offline: entry.blocked_offline(), log };
         if let Some(old) = lock(&self.0.tried).replace(t) {
             old.conn.stopper.stop(End::Stopped);
+        }
+        // It came just before the try was there to be stopped.
+        if entry.blocked_offline() && self.offline() {
+            self.end_try(Some(&try_id)).await;
+            return Err(TryError::Failed { fail: Fail::new("offline", "Offline was switched on."), log: Vec::new() });
         }
         self.sweep_from_now_on();
         Ok((try_id, offered, protocol))

@@ -238,9 +238,14 @@ pub(super) struct Asks {
 pub(super) fn asks(ctx: &TurnCtx<'_>, t: &ServerTool) -> Asks {
     let Ok(meta) = get_meta(ctx.paths, ctx.session_id) else { return Asks { force: true, first_use: false, allowed: false } };
     let confirm = load_config(ctx.paths).map(|c| c.confirm_cloud).unwrap_or(true);
-    let first_use = confirm && !t.server.on_this_pc() && !meta.mcp_confirmed.contains(&t.server.id);
+    let first_use = confirm && !t.server.on_this_pc() && !meta.mcp_confirmed.contains(&place(t));
     let always = t.mode == Mode::Ask;
     Asks { force: always || first_use, first_use, allowed: !always && meta.mcp_allowed.contains(&allowed(t)) }
+}
+
+/// Who gets the calls: another address is another first use.
+fn place(t: &ServerTool) -> String {
+    format!("{} {}", t.server.id, t.server.host().unwrap_or_default())
 }
 
 fn allowed(t: &ServerTool) -> McpAllowed {
@@ -265,7 +270,7 @@ pub(super) fn preview(t: &ServerTool, args: &Value, asks: &Asks, can_allow: bool
 
 /// The user said yes to a card.
 pub(super) async fn approved(ctx: &TurnCtx<'_>, t: &ServerTool, in_chat: bool) {
-    let (id, tool) = (t.server.id.clone(), in_chat.then(|| allowed(t)));
+    let (id, tool) = (place(t), in_chat.then(|| allowed(t)));
     let outside = !t.server.on_this_pc();
     if !outside && tool.is_none() {
         return;
@@ -297,8 +302,9 @@ fn failed(rec: &mut ToolCallRecord, t: &ServerTool, f: &Fail, cap: usize) {
 }
 
 /// The call may still run: everything a card or a long start could have
-/// changed is looked at again. `Err`: why not.
-fn still(ctx: &TurnCtx<'_>, t: &Arc<ServerTool>) -> Result<(), String> {
+/// changed is looked at again. `carded`: the user said yes to this call.
+/// `Err`: why not.
+fn still(ctx: &TurnCtx<'_>, t: &Arc<ServerTool>, carded: bool) -> Result<(), String> {
     let revoked = || "Permission revoked.".to_string();
     let meta = get_meta(ctx.paths, ctx.session_id).map_err(|_| revoked())?;
     if ctx.locks.is_deleted(ctx.session_id) {
@@ -309,13 +315,18 @@ fn still(ctx: &TurnCtx<'_>, t: &Arc<ServerTool>) -> Result<(), String> {
     }
     let now = mcp::servers(ctx.paths).into_iter().find(|s| s.entry.id == t.server.id);
     let Some(now) = now else { return Err(revoked()) };
-    if now.entry.level_in(&meta, meta.plan_mode) == PermissionLevel::Off {
+    let level = now.entry.level_in(&meta, meta.plan_mode);
+    if level == PermissionLevel::Off {
         return Err(revoked());
     }
-    match now.tool(&t.full_name) {
-        Some(same) if same == *t => Ok(()),
-        _ => Err(changed_tool()),
+    if now.tool(&t.full_name).is_none_or(|same| same != *t) {
+        return Err(changed_tool());
     }
+    let asks = asks(ctx, t);
+    if !carded && (asks.force || (level == PermissionLevel::Ask && !asks.allowed)) {
+        return Err("Error [changed]: the user made this server ask while the call was starting. Nothing was sent. Make the call again, and they will be asked.".into());
+    }
+    Ok(())
 }
 
 /// Run an authorized call and fill in its record. `false`: the tool was not
@@ -339,14 +350,14 @@ pub(super) async fn run(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, t: &Arc<Ser
         _ = stop.cancelled() => return { cancelled(rec, "Cancelled by user."); false },
         r = ctx.mcp.ready(&t.server, &ctx.turn_id) => r,
     };
-    let (conn, _in_use, news) = match ready {
+    let ready = match ready {
         Ok(r) => r,
         Err(f) => {
             failed(rec, t, &f, cap);
             return false;
         }
     };
-    if news {
+    if ready.news {
         let text = format!("The tools of {} changed. What is new or different is off until you look at it.", t.server.name);
         ctx.notice(TOOLS_CHANGED, &text, Some("open_mcp")).await;
     }
@@ -357,7 +368,8 @@ pub(super) async fn run(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, t: &Arc<Ser
         cancelled(rec, "Cancelled by user.");
         return false;
     }
-    if let Err(why) = still(ctx, t) {
+    let same = if ready.tools.get(&t.name) == Some(&t.hash) { Ok(()) } else { Err(changed_tool()) };
+    if let Err(why) = same.and_then(|_| still(ctx, t, rec.carded)) {
         (rec.status, rec.output) = (ToolStatus::Error, why);
         return false;
     }
@@ -366,11 +378,11 @@ pub(super) async fn run(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, t: &Arc<Ser
     let args = rec.args.as_object().cloned().unwrap_or_default();
     let answer = tokio::select! {
         _ = stop.cancelled() => return { cancelled(rec, "Cancelled by user. The server was told to stop, but may have done the work."); true },
-        r = conn.call(&t.name, args, limit) => r,
+        r = ready.conn.call(&t.name, args, limit) => r,
     };
     // Whatever it says, it may have changed files.
     rec.artifacts_changed = t.server.local_files;
-    let came = match answer.and_then(|r| results::read(r, &conn.secrets)) {
+    let came = match answer.and_then(|r| results::read(r, &ready.conn.secrets)) {
         Ok(c) => c,
         Err(f) => {
             failed(rec, t, &f, cap);

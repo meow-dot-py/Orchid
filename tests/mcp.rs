@@ -232,6 +232,44 @@ async fn a_secret_is_in_no_file_answer_or_log() {
     assert!(!h.state.creds.has(&place));
 }
 
+/// Whatever was written in the file meanwhile.
+#[tokio::test]
+async fn a_secret_goes_with_its_server() {
+    let h = H::new().await;
+    let stub = Stub::new(json!({}));
+    let edits: [fn(&mut Value); 3] = [
+        // Waiting for the user, no longer valid, and no longer naming it.
+        |s| s["args"].as_array_mut().unwrap().push(json!("--more")),
+        |s| s["type"] = json!("carrier pigeon"),
+        |s| s["env"] = json!({}),
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        let name = format!("s{n}");
+        let (_, place) = common::mcp::add_with_secret(&h, stub.entry(&name)).await;
+        common::mcp::write_file(&h, |d| edit(&mut d["servers"][0]));
+        let now = h.server(&name).await;
+        assert_eq!(now["state"], "waiting", "{now}");
+        let r = h.c.delete(h.url("/mcp")).json(&json!({ "was": now["entry"] })).send().await.unwrap();
+        assert!(r.status() == 200 && !h.state.creds.has(&place), "{n}");
+    }
+
+    // Saved over an entry that no longer named it.
+    let (_, place) = common::mcp::add_with_secret(&h, stub.entry("over")).await;
+    common::mcp::write_file(&h, |d| d["servers"][0]["env"] = json!({}));
+    let was = h.server("over").await["entry"].clone();
+    let (_, t) = h.attempt(&was, json!({ "id": id(&was) })).await;
+    let (status, b) = h.put(json!({ "was": was, "entry": was, "try_id": t["try_id"] })).await;
+    assert!(status == 200 && !h.state.creds.has(&place), "{b}");
+
+    // Another Home on this PC still uses it.
+    let (saved, place) = common::mcp::add_with_secret(&h, stub.entry("shared")).await;
+    let other = h.paths.runtime.join("mcp-saved/another-home");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(&common::mcp::copies(&h, id(&saved))[0], other.join(format!("{}.json", id(&saved)))).unwrap();
+    h.c.delete(h.url("/mcp")).json(&json!({ "was": saved })).send().await.unwrap();
+    assert!(h.state.creds.has(&place));
+}
+
 // ---- processes ------------------------------------------------------------------------
 
 #[tokio::test]
@@ -325,6 +363,24 @@ async fn offline_closes_what_leaves_the_pc() {
     let (status, b) = h.act(id(&goes_entry), "start").await;
     assert_eq!((status, &b["error"]["code"]), (409, &json!("offline")));
     assert_eq!(h.attempt(&e, json!({})).await.0, 409);
+    // A try that is done, and one that is still starting.
+    let offline = |on: bool| h.c.put(h.url("/config")).json(&json!({ "offline": on })).send();
+    offline(false).await.unwrap();
+    assert_eq!(h.attempt(&e, json!({})).await.0, 200);
+    assert!(goes.starts().last().is_some_and(|p| alive(*p)));
+    offline(true).await.unwrap();
+    until("the try to end", || goes.starts().iter().all(|p| !alive(*p))).await;
+    offline(false).await.unwrap();
+    goes.set(json!({ "wait_ms": 8000 }));
+    let n = goes.starts().len();
+    let t0 = Instant::now();
+    let nothing = json!({});
+    let ((status, b), _) = tokio::join!(h.attempt(&e, nothing), async {
+        until("the start", || goes.starts().len() > n).await;
+        offline(true).await.unwrap();
+    });
+    assert!(status == 409 && t0.elapsed() < Duration::from_secs(6), "{status} {b}");
+    until("the start to end", || goes.starts().iter().all(|p| !alive(*p))).await;
     // Loopback stays on this PC.
     let near = Stub::http(json!({}));
     assert_eq!(h.attempt(&near.entry("near"), json!({})).await.0, 200);

@@ -1306,6 +1306,7 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
             rec.output = "The user declined this action. Don't try it again unless they ask.".to_string();
             return Authorized::Finished(finish_tool(ctx, round_idx, rec).await);
         }
+        rec.carded = true;
         if let Some((_, t)) = &server {
             mcp::approved(ctx, t, in_chat.as_deref() == Some("tool")).await;
         }

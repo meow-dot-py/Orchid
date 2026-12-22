@@ -6,7 +6,7 @@ import { api, ApiError } from '../../api/client';
 import type { McpEntry, McpInfo, McpServer, McpTry } from '../../api/types';
 import { folderOptions } from '../chat/folderLabel';
 import { btnCls, Field, inputCls, primaryBtnCls, Segments } from './parts';
-import { differences, isKnown, isProgram, keysInTheOpen, secretName, secretsIn } from './mcpEntry';
+import { differences, isKnown, isProgram, keyInTheText, keysInTheOpen, secretName, secretsIn } from './mcpEntry';
 import { ToolDetails } from './McpTools';
 
 type Pair = { key: number; name: string; value: string };
@@ -238,6 +238,11 @@ export function McpForm({
             <div className="text-[11px] text-orchid-amber" role="note">This address starts with http://, so anyone on the way can read what is sent, keys included. Use https:// if the server has it.</div>
           )}
         </>
+      )}
+      {keyInTheText(entry, info.secret_names) && (
+        <div className="text-[11px] text-orchid-amber" role="note">
+          {program ? 'An argument' : 'The address'} holds what looks like a key, and would be written in a file as it is. Put {'${secret:NAME}'} in its place, and type the key under Secrets.
+        </div>
       )}
       {names.length > 0 &&
         group(

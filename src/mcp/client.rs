@@ -15,7 +15,7 @@ use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, Str
 use rmcp::transport::which_command;
 use rmcp::RoleClient;
 use serde_json::{Map, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -138,8 +138,16 @@ pub struct Conn {
     is_program: bool,
     active: AtomicUsize,
     last_used: Mutex<Instant>,
+    pub listed: tokio::sync::Mutex<Seen>,
+}
+
+/// What it offered when last asked.
+#[derive(Default)]
+pub struct Seen {
     /// Turns that already compared its tools.
-    pub listed: tokio::sync::Mutex<HashSet<String>>,
+    pub turns: HashSet<String>,
+    /// Each tool's name and hash.
+    pub tools: Arc<HashMap<String, String>>,
 }
 
 /// Where the address wanted to send Orchid on to.

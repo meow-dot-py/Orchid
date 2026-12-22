@@ -124,17 +124,17 @@ impl Entry {
 
     /// The names of the secrets it uses.
     pub fn secrets(&self) -> BTreeSet<String> {
-        fn walk(v: &Value, out: &mut BTreeSet<String>) {
-            match v {
-                Value::String(s) => out.extend(secret_ref().captures_iter(s).map(|c| c[1].to_string())),
-                Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-                Value::Object(o) => o.values().for_each(|x| walk(x, out)),
-                _ => {}
-            }
-        }
-        let mut out = BTreeSet::new();
-        walk(&self.launch(), &mut out);
-        out
+        secrets_in(&self.launch())
+    }
+}
+
+/// The names of the secrets an entry uses, also one that breaks a rule.
+pub fn secrets_in(v: &Value) -> BTreeSet<String> {
+    match v {
+        Value::String(s) => secret_ref().captures_iter(s).map(|c| c[1].to_string()).collect(),
+        Value::Array(a) => a.iter().flat_map(secrets_in).collect(),
+        Value::Object(o) => o.values().flat_map(secrets_in).collect(),
+        _ => BTreeSet::new(),
     }
 }
 
@@ -333,14 +333,16 @@ pub fn check(raw: &Value) -> Result<Entry, Problem> {
 // ---- pasted JSON ----------------------------------------------------------------
 
 /// A value in the pasted text that looks like a key. The API doesn't send it
-/// back: whoever has the text reads it at `path`, after `prefix`.
+/// back, nor what is around it, which may be another key: whoever has the text
+/// reads it at `path`, from `start` to `end` as JavaScript counts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Found {
     /// Which of the entries.
     pub entry: usize,
     pub name: String,
     pub path: Vec<Value>,
-    pub prefix: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -416,10 +418,51 @@ fn looks_secret(name: &str) -> bool {
     super::shipped().secret_names.iter().any(|s| name.contains(s.as_str()))
 }
 
+/// A name for the key of `from` that no other has.
+fn free_name(from: &str, found: &[Found]) -> String {
+    let base: String = from.trim_start_matches('-').chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).take(60).collect();
+    std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}_{n}"))).find(|n| !found.iter().any(|f| f.name == *n)).expect("a free name")
+}
+
+/// How long JavaScript says it is.
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The keys in the query of an address, by the names of its parts.
+fn take_from_url(v: &mut Value, path: Vec<Value>, found: &mut Vec<Found>) {
+    let Some(text) = v.as_str().filter(|t| t.contains("://")).map(str::to_string) else { return };
+    let Some(query) = text.find('?').map(|i| i + 1) else { return };
+    let end = text[query..].find('#').map_or(text.len(), |i| query + i);
+    let (mut out, mut at) = (text[..query].to_string(), query);
+    for part in text[query..end].split_inclusive('&') {
+        let bare = part.trim_end_matches('&');
+        match bare.split_once('=').filter(|(k, key)| looks_secret(k) && !key.is_empty() && !key.contains("${")) {
+            Some((k, _)) => {
+                let (from, to) = (at + k.len() + 1, at + bare.len());
+                let name = free_name(k, found);
+                out.push_str(&format!("{k}=${{secret:{name}}}{}", &part[bare.len()..]));
+                found.push(Found { entry: 0, name, path: path.clone(), start: units(&text[..from]), end: units(&text[..to]) });
+            }
+            None => out.push_str(part),
+        }
+        at += part.len();
+    }
+    out.push_str(&text[end..]);
+    *v = json!(out);
+}
+
 /// Put `${secret:NAME}` where the entry holds a key: in variables and headers
-/// by their name, and after a flag like `--api-key`.
+/// by their name, after a flag like `--api-key`, in a header given as an
+/// argument, and in the query of an address.
 fn take_secrets(e: &mut Value) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
+    if let Some(url) = e.get_mut("url") {
+        take_from_url(url, vec![json!("url")], &mut found);
+    }
+    for (i, a) in e.get_mut("args").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
+        take_from_url(a, vec![json!("args"), json!(i)], &mut found);
+    }
     let mut take = |name: &str, value: &mut Value, path: Vec<Value>, start: usize| {
         let Some(text) = value.as_str().map(str::to_string) else { return };
         let (before, rest) = text.split_at(start);
@@ -430,10 +473,9 @@ fn take_secrets(e: &mut Value) -> Vec<Found> {
         if key.trim().is_empty() || key.contains("${") {
             return;
         }
-        let base: String = name.trim_start_matches('-').chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).take(60).collect();
-        let name = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}_{n}"))).find(|n| !found.iter().any(|f| f.name == *n)).expect("a free name");
+        let name = free_name(name, &found);
         *value = json!(format!("{prefix}${{secret:{name}}}"));
-        found.push(Found { entry: 0, name, path, prefix });
+        found.push(Found { entry: 0, name, path, start: units(&prefix), end: units(&text) });
     };
     for field in ["env", "headers"] {
         for (k, v) in e.get_mut(field).and_then(Value::as_object_mut).into_iter().flatten() {
@@ -444,8 +486,17 @@ fn take_secrets(e: &mut Value) -> Vec<Found> {
     }
     let args = e.get_mut("args").and_then(Value::as_array_mut);
     let mut flag: Option<String> = None;
+    let mut header = false;
     for (i, a) in args.into_iter().flatten().enumerate() {
         let text = a.as_str().unwrap_or("").to_string();
+        // `--header "Authorization: Bearer x"`, in one argument or two.
+        let start = if std::mem::take(&mut header) { Some(0) } else { ["--header=", "-H="].iter().find(|f| text.starts_with(**f)).map(|f| f.len()) };
+        if let Some((start, (name, value))) = start.and_then(|s| Some((s, text[s..].split_once(':')?))).filter(|(_, (n, _))| looks_secret(n)) {
+            let key = start + name.len() + 1 + (value.len() - value.trim_start().len());
+            take(name, a, vec![json!("args"), json!(i)], key);
+            continue;
+        }
+        header = text == "--header" || text == "-H";
         if let Some(f) = flag.take().filter(|_| !text.starts_with('-')) {
             take(&f, a, vec![json!("args"), json!(i)], 0);
         } else if let Some((f, _)) = text.split_once('=').filter(|(f, _)| f.starts_with("--") && looks_secret(f)) {
@@ -538,8 +589,30 @@ mod tests {
         assert_eq!(of("docs")["headers"]["Authorization"], "Bearer ${secret:AUTHORIZATION}");
         assert!(p.problems.len() == 1 && p.problems[0]["field"] == "type");
         let auth = p.secrets_found.iter().find(|f| f.name == "AUTHORIZATION").unwrap();
-        assert_eq!((json!(auth.path), auth.prefix.as_str()), (json!(["mcpServers", "docs", "headers", "Authorization"]), "Bearer "));
+        assert_eq!((json!(auth.path), auth.start, auth.end), (json!(["mcpServers", "docs", "headers", "Authorization"]), 7, 10));
         assert!(!json!(p).to_string().contains("ghp_x") && !json!(p).to_string().contains("def456"));
+        // In an address, and in a header given as an argument.
+        let text = r#"{"mcpServers": {
+            "web": {"url": "https://ñ.test/mcp?mode=a&tavilyApiKey=k-1&token=k-2#x"},
+            "far": {"command": "npx", "args": ["mcp-remote", "https://r.test/?api_key=k-3", "--header", "Authorization: Bearer k-4", "-H", "X-Mode: a", "--header=X-Api-Key:k-5"]}
+        }}"#;
+        let p = parse_pasted(text).unwrap();
+        let of = |name: &str| p.entries.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(of("web")["url"], "https://ñ.test/mcp?mode=a&tavilyApiKey=${secret:TAVILYAPIKEY}&token=${secret:TOKEN}#x");
+        assert_eq!(
+            of("far")["args"],
+            json!(["mcp-remote", "https://r.test/?api_key=${secret:API_KEY}", "--header", "Authorization: Bearer ${secret:AUTHORIZATION}", "-H", "X-Mode: a", "--header=X-Api-Key:${secret:X_API_KEY}"])
+        );
+        assert!(!json!(p).to_string().contains("k-"), "not next to another key either");
+        // Read back as the page does.
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let mut keys: Vec<String> = p.secrets_found.iter().map(|f| {
+            let whole = f.path.iter().fold(&doc, |v, k| k.as_u64().map_or_else(|| &v[k.as_str().unwrap()], |i| &v[i as usize]));
+            let u: Vec<u16> = whole.as_str().unwrap().encode_utf16().collect();
+            String::from_utf16(&u[f.start..f.end]).unwrap()
+        }).collect();
+        keys.sort();
+        assert_eq!(keys, ["k-1", "k-2", "k-3", "k-4", "k-5"]);
         // One server alone, and text that is none.
         assert_eq!(parse_pasted(r#"{"command":"uvx","args":["m"]}"#).unwrap().entries[0]["name"], "uvx");
         assert!(parse_pasted("{").is_err() && parse_pasted(r#"{"a":1}"#).is_err());

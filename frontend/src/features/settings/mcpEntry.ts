@@ -42,6 +42,24 @@ export function keysInTheOpen(e: McpEntry): boolean {
   return !LOCAL.test(host) && (secretsIn(e).length > 0 || Object.keys(e.headers || {}).length > 0);
 }
 
+/** A key typed straight into the address or an argument. */
+export function keyInTheText(e: McpEntry, secretNames: string[]): boolean {
+  const looks = (name: string) => secretNames.some((s) => name.toLowerCase().includes(s));
+  const args = isProgram(e) ? e.args || [] : [];
+  const texts = isProgram(e) ? args : [e.url || ''];
+  // The key's name and the key itself.
+  const found = texts.flatMap((t) => [...t.matchAll(/[?&]([^=&#]+)=([^&#]+)/g), ...t.matchAll(/^--?([\w-]+)=(.+)$/g)].map((m) => [m[1], m[2]]));
+  args.forEach((a, i) => {
+    const header = /^(?:--header|-H)=([^:]+):(.*)$/.exec(a);
+    if (header) found.push([header[1], header[2]]);
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith('-')) return;
+    if (a === '--header' || a === '-H') found.push([next.split(':')[0], next.split(':').slice(1).join(':')]);
+    else if (a.startsWith('--') && !a.includes('=')) found.push([a, next]);
+  });
+  return found.some(([name, key]) => looks(name) && key.trim() !== '' && !key.includes('${'));
+}
+
 /** A name for a secret, from that of its variable or header. */
 export function secretName(from: string, taken: string[]): string {
   const base = from.toUpperCase().replace(/[^A-Z0-9]/g, '_').slice(0, 60) || 'SECRET';
@@ -56,7 +74,7 @@ export function pastedSecrets(text: string, found: McpPasted['secrets_found'], e
   const out: Record<string, string> = {};
   for (const f of found.filter((x) => x.entry === entry)) {
     const v = f.path.reduce<unknown>((o, k) => (o as Record<string | number, unknown> | undefined)?.[k], doc);
-    if (typeof v === 'string') out[f.name] = v.slice(f.prefix.length);
+    if (typeof v === 'string') out[f.name] = v.slice(f.start, f.end);
   }
   return out;
 }

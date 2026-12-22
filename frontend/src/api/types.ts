@@ -659,7 +659,7 @@ export interface McpTry {
 export interface McpPasted {
   entries: McpEntry[];
   /** Where the pasted text holds a key, and the name it got. */
-  secrets_found: { entry: number; name: string; path: (string | number)[]; prefix: string }[];
+  secrets_found: { entry: number; name: string; path: (string | number)[]; start: number; end: number }[];
   problems: { entry?: number; field: string; reason: string }[];
 }
 

@@ -153,6 +153,27 @@ pub async fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// Orchid's copies of a server, in every Home of this Runtime.
+pub fn copies(h: &H, id: &str) -> Vec<PathBuf> {
+    let homes = std::fs::read_dir(h.paths.runtime.join("mcp-saved")).unwrap();
+    homes.flatten().map(|d| d.path().join(format!("{id}.json"))).filter(|p| p.is_file()).collect()
+}
+
+/// Add a server that uses the secret `MY_TOKEN`; returns the entry and where
+/// the secret is kept.
+pub async fn add_with_secret(h: &H, entry: Value) -> (Value, String) {
+    let mut e = entry;
+    e["env"] = json!({ "MY_TOKEN": "${secret:MY_TOKEN}" });
+    let (status, t) = h.attempt(&e, json!({ "secrets": { "MY_TOKEN": "zq9-very-secret-0451" } })).await;
+    assert_eq!(status, 200, "{t}");
+    let (status, s) = h.put(json!({ "was": null, "entry": e, "try_id": t["try_id"] })).await;
+    assert_eq!(status, 200, "{s}");
+    let saved = s["server"]["entry"].clone();
+    let place = format!("mcp/{}/MY_TOKEN", id(&saved));
+    assert!(h.state.creds.has(&place));
+    (saved, place)
+}
+
 pub fn write_file(h: &H, change: impl FnOnce(&mut Value)) {
     let p = h.paths.profile_dir().join("mcp.json");
     let mut doc: Value = std::fs::read_to_string(&p).ok().map(|t| serde_json::from_str(&t).unwrap()).unwrap_or(json!({ "format": 1, "servers": [] }));

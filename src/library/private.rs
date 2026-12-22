@@ -269,13 +269,9 @@ fn regex(cell: &'static std::sync::OnceLock<Regex>, re: &str) -> &'static Regex 
     cell.get_or_init(|| Regex::new(re).expect("valid regex"))
 }
 
-/// The pieces of a command that may name a file, each once.
-fn pieces(text: &str, whole: &mut Vec<String>) -> Vec<String> {
-    static QUOTED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+/// The pieces of a text that may name a file.
+fn pieces(text: &str) -> Vec<String> {
     static PIECE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    for c in regex(&QUOTED, r#""([^"\r\n]*)"|'([^'\r\n]*)'"#).captures_iter(text) {
-        whole.extend(c.get(1).or(c.get(2)).map(|m| m.as_str().trim().to_string()));
-    }
     // A drive keeps its `:`.
     let re = regex(&PIECE, r#"\b[A-Za-z]:[\\/][^\s"'`=:@,;()\[\]{}|&<>]*|[^\s"'`=:@,;()\[\]{}|&<>]+"#);
     re.find_iter(text).map(|m| m.as_str().to_string()).collect()
@@ -288,6 +284,15 @@ fn python_strings(code: &str) -> Vec<String> {
     re.captures_iter(code)
         .filter_map(|c| (1..=4).find_map(|i| c.get(i)).map(|m| m.as_str().replace(r"\\", r"\")))
         .collect()
+}
+
+/// What a text may name.
+#[derive(Default)]
+struct Words {
+    whole: Vec<String>,
+    /// Pieces of `my notes/.env`: they count only as files that are there,
+    /// since `notes/.env` is named by nobody.
+    parts: Vec<String>,
 }
 
 /// The chat's two roots, found once for all the words of a command.
@@ -317,24 +322,21 @@ impl Checker {
     /// Private files a `run_command` or `run_python` text names (05 §5.1):
     /// words, not a parser of the language.
     pub fn in_command(&self, text: &str, python: bool) -> Vec<PrivateFile> {
-        let mut words: Vec<String> = Vec::new();
+        let roots = Roots::of(self);
+        let mut words = Words::default();
         if python {
-            for s in python_strings(text) {
-                let parts = pieces(&s, &mut words);
-                words.extend(parts);
-                words.push(s.trim().to_string());
-            }
+            python_strings(text).iter().for_each(|s| self.whole_or_split(s, &roots, &mut words));
         } else {
-            let parts = pieces(text, &mut words);
-            words.extend(parts);
+            self.split(text, &roots, &mut words);
         }
-        self.named_in(words)
+        self.named_in(words, &roots)
     }
 
     /// The same for a text that may be a path itself, spaces and all, as in
     /// the arguments of an MCP server's tool.
     pub fn in_text(&self, text: &str) -> Vec<PrivateFile> {
-        let mut words = Vec::new();
+        let roots = Roots::of(self);
+        let mut words = Words::default();
         let mut rest = text.to_string();
         for uri in text.split(|c: char| c.is_whitespace() || "\"'<>()".contains(c)).filter(|t| t.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"))) {
             let Some(path) = reqwest::Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else { continue };
@@ -342,28 +344,49 @@ impl Checker {
             if self.tool_path(&path).is_some() {
                 rest = rest.replace(uri, " ");
             }
-            words.push(path.to_string_lossy().into_owned());
+            words.whole.push(path.to_string_lossy().into_owned());
         }
-        words.push(rest.trim().to_string());
-        let parts = pieces(&rest, &mut words);
-        words.extend(parts);
-        self.named_in(words)
+        self.whole_or_split(&rest, &roots, &mut words);
+        self.named_in(words, &roots)
     }
 
-    fn named_in(&self, words: Vec<String>) -> Vec<PrivateFile> {
-        let roots = Roots::of(self);
+    /// The words of a text that may itself be a path.
+    fn whole_or_split(&self, text: &str, roots: &Roots, words: &mut Words) {
+        let text = text.trim();
+        words.whole.push(text.to_string());
+        if self.is_spaced(text, roots) {
+            words.parts.extend(pieces(text));
+        } else {
+            self.split(text, roots, words);
+        }
+    }
+
+    fn split(&self, text: &str, roots: &Roots, words: &mut Words) {
+        static QUOTED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let mut rest = text.to_string();
+        for c in regex(&QUOTED, r#""([^"\r\n]*)"|'([^'\r\n]*)'"#).captures_iter(text) {
+            let Some(m) = c.get(1).or(c.get(2)) else { continue };
+            let inside = m.as_str().trim();
+            words.whole.push(inside.to_string());
+            if self.is_spaced(inside, roots) {
+                words.parts.extend(pieces(inside));
+                // Only here: the same word elsewhere is another file.
+                rest.replace_range(m.range(), &" ".repeat(m.len()));
+            }
+        }
+        words.whole.extend(pieces(&rest));
+    }
+
+    fn named_in(&self, words: Words, roots: &Roots) -> Vec<PrivateFile> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<PrivateFile> = Vec::new();
-        // `my notes/.env` was also split at its space: `notes/.env` is no
-        // other file.
-        let spaced: Vec<String> = words.iter().filter(|w| w.contains(char::is_whitespace) && w.len() <= 1024 && self.names_private(w, &roots)).cloned().collect();
-        for w in words {
+        let whole = words.whole.into_iter().map(|w| (w, false));
+        for (w, part) in whole.chain(words.parts.into_iter().map(|w| (w, true))) {
             if w.is_empty() || w.len() > 1024 || !seen.insert(w.clone()) {
                 continue;
             }
-            for f in self.named_by(&w, &roots) {
-                let part = f.abs.is_none() && spaced.iter().any(|s| s.ends_with(&w));
-                if !part && !out.iter().any(|o| o.shown == f.shown) {
+            for f in self.named_by(&w, roots) {
+                if !(part && f.abs.is_none()) && !out.iter().any(|o| o.shown == f.shown) {
                     out.push(f);
                 }
             }
@@ -371,9 +394,9 @@ impl Checker {
         out
     }
 
-    /// A word is a private file here, allowed or not.
-    fn names_private(&self, word: &str, roots: &Roots) -> bool {
-        self.tried(word, roots).iter().any(|raw| roots.has(raw) && self.why(raw).is_some())
+    /// A private file here with a space in its path, allowed or not.
+    fn is_spaced(&self, word: &str, roots: &Roots) -> bool {
+        word.contains(char::is_whitespace) && word.len() <= 1024 && self.tried(word, roots).iter().any(|raw| roots.has(raw) && self.why(raw).is_some())
     }
 
     /// The tool paths a word can mean.
@@ -590,6 +613,17 @@ mod tests {
         ] {
             assert_eq!(c.in_command(cmd, false), vec![], "{cmd}");
         }
+        // One file with a space in its path is one, and doesn't hide the
+        // one that is named after it.
+        fs::create_dir_all(t.repo.join("my notes")).unwrap();
+        fs::write(t.repo.join("my notes/.env"), "A=1").unwrap();
+        assert_eq!(c.in_command("Get-Content 'my notes/.env'", false).len(), 1);
+        for text in ["Get-Content 'my notes/.env'; cd sub; Get-Content notes/.env", "Get-Content notes/.env; Get-Content \"my notes/.env\""] {
+            assert_eq!(c.in_command(text, false).len(), 2, "{text}");
+            assert_eq!(c.in_text(text).len(), 2, "{text}");
+        }
+        assert_eq!(c.in_text("my notes/.env").len(), 1);
+        assert_eq!(c.in_command("open('my notes/.env'); open('notes/.env')", true).len(), 2);
         assert_eq!(c.in_command("print(open('.env').read())", true).len(), 1);
         assert_eq!(c.in_command("open(\"docs\\\\plan.md\")  # it's here", true).len(), 1);
         assert_eq!(c.in_command("subprocess.run('type .env')", true).len(), 1);

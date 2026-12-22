@@ -241,6 +241,9 @@ pub struct ToolCallRecord {
     /// The always-allowed entry that let this run without asking (05 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_by: Option<String>,
+    /// The user said yes to a card for it.
+    #[serde(skip)]
+    pub carded: bool,
     /// Provider fields of the call beyond id, type and function (Gemini's
     /// thought signature), replayed to providers that want them (04 §1.2).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]

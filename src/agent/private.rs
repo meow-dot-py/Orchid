@@ -68,12 +68,15 @@ pub(super) async fn ask_for(ctx: &TurnCtx<'_>, name: &str, args: &Value, provide
     Some(Ask { files, providers: providers.to_vec(), offers })
 }
 
-/// Every text in a call's arguments, at any depth.
+/// Every text in a call's arguments, at any depth, names included.
 fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     match v {
         Value::String(s) => out.push(s),
         Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
-        Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| {
+            out.push(k);
+            texts(x, out);
+        }),
         _ => {}
     }
 }

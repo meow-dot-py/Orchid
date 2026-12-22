@@ -202,6 +202,8 @@ pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<P
         None => None,
         Some(was) => Some(store::load(&state.paths).servers.into_iter().find(|w| store::same(&w.raw, was)).ok_or_else(changed)?),
     };
+    // Of the file and of Orchid's copy: one of them may have been edited.
+    let had = before.as_ref().map(names).unwrap_or_default();
     // What the user already saw this program or address offer.
     let known = before.as_ref().and_then(|w| w.saved.clone()).filter(|s| s.tried && given.is_empty() && check(&s.entry).is_ok_and(|e| e.launch() == entry.launch()));
     let tried = body.try_id.as_deref().and_then(|t| state.mcp.take_try(t, &entry, &given));
@@ -246,9 +248,10 @@ pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<P
             });
         }
     };
+    let same_id = before.as_ref().is_some_and(|w| w.raw["id"] == json!(saved.id));
     let old = before.and_then(|w| w.entry.ok());
-    if let Some(old) = old.as_ref().filter(|o| o.id == saved.id && !store::elsewhere(&state.paths, &o.id)) {
-        old.secrets().difference(&saved.secrets()).for_each(|name| secrets::delete(&state.creds, &saved.id, name));
+    if same_id && !store::elsewhere(&state.paths, &saved.id) {
+        had.difference(&saved.secrets()).for_each(|name| secrets::delete(&state.creds, &saved.id, name));
     }
     // A card shows the server as it was.
     let group = saved.group();
@@ -262,12 +265,20 @@ pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<P
     Ok(Json(json!({ "server": server(&state, &w, store::text_max(&state.paths)) })))
 }
 
+/// The secrets a server names, in the file or in Orchid's copy of it.
+fn names(w: &Written) -> std::collections::BTreeSet<String> {
+    let mut all = entry::secrets_in(&w.raw);
+    all.extend(w.saved.iter().flat_map(|s| entry::secrets_in(&s.entry)));
+    all
+}
+
 #[derive(Deserialize)]
 pub(crate) struct DeleteReq {
     was: Value,
 }
 
 pub(crate) async fn delete_mcp_ep(State(state): State<AppState>, Json(body): Json<DeleteReq>) -> ApiResult<Json<Value>> {
+    let had = store::load(&state.paths).servers.iter().find(|w| store::same(&w.raw, &body.was)).map(names).unwrap_or_default();
     let used = store::remove(&state.paths, &body.was).map_err(|e| match e {
         SaveError::Changed => changed(),
         SaveError::Rule(p) => rule(p),
@@ -277,8 +288,8 @@ pub(crate) async fn delete_mcp_ep(State(state): State<AppState>, Json(body): Jso
         let group = format!("{}{id}", crate::mcp::GROUP);
         state.controller.revoke(|_, g| g == group);
         state.mcp.forget(id);
-        if let (false, Ok(e)) = (used, check(&body.was)) {
-            e.secrets().iter().for_each(|name| secrets::delete(&state.creds, id, name));
+        if !used {
+            had.iter().for_each(|name| secrets::delete(&state.creds, id, name));
         }
     }
     Ok(Json(json!({ "ok": true })))

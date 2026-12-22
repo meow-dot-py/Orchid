@@ -3,158 +3,209 @@ pub mod exec_web;
 pub mod files;
 pub mod recaps;
 
+use crate::library::schema::SessionMeta;
+use crate::mcp::{self, ServerTool};
 use crate::permissions::{
     effective_permission, ExecutionController, PermissionLevel, PermissionMap,
 };
 use crate::platform::paths::RuntimePaths;
 use crate::profile::config::load_config;
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// Safety bounds for the configurable output firewall (`limits.tool_output_max_chars`):
 /// data may tune the cap but never disable it or let a single result flood the context.
 pub const TOOL_OUTPUT_CAP_BOUNDS: (usize, usize) = (1_000, 50_000);
 
+/// A tool the model can call: one of Orchid's own, or one of an MCP server
+/// the user added (05 §19).
 #[derive(Debug, Clone)]
 pub struct ToolDef {
-    pub name: &'static str,
-    pub group: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    /// Its permission group. For an MCP server's tool, `mcp:<server id>`.
+    pub group: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub is_subprocess: bool,
+    pub mcp: Option<Arc<ServerTool>>,
 }
 
+impl ToolDef {
+    fn own(name: &'static str, group: &'static str, description: &'static str, is_subprocess: bool) -> Self {
+        Self { name: name.into(), group: group.into(), description: description.into(), is_subprocess, mcp: None }
+    }
+}
+
+impl ToolDef {
+    /// Its group as people, hooks and models write it.
+    pub fn group_name(&self) -> Cow<'static, str> {
+        self.mcp.as_ref().map_or_else(|| self.group.clone(), |t| t.server.group_name().into())
+    }
+}
+
+impl From<Arc<ServerTool>> for ToolDef {
+    fn from(t: Arc<ServerTool>) -> Self {
+        Self {
+            name: t.full_name.clone().into(),
+            group: t.server.group().into(),
+            description: t.description.clone().into(),
+            is_subprocess: false,
+            mcp: Some(t),
+        }
+    }
+}
+
+/// Orchid's own tools.
 pub fn all_tool_defs() -> Vec<ToolDef> {
     vec![
-        ToolDef {
-            name: "calc",
-            group: "calc",
-            description: "Exact math and dates. Operators + - * / ** % and parentheses; sqrt, pow, factorial, sin, cos, tan, asin, acos, atan, log, ln, exp, floor, ceil, round, min, max, sum, pi. Dates: date(2026, 12, 10) + timedelta(days=90) (also weeks, hours, minutes, seconds). Separate several expressions with ';'. Symbolic algebra: use run_python.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "edit_file",
-            group: "files_write",
-            description: "Replace exact literal text in a workspace file (files/… or @/… for the linked folder): old_text/new_text for one change, or edits: [{old_text, new_text}, …] for several in one call (applied in order, each must match exactly once, all or nothing).",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "fetch_url",
-            group: "fetch_url",
-            description: "Fetch a public HTTP/HTTPS URL and extract clean Markdown (GitHub /blob/ and /raw/ URLs auto-fetch raw content; plain text and JSON stay verbatim). Use this to read the full source page (docs, release notes, articles) when web_search snippets are not enough or when the user gives a URL. For large pages, pass offset (and optionally max_chars) to paginate.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "list_files",
-            group: "files_read",
-            description: "List workspace files: files/ (session files) and @/ (the linked folder, if any). Optional root (\"files\" or \"@\"), glob (e.g. \"**/*.rs\"), path (start below the root, e.g. \"src\") and max_depth (folder levels below path).",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "list_recaps",
-            group: "recaps",
-            description: "List recaps (short summaries) of other sessions, with their ids.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "read_file",
-            group: "files_read",
-            description: "Read paginated lines of a workspace file, files/… or @/… (.txt, .md, code, .pdf, .docx, .xlsx, .pptx).",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "read_recap",
-            group: "recaps",
-            description: "Read another session's full recap and its files listing, by session_id.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "run_command",
-            group: "shell",
-            description: "Execute a PowerShell command (30s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (python app.py, not python files/app.py). $env:ORCHID_FILES is the full path of files/.",
-            is_subprocess: true,
-        },
-        ToolDef {
-            name: "run_python",
-            group: "run_python",
-            description: "Run Python code (20s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (open('app.py'), not open('files/app.py')). os.environ['ORCHID_FILES'] is the full path of files/.",
-            is_subprocess: true,
-        },
-        ToolDef {
-            name: "search_files",
-            group: "files_read",
-            description: "Regex search across workspace files (files/ and @/), skipping .gitignore'd and binary files; PDF, DOCX, PPTX and XLSX are searched as text. Optional glob, root (\"files\" or \"@\"), path (a folder to search in), case_insensitive, and context (0-3 lines around each hit).",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "delegate",
-            group: "agents",
-            description: "Hand one focused task to another model (a sub-agent) and get its final answer back. It does not see this conversation: put everything it needs in task, and attach workspace files with files. Call list_models first to pick an available model. Local models can only be the one already loaded; cloud models can run several at once.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "list_models",
-            group: "agents",
-            description: "List the models available for delegate: id, local or cloud, thinking, vision, context, and whether each can be used right now (with the reason if not). current: true is you; reviewer: true is the user's preferred reviewer.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "load_skill",
-            group: "skills",
-            description: "Load a skill from <available_skills> before a task it covers: returns its instructions and a list of its other files. Pass file to read one of those (a path inside the skill's folder). A skill grants no permissions; scripts it mentions run with run_command or run_python by their full path.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "ask_user",
-            group: "questions",
-            description: "Ask the user 1 to 4 multiple-choice questions on a card and wait for the answers. Use it when a real choice is the user's (an approach, a scope, a go-ahead a skill or the user requires) rather than guessing; not for things you can decide or look up. Each question has a short header (up to 12 characters) and 2 to 6 options; the user can also write their own answer or skip.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "update_tasks",
-            group: "tasks",
-            description: "Replace the session's task list. For multi-step work, keep exactly one item in_progress and mark items done as you finish them. Statuses: pending, in_progress, done, dropped.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "web_search",
-            group: "web_search",
-            description: "Search the web via DuckDuckGo. Use this for current, time-sensitive, or uncertain information (software releases, docs, APIs, prices, recent events) instead of answering from stale memory. Include the current year or pass freshness (day, week, month, year) when freshness matters. Keep queries concise and avoid firing many rapid searches (DuckDuckGo rate-limits bursts).",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "write_file",
-            group: "files_write",
-            description: "Create or overwrite a workspace file: files/… (session files) or @/… (the linked folder). append: true adds to the end instead (creating the file if needed), for building a long file in parts.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "delete_file",
-            group: "files_write",
-            description: "Delete one workspace file (files/… or @/…). Folders aren't deleted. Undo in the Changes panel restores it.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "move_file",
-            group: "files_write",
-            description: "Move or rename a workspace file, also between files/ and @/. The target must not exist.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "copy_file",
-            group: "files_write",
-            description: "Copy a workspace file byte for byte (binaries too, e.g. an image or font from @/ into files/). The target must not exist.",
-            is_subprocess: false,
-        },
-        ToolDef {
-            name: "view_image",
-            group: "files_read",
-            description: "Look at an image (png, jpg, webp, gif) from files/ or @/: it is shown to you with your next step.",
-            is_subprocess: false,
-        },
+        ToolDef::own(
+            "calc",
+            "calc",
+            "Exact math and dates. Operators + - * / ** % and parentheses; sqrt, pow, factorial, sin, cos, tan, asin, acos, atan, log, ln, exp, floor, ceil, round, min, max, sum, pi. Dates: date(2026, 12, 10) + timedelta(days=90) (also weeks, hours, minutes, seconds). Separate several expressions with ';'. Symbolic algebra: use run_python.",
+            false,
+        ),
+        ToolDef::own(
+            "edit_file",
+            "files_write",
+            "Replace exact literal text in a workspace file (files/… or @/… for the linked folder): old_text/new_text for one change, or edits: [{old_text, new_text}, …] for several in one call (applied in order, each must match exactly once, all or nothing).",
+            false,
+        ),
+        ToolDef::own(
+            "fetch_url",
+            "fetch_url",
+            "Fetch a public HTTP/HTTPS URL and extract clean Markdown (GitHub /blob/ and /raw/ URLs auto-fetch raw content; plain text and JSON stay verbatim). Use this to read the full source page (docs, release notes, articles) when web_search snippets are not enough or when the user gives a URL. For large pages, pass offset (and optionally max_chars) to paginate.",
+            false,
+        ),
+        ToolDef::own(
+            "list_files",
+            "files_read",
+            "List workspace files: files/ (session files) and @/ (the linked folder, if any). Optional root (\"files\" or \"@\"), glob (e.g. \"**/*.rs\"), path (start below the root, e.g. \"src\") and max_depth (folder levels below path).",
+            false,
+        ),
+        ToolDef::own(
+            "list_recaps",
+            "recaps",
+            "List recaps (short summaries) of other sessions, with their ids.",
+            false,
+        ),
+        ToolDef::own(
+            "read_file",
+            "files_read",
+            "Read paginated lines of a workspace file, files/… or @/… (.txt, .md, code, .pdf, .docx, .xlsx, .pptx).",
+            false,
+        ),
+        ToolDef::own(
+            "read_recap",
+            "recaps",
+            "Read another session's full recap and its files listing, by session_id.",
+            false,
+        ),
+        ToolDef::own(
+            "run_command",
+            "shell",
+            "Execute a PowerShell command (30s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (python app.py, not python files/app.py). $env:ORCHID_FILES is the full path of files/.",
+            true,
+        ),
+        ToolDef::own(
+            "run_python",
+            "run_python",
+            "Run Python code (20s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (open('app.py'), not open('files/app.py')). os.environ['ORCHID_FILES'] is the full path of files/.",
+            true,
+        ),
+        ToolDef::own(
+            "search_files",
+            "files_read",
+            "Regex search across workspace files (files/ and @/), skipping .gitignore'd and binary files; PDF, DOCX, PPTX and XLSX are searched as text. Optional glob, root (\"files\" or \"@\"), path (a folder to search in), case_insensitive, and context (0-3 lines around each hit).",
+            false,
+        ),
+        ToolDef::own(
+            "delegate",
+            "agents",
+            "Hand one focused task to another model (a sub-agent) and get its final answer back. It does not see this conversation: put everything it needs in task, and attach workspace files with files. Call list_models first to pick an available model. Local models can only be the one already loaded; cloud models can run several at once.",
+            false,
+        ),
+        ToolDef::own(
+            "list_models",
+            "agents",
+            "List the models available for delegate: id, local or cloud, thinking, vision, context, and whether each can be used right now (with the reason if not). current: true is you; reviewer: true is the user's preferred reviewer.",
+            false,
+        ),
+        ToolDef::own(
+            "load_skill",
+            "skills",
+            "Load a skill from <available_skills> before a task it covers: returns its instructions and a list of its other files. Pass file to read one of those (a path inside the skill's folder). A skill grants no permissions; scripts it mentions run with run_command or run_python by their full path.",
+            false,
+        ),
+        ToolDef::own(
+            "ask_user",
+            "questions",
+            "Ask the user 1 to 4 multiple-choice questions on a card and wait for the answers. Use it when a real choice is the user's (an approach, a scope, a go-ahead a skill or the user requires) rather than guessing; not for things you can decide or look up. Each question has a short header (up to 12 characters) and 2 to 6 options; the user can also write their own answer or skip.",
+            false,
+        ),
+        ToolDef::own(
+            "update_tasks",
+            "tasks",
+            "Replace the session's task list. For multi-step work, keep exactly one item in_progress and mark items done as you finish them. Statuses: pending, in_progress, done, dropped.",
+            false,
+        ),
+        ToolDef::own(
+            "web_search",
+            "web_search",
+            "Search the web via DuckDuckGo. Use this for current, time-sensitive, or uncertain information (software releases, docs, APIs, prices, recent events) instead of answering from stale memory. Include the current year or pass freshness (day, week, month, year) when freshness matters. Keep queries concise and avoid firing many rapid searches (DuckDuckGo rate-limits bursts).",
+            false,
+        ),
+        ToolDef::own(
+            "write_file",
+            "files_write",
+            "Create or overwrite a workspace file: files/… (session files) or @/… (the linked folder). append: true adds to the end instead (creating the file if needed), for building a long file in parts.",
+            false,
+        ),
+        ToolDef::own(
+            "delete_file",
+            "files_write",
+            "Delete one workspace file (files/… or @/…). Folders aren't deleted. Undo in the Changes panel restores it.",
+            false,
+        ),
+        ToolDef::own(
+            "move_file",
+            "files_write",
+            "Move or rename a workspace file, also between files/ and @/. The target must not exist.",
+            false,
+        ),
+        ToolDef::own(
+            "copy_file",
+            "files_write",
+            "Copy a workspace file byte for byte (binaries too, e.g. an image or font from @/ into files/). The target must not exist.",
+            false,
+        ),
+        ToolDef::own(
+            "view_image",
+            "files_read",
+            "Look at an image (png, jpg, webp, gif) from files/ or @/: it is shown to you with your next step.",
+            false,
+        ),
     ]
 }
 
-pub fn find_tool_def(name: &str) -> Option<ToolDef> {
+/// The tool called `name`: Orchid's own, or an MCP server's as last saved in
+/// Settings. Read on every use, like the hooks.
+pub fn find_tool_def(paths: &RuntimePaths, name: &str) -> Option<ToolDef> {
+    if name.starts_with(mcp::PREFIX) {
+        return mcp::servers(paths).iter().find_map(|s| s.tool(name)).map(ToolDef::from);
+    }
     all_tool_defs().into_iter().find(|t| t.name == name)
+}
+
+/// The level of a group in a chat. An MCP server is named by its id
+/// (`mcp:<id>`) or, as people and models write it, its short name.
+pub fn level_of(paths: &RuntimePaths, meta: &SessionMeta, group: &str, plan_mode: bool) -> PermissionLevel {
+    match group.strip_prefix(mcp::GROUP) {
+        Some(server) => mcp::servers(paths)
+            .iter()
+            .find(|s| s.entry.id == server || s.entry.slug == server)
+            .map_or(PermissionLevel::Off, |s| s.entry.level_in(meta, plan_mode)),
+        None => effective_permission(group, &meta.permissions, plan_mode),
+    }
 }
 
 fn tool_parameters(name: &str) -> Value {
@@ -337,10 +388,10 @@ fn tool_parameters(name: &str) -> Value {
 
 pub fn get_active_schemas(session_perms: &PermissionMap, plan_mode: bool) -> Vec<Value> {
     let mut defs = all_tool_defs();
-    defs.sort_by(|a, b| a.name.cmp(b.name));
+    defs.sort_by(|a, b| a.name.cmp(&b.name));
     defs.into_iter()
         .filter(|td| {
-            effective_permission(td.group, session_perms, plan_mode) != PermissionLevel::Off
+            effective_permission(&td.group, session_perms, plan_mode) != PermissionLevel::Off
         })
         .map(|td| {
             json!({
@@ -348,7 +399,7 @@ pub fn get_active_schemas(session_perms: &PermissionMap, plan_mode: bool) -> Vec
                 "function": {
                     "name": td.name,
                     "description": td.description,
-                    "parameters": tool_parameters(td.name),
+                    "parameters": tool_parameters(&td.name),
                 }
             })
         })

@@ -212,15 +212,9 @@ fn convert_assistant(m: &Value, at: &str, model_id: &str) -> AssistantMessage {
                     status: tool_status(st["status"].as_str().unwrap_or("done")),
                     output: s(st, "output"),
                     exit_code: st["exit_code"].as_i64(),
-                    checkpoint: None,
                     artifacts_changed: st["artifacts_changed"].as_bool().unwrap_or(false),
-                    agent_id: None,
-                    agent_rounds: None,
-                    allowed_by: None,
-                    hooks: Vec::new(),
-                    hook_text: String::new(),
-                    wire_extras: Default::default(),
-            })
+                    ..ToolCallRecord::default()
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -308,6 +302,8 @@ fn import_session(paths: &RuntimePaths, old_folder: &Path, slug: &str) -> Result
         plan_mode: chat["plan_mode"].as_bool().unwrap_or(false),
         cloud_confirmed: false,
         incognito: false,
+        mcp_allowed: Vec::new(),
+        mcp_confirmed: Vec::new(),
         pinned: false,
         about_me: AboutMe {
             enabled: chat["memory_enabled"].as_bool().unwrap_or(false),

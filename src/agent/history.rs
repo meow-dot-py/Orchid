@@ -221,13 +221,11 @@ pub(crate) fn history_to_wire(
                         .tool_calls
                         .iter()
                         .map(|c| {
+                            let args = c.raw_args.clone().unwrap_or_else(|| c.args.to_string());
                             let mut call = json!({
                                 "id": c.call_id,
                                 "type": "function",
-                                "function": {
-                                    "name": c.name,
-                                    "arguments": serde_json::to_string(&c.args).unwrap_or_else(|_| "{}".into()),
-                                }
+                                "function": { "name": c.called_as.as_ref().unwrap_or(&c.name), "arguments": args }
                             });
                             // Gemini's thought signature and the like; the
                             // send step keeps them only for that provider.

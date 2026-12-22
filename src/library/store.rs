@@ -250,6 +250,8 @@ pub fn create_session_in(paths: &RuntimePaths, req: NewSession<'_>, incognito: b
         usage: Usage::default(),
         title_is_provisional: provisional,
         incognito,
+        mcp_allowed: Vec::new(),
+        mcp_confirmed: Vec::new(),
         extra: Map::new(),
     };
     meta.model.provider = provider_of(paths, &meta.model.model_id);

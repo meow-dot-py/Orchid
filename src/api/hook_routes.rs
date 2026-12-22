@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 pub(crate) async fn list_hooks_ep(State(state): State<AppState>) -> Json<Value> {
     let l = hooks::load(&state.paths);
-    let tools: Vec<_> = all_tool_defs().iter().map(|t| json!({ "name": t.name, "group": t.group, "files": hooks::names_files(t.name) })).collect();
+    let tools: Vec<_> = all_tool_defs().iter().map(|t| json!({ "name": t.name, "group": t.group, "files": hooks::names_files(&t.name) })).collect();
     let mut out = json!({
         "hooks": l.with_state(),
         "saved": l.saved,

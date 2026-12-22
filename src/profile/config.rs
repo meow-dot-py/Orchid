@@ -81,6 +81,11 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.hook_timeout_s", 1, 3600, None, false),
     r("limits.hook_output_max_chars", 200, 20000, None, false),
     r("limits.hook_continues", 1, 5, Some("off"), false),
+    r("limits.mcp_context_percent", 0, 50, None, false),
+    r("limits.mcp_timeout_s", 1, 3600, None, false),
+    r("limits.mcp_start_timeout_s", 15, 600, None, false),
+    r("limits.mcp_idle_stop_min", 1, 1440, Some("never"), false),
+    r("limits.mcp_text_max_chars", 200, 20000, None, false),
     r("limits.web_timeout_s", 1, 120, None, false),
     r("limits.fetch_cache_ttl_s", 5, 3600, Some("off"), false),
     r("limits.provider_retries", 1, 5, Some("off"), false),
@@ -199,6 +204,14 @@ pub struct Limits {
     pub hook_timeout_s: u64,
     pub hook_output_max_chars: usize,
     pub hook_continues: usize,
+    /// MCP servers (05 §19): the part of the context their tools may take,
+    /// how long a call, a start and an unused server last, and the longest
+    /// description.
+    pub mcp_context_percent: u32,
+    pub mcp_timeout_s: u64,
+    pub mcp_start_timeout_s: u64,
+    pub mcp_idle_stop_min: u64,
+    pub mcp_text_max_chars: usize,
     /// Messages that can wait in one chat's queue (spec 07-ui §7).
     pub queue_max_per_chat: usize,
     /// How long deleting a chat waits for its running turn to end

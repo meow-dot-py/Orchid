@@ -227,7 +227,7 @@ fn collect(paths: &RuntimePaths, session_id: &str, turn_id: &str, scope: Scope) 
     // What the list may not show, said only when it applies.
     let mut missing = Vec::new();
     let past = if scope == Scope::Chat { &records[..] } else { &records[asked..] };
-    commands |= past.iter().flat_map(calls_of).any(|c| c.checkpoint.is_some() && find_tool_def(&c.name).is_some_and(|d| d.is_subprocess));
+    commands |= past.iter().flat_map(calls_of).any(|c| c.checkpoint.is_some() && (c.mcp.is_some() || find_tool_def(paths, &c.name).is_some_and(|d| d.is_subprocess)));
     if commands {
         missing.push("changes that commands made to ignored files or to files over 20 MB".to_string());
     }

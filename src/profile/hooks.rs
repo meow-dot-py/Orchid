@@ -7,11 +7,13 @@ use super::config::AGENT_RANGES;
 use crate::library::ids::new_ulid;
 use crate::library::workspace::glob_to_regex;
 use crate::platform::paths::{strip_verbatim, write_json_atomic, RuntimePaths};
+use crate::mcp;
 use crate::tools::all_tool_defs;
 use crate::tools::exec_web::allow_list::{folder_applies, norm_folder};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -124,8 +126,8 @@ pub fn files_in(tool: &str, args: &Value) -> Vec<String> {
 
 /// `tools` of an entry covers the tool `name`.
 fn covers(tools: &[String], name: &str) -> bool {
-    let group = all_tool_defs().into_iter().find(|t| t.name == name).map_or("", |t| t.group);
-    tools.iter().any(|t| t == "*" || t == name || t == group)
+    let group = all_tool_defs().into_iter().find(|t| t.name == name).map_or(Cow::Borrowed(""), |t| t.group);
+    tools.iter().any(|t| t == "*" || t == name || *t == group || mcp::covers(t, name))
 }
 
 impl Hook {
@@ -275,7 +277,7 @@ pub fn check(raw: &Value) -> Result<Hook, Problem> {
 }
 
 fn is_known(tool: &str) -> bool {
-    tool == "*" || all_tool_defs().iter().any(|t| t.name == tool || t.group == tool)
+    tool == "*" || tool == mcp::DESCRIBE || mcp::is_hook_target(tool) || all_tool_defs().iter().any(|t| t.name == tool || t.group == tool)
 }
 
 /// The tools an entry that breaks the rules stops: those it names, or all

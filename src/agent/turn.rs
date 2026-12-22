@@ -24,11 +24,11 @@ use crate::library::{
     AssistantMessage, LoopInfo, MessageRecord, Round, SessionLocks, SessionMeta, StopReason,
     HookRun, ToolCallRecord, ToolStatus, UserMessage,
 };
-use crate::permissions::{effective_permission, ExecutionController, PermissionLevel};
+use crate::permissions::{ExecutionController, PermissionLevel};
 use crate::platform::paths::RuntimePaths;
 use crate::profile::config::{get_model_by_id, load_config, ModelProfile};
 use crate::profile::families::load_families;
-use crate::tools::{build_approval_preview, dispatch_tool_with, find_tool_def, get_active_schemas};
+use crate::tools::{build_approval_preview, dispatch_tool_with, find_tool_def, get_active_schemas, level_of};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -379,7 +379,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
         // themselves keep their count: one repeated over and over is a loop.
         let recount = |calls: &mut HashMap<String, usize>| {
             if ctx.wrote.swap(false, Ordering::Relaxed) {
-                calls.retain(|key, _| find_tool_def(key.split('\u{0}').next().unwrap_or("")).is_some_and(|d| d.group == "files_write"));
+                calls.retain(|key, _| find_tool_def(paths, key.split('\u{0}').next().unwrap_or("")).is_some_and(|d| d.group == "files_write"));
             }
         };
 
@@ -410,7 +410,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
             // Context per round (05 §1 item 6).
             let used = match ctx_used {
                 Some(u) => u.saturating_add(estimate_tokens(&added_since, cfg.limits.image_tokens_estimate)),
-                None => estimate_tokens(&wire, cfg.limits.image_tokens_estimate),
+                None => estimate_tokens(&wire, cfg.limits.image_tokens_estimate).saturating_add(estimate_tokens(&active_tools, 0)),
             };
             let room = ctx_len.saturating_sub(used).saturating_sub(256);
             if ctx_used.is_some() && room < cfg.limits.min_answer_tokens {
@@ -677,7 +677,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                 }
                 match authorize_tool(&ctx, tc, round_idx, &stop).await {
                     Authorized::Finished(rec) => slots[i] = Some(rec),
-                    Authorized::Ready(mut rec, def) => match def.name {
+                    Authorized::Ready(mut rec, def) => match &*def.name {
                         "list_models" => {
                             rec.output = subagent::list_models_output(&ctx, &model, &ep);
                             rec.status = ToolStatus::Done;
@@ -883,6 +883,11 @@ fn canonical_args(raw: &str) -> String {
         .unwrap_or_else(|_| raw.trim().to_string())
 }
 
+/// The arguments' text, when writing `args` out would give another one.
+fn kept_text(raw: &str, args: &Value) -> Option<String> {
+    (!raw.trim().is_empty() && args.to_string() != raw).then(|| raw.to_string())
+}
+
 /// Tools whose rounds don't count toward the round limit: bookkeeping that
 /// does no work of its own (05-agent §1 item 4).
 const FREE_ROUND_TOOLS: &[&str] = &["update_tasks"];
@@ -893,20 +898,14 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
     let rec = ToolCallRecord {
         call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
         name: tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        raw_args: serde_json::from_str(raw_args).ok().and_then(|args| kept_text(raw_args, &args)),
         args: serde_json::from_str(raw_args).unwrap_or_else(|_| json!({})),
         status: ToolStatus::Blocked,
         output: format!(
             "Blocked: this exact call already ran {MAX_IDENTICAL_TOOL_CALLS} times in this turn and its result will not change. Use the earlier results, or try something different."
         ),
-        exit_code: None,
-        checkpoint: None,
-        artifacts_changed: false,
-        agent_id: None,
-        agent_rounds: None,
-        allowed_by: None,
-        hooks: Vec::new(),
-        hook_text: String::new(),
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
+        ..ToolCallRecord::default()
     };
     ctx.send("turn.tool_result", json!({ "round": round_idx, "call": rec })).await;
     rec
@@ -977,7 +976,7 @@ pub(super) async fn finish_tool(ctx: &TurnCtx<'_>, round_idx: usize, mut rec: To
 
 fn group_level(ctx: &TurnCtx<'_>, group: &str) -> PermissionLevel {
     get_meta(ctx.paths, ctx.session_id)
-        .map(|m| effective_permission(group, &m.permissions, m.plan_mode))
+        .map(|m| level_of(ctx.paths, &m, group, m.plan_mode))
         .unwrap_or(PermissionLevel::Off)
 }
 
@@ -1066,23 +1065,18 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
     if cfg.guards.output_cleanup {
         strip_trailers(&mut args, &cfg.call_arg_trailers);
     }
-    let def = find_tool_def(&name);
-    let group = def.as_ref().map(|d| d.group).unwrap_or("unknown");
+    let def = find_tool_def(ctx.paths, &name);
+    let group = def.as_ref().map(|d| d.group.clone()).unwrap_or("unknown".into());
     let mut rec = ToolCallRecord {
         call_id: call_id.clone(),
         name: name.clone(),
+        // Cleaned arguments go back to the model clean.
+        raw_args: parsed.as_ref().ok().filter(|p| **p == args).and_then(|p| kept_text(raw_args, p)),
         args: args.clone(),
         status: ToolStatus::Blocked,
         output: String::new(),
-        exit_code: None,
-        checkpoint: None,
-        artifacts_changed: false,
-        agent_id: None,
-        agent_rounds: None,
-        allowed_by: None,
-        hooks: Vec::new(),
-        hook_text: String::new(),
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
+        ..ToolCallRecord::default()
     };
 
     // Arguments that aren't JSON: say why, so the model can fix the call.
@@ -1099,9 +1093,9 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
         return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
     }
 
-    let level = group_level(ctx, group);
+    let level = group_level(ctx, &group);
     let plan_locked = get_meta(ctx.paths, ctx.session_id).map(|m| m.plan_mode).unwrap_or(false)
-        && crate::permissions::PLAN_LOCKED_GROUPS.contains(&group);
+        && crate::permissions::PLAN_LOCKED_GROUPS.contains(&&*group);
     let Some(def) = def.filter(|_| level != PermissionLevel::Off) else {
         rec.output = if plan_locked {
             format!("Plan mode is on, so {name} can't run. Describe this step in the plan instead; it can run after the user leaves Plan mode.")
@@ -1117,7 +1111,7 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
 async fn pass_hooks(ctx: &TurnCtx<'_>, mut checked: Checked, round_idx: usize, stop: &CancellationToken) -> Result<Checked, Box<ToolCallRecord>> {
     let Err(why) = hooks::before_tool(ctx, &mut checked.rec, stop).await else {
         // They can take a while: Plan mode or a permission may have changed.
-        checked.level = group_level(ctx, checked.def.group);
+        checked.level = group_level(ctx, &checked.def.group);
         if checked.level != PermissionLevel::Off {
             return Ok(checked);
         }
@@ -1134,7 +1128,7 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
     let Card { force_ask, private, preview } = about;
     let force_ask = force_ask || private.is_some();
     let Checked { mut rec, def, level } = checked;
-    let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group);
+    let (name, args, call_id, group) = (rec.name.clone(), rec.args.clone(), rec.call_id.clone(), def.group.clone());
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let cancelled = |mut rec: ToolCallRecord| async move {
         rec.status = ToolStatus::Cancelled;
@@ -1158,7 +1152,7 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
     }
 
     if level == PermissionLevel::Ask || force_ask {
-        let handle = ctx.ctrl.create_approval(ctx.session_id, group);
+        let handle = ctx.ctrl.create_approval(ctx.session_id, &group);
         if name == "run_command" {
             ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
         }
@@ -1227,7 +1221,7 @@ async fn authorize_delegate(
         Err(e) => return refused(checked.rec, e).await,
     };
     // Read again: building the diff can take a while.
-    checked.level = group_level(ctx, checked.def.group);
+    checked.level = group_level(ctx, &checked.def.group);
     if checked.level == PermissionLevel::Off {
         return refused(checked.rec, "Permission revoked.".into()).await;
     }
@@ -1294,7 +1288,7 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
         ctx.send("turn.tool_running", ev).await;
     }
     // Re-check after the approval wait: Plan mode or a revoked group wins.
-    let ran = !stop.is_cancelled() && group_level(ctx, def.group) != PermissionLevel::Off;
+    let ran = !stop.is_cancelled() && group_level(ctx, &def.group) != PermissionLevel::Off;
     let result = if !ran {
         json!({ "error": true, "output": "Permission revoked." })
     } else {

@@ -114,12 +114,27 @@ pub struct SessionMeta {
     /// provisional title.
     #[serde(default)]
     pub title_is_provisional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_allowed: Vec<McpAllowed>,
+    /// Ids of the MCP servers outside this PC the user said yes to here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_confirmed: Vec<String>,
     /// An incognito chat (05-agent §17). Set from where the folder is on
     /// every read, whatever the file says.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incognito: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// An MCP tool the user allowed in one chat (05 §19).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpAllowed {
+    /// The server's id.
+    pub server: String,
+    pub tool: String,
+    /// The definition it was allowed with: another one asks again.
+    pub hash: String,
 }
 
 /// Sidebar row (`GET /api/sessions`).
@@ -168,9 +183,10 @@ pub enum StopReason {
     ContextFull,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
+    #[default]
     Blocked,
     Declined,
     Cancelled,
@@ -180,11 +196,34 @@ pub enum ToolStatus {
     Timeout,
 }
 
+/// The MCP server and tool a call went to (05 §19).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpCall {
+    pub server_id: String,
+    /// The server's name as it was then.
+    pub server: String,
+    /// The tool's name on the server.
+    pub tool: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToolCallRecord {
     pub call_id: String,
+    /// The tool that ran, whatever way it was called.
     pub name: String,
     pub args: Value,
+    /// The tool the model called to reach `name` (`mcp_call`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called_as: Option<String>,
+    /// The arguments' text as the model wrote it, when it isn't `args`
+    /// written out: replayed as it was, so the prompt cache holds (05 §19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpCall>,
+    /// Images an MCP tool returned, as `files/…` paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     pub status: ToolStatus,
     pub output: String,
     #[serde(default)]

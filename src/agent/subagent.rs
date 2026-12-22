@@ -21,10 +21,10 @@ use crate::library::{
     get_meta, save_meta, session_root, utc_now_iso, workspace, AssistantMessage, LoopInfo, MessageRecord, Round,
     StopReason, ToolCallRecord, ToolStatus, UserMessage,
 };
-use crate::permissions::{effective_permission, ExecutionController, PermissionLevel};
+use crate::permissions::{ExecutionController, PermissionLevel};
 use crate::profile::config::{get_model_by_id, load_config, load_models, ModelProfile};
 use crate::profile::families::load_families;
-use crate::tools::{find_tool_def, get_active_schemas};
+use crate::tools::{find_tool_def, get_active_schemas, level_of};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -224,7 +224,7 @@ pub(super) fn plan(ctx: &TurnCtx<'_>, main: &ModelProfile, main_ep: &Endpoint, a
     let groups: HashSet<String> = requested
         .into_iter()
         // Never a question card: nobody is there to answer a sub-agent (05 §16).
-        .filter(|g| g != "agents" && g != "questions" && effective_permission(g, &meta.permissions, meta.plan_mode) != PermissionLevel::Off)
+        .filter(|g| g != "agents" && g != "questions" && level_of(ctx.paths, &meta, g, meta.plan_mode) != PermissionLevel::Off)
         .collect();
     let cfg = load_config(ctx.paths).unwrap_or_default();
     let families = load_families(ctx.paths);
@@ -612,7 +612,7 @@ async fn agent_rounds(
         .into_iter()
         .filter(|s| {
             let name = s.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-            find_tool_def(name).is_some_and(|d| plan.groups.contains(d.group))
+            find_tool_def(paths, name).is_some_and(|d| plan.groups.contains(&*d.group))
         })
         .collect();
 
@@ -654,7 +654,10 @@ async fn agent_rounds(
         let tools_allowed = r < max_rounds && !schemas.is_empty();
         let est = match used {
             Some((tokens, sent)) => tokens.saturating_add(estimate_tokens(&wire[sent..], cfg.limits.image_tokens_estimate)),
-            None => estimate_tokens(&wire, cfg.limits.image_tokens_estimate),
+            None => {
+                let tools = if tools_allowed { estimate_tokens(&schemas, 0) } else { 0 };
+                estimate_tokens(&wire, cfg.limits.image_tokens_estimate).saturating_add(tools)
+            }
         };
         let room = ctx_len.saturating_sub(est).saturating_sub(256);
         resolved.max_tokens = max_tokens_cap.map(|cap| cap.min(room.max(256)).max(1));
@@ -729,7 +732,7 @@ async fn agent_rounds(
                 break;
             }
             let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-            let allowed = find_tool_def(name).is_some_and(|d| plan.groups.contains(d.group));
+            let allowed = find_tool_def(paths, name).is_some_and(|d| plan.groups.contains(&*d.group));
             let mut rec = if !allowed {
                 let mut blocked = ToolCallRecord {
                     call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
@@ -737,15 +740,7 @@ async fn agent_rounds(
                     args: json!({}),
                     status: ToolStatus::Blocked,
                     output: format!("Blocked: '{name}' is not among this sub-agent's tools."),
-                    exit_code: None,
-                    checkpoint: None,
-                    artifacts_changed: false,
-                    agent_id: None,
-                    agent_rounds: None,
-                    allowed_by: None,
-                    hooks: Vec::new(),
-                    hook_text: String::new(),
-                    wire_extras: Default::default(),
+                    ..ToolCallRecord::default()
                 };
                 blocked.args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 finish_tool(&child, r, blocked).await

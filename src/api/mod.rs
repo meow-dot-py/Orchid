@@ -7,6 +7,7 @@ mod engine_routes;
 mod download_routes;
 mod file_routes;
 mod hook_routes;
+mod mcp_routes;
 pub(crate) mod fit_routes;
 mod profile_routes;
 mod provider_routes;
@@ -79,6 +80,8 @@ pub struct AppState {
     pub instance: Arc<Instance>,
     /// Opt-in downloads (04-inference §2.5).
     pub downloads: crate::downloads::Manager,
+    /// The MCP servers that run (05-agent §19).
+    pub mcp: crate::mcp::Manager,
 }
 
 /// This process's identity for the own-server check, and the way to bring
@@ -107,18 +110,20 @@ impl AppState {
     }
 
     pub fn with_credentials(paths: RuntimePaths, creds: CredentialStore) -> Self {
-        let paths_for_downloads = paths.clone();
+        let paths = Arc::new(paths);
+        let bus = EventBus::new();
         Self {
-            paths: Arc::new(paths),
             engine: LlamaEngine::new(),
             controller: ExecutionController::new(),
             session_locks: SessionLocks::default(),
-            bus: EventBus::new(),
+            mcp: crate::mcp::Manager::new(paths.clone(), creds.clone(), bus.clone()),
+            bus,
             requests: RequestLog::default(),
             creds,
             use_recycle_bin: true,
             instance: Arc::new(Instance::new()),
-            downloads: crate::downloads::Manager::load(&paths_for_downloads),
+            downloads: crate::downloads::Manager::load(&paths),
+            paths,
         }
     }
 
@@ -262,6 +267,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/skills", get(skill_routes::list_skills_ep))
         .route("/hooks", get(hook_routes::list_hooks_ep).put(hook_routes::put_hooks_ep))
+        .route("/mcp", get(mcp_routes::list_mcp_ep).put(mcp_routes::put_mcp_ep).delete(mcp_routes::delete_mcp_ep))
+        .route("/mcp/try", post(mcp_routes::try_mcp_ep))
+        .route("/mcp/try/:id", axum::routing::delete(mcp_routes::end_try_ep))
+        .route("/mcp/parse", post(mcp_routes::parse_mcp_ep))
+        .route("/mcp/:id/start", post(mcp_routes::start_mcp_ep))
+        .route("/mcp/:id/stop", post(mcp_routes::stop_mcp_ep))
+        .route("/mcp/:id/log", get(mcp_routes::log_mcp_ep))
         .route("/skills/:name", get(skill_routes::get_skill_ep).put(skill_routes::put_skill_ep).delete(skill_routes::delete_skill_ep))
         .route("/skills/:name/open-folder", post(skill_routes::open_skill_folder_ep))
         .route("/turns/:turn_id/cancel", post(cancel_ep))

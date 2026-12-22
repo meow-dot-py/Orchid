@@ -41,6 +41,10 @@ pub struct Saved {
     pub accepted: Offered,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// The user saw what it offers. Not so for one saved switched off that
+    /// couldn't be reached.
+    #[serde(default)]
+    pub tried: bool,
     /// What the server offered last, when that isn't what was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found: Option<Offered>,
@@ -166,6 +170,11 @@ fn load_saved(paths: &RuntimePaths, id: &str) -> Option<Saved> {
     serde_json::from_value(read_doc(&saved_path(paths, id)).ok()??).ok()
 }
 
+/// How a server answered last time.
+pub fn known_protocol(paths: &RuntimePaths, id: &str) -> Option<Protocol> {
+    load_saved(paths, id)?.protocol
+}
+
 /// Read on every use: the files are small, and a change counts at once.
 pub fn load(paths: &RuntimePaths) -> Loaded {
     let list = read_doc(&file_path(paths)).and_then(|doc| match doc {
@@ -273,6 +282,7 @@ pub struct Copy {
     pub accepted: Offered,
     pub protocol: Option<Protocol>,
     pub found: Option<Offered>,
+    pub tried: bool,
 }
 
 /// Save one server, in the file and in Orchid's copy: the user's OK for it.
@@ -302,14 +312,14 @@ pub fn save(paths: &RuntimePaths, was: Option<&Value>, mut now: Value, make: imp
         }
     }
     let entry = check(&now).map_err(SaveError::Rule)?;
-    let Copy { accepted, protocol, found } = make(&entry)?;
+    let Copy { accepted, protocol, found, tried } = make(&entry)?;
     let found = found.filter(|f| !alike(f, &accepted));
     // The copy first: with only that written, the server waits.
     let copy = saved_path(paths, &entry.id);
     if let Some(dir) = copy.parent() {
         fs::create_dir_all(dir).map_err(io_err)?;
     }
-    write_json_atomic(&copy, &Saved { entry: now.clone(), accepted, protocol, found }).map_err(io_err)?;
+    write_json_atomic(&copy, &Saved { entry: now.clone(), accepted, protocol, tried, found }).map_err(io_err)?;
     write_file(paths, was, Some(&now))?;
     Ok(Arc::new(entry))
 }
@@ -320,12 +330,22 @@ pub fn remove(paths: &RuntimePaths, was: &Value) -> Result<bool, SaveError> {
     let _one = saving();
     write_file(paths, Some(was), None)?;
     let Some(id) = was.get("id").and_then(Value::as_str).filter(|id| is_id(id)) else { return Ok(false) };
-    if load(paths).servers.iter().any(|w| w.raw["id"] == json!(id)) {
+    if listed(paths, id) {
         return Ok(true);
     }
     let _ = fs::remove_file(saved_path(paths, id));
-    let name = format!("{id}.json");
-    Ok(fs::read_dir(all_homes(paths)).into_iter().flatten().flatten().any(|d| d.path().join(&name).is_file()))
+    Ok(elsewhere(paths, id))
+}
+
+/// An entry of the file has this id.
+pub fn listed(paths: &RuntimePaths, id: &str) -> bool {
+    load(paths).servers.iter().any(|w| w.raw["id"] == json!(id))
+}
+
+/// Another Home on this PC has the same server, with the same secrets.
+pub fn elsewhere(paths: &RuntimePaths, id: &str) -> bool {
+    let (mine, name) = (home_dir(paths), format!("{id}.json"));
+    fs::read_dir(all_homes(paths)).into_iter().flatten().flatten().map(|d| d.path()).any(|d| d != mine && d.join(&name).is_file())
 }
 
 /// Note in Orchid's copy what a server offers now and how it speaks.

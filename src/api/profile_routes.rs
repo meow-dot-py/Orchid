@@ -136,6 +136,7 @@ fn change_config(state: &AppState, change: impl FnOnce(&mut Value) -> ApiResult<
     let current = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let saved_list = current.always_allowed_commands.clone();
+    let was_offline = current.offline;
     let mut merged = serde_json::to_value(current)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     change(&mut merged)?;
@@ -143,9 +144,14 @@ fn change_config(state: &AppState, change: impl FnOnce(&mut Value) -> ApiResult<
     check_new_allowed(state, &saved_list, &merged)?;
     let cfg = AppConfig::from_partial(merged)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("Invalid config: {e}")))?;
-    save_config(&state.paths, cfg)
-        .map(Json)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    let cfg = save_config(&state.paths, cfg).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if cfg.offline && !was_offline {
+        // Calls that run end, and cards that wait close (05 §19).
+        state.mcp.went_offline();
+        let closed: Vec<String> = crate::mcp::servers(&state.paths).iter().filter(|s| s.entry.blocked_offline()).map(|s| s.entry.group()).collect();
+        state.controller.revoke(|_, g| closed.iter().any(|c| c == g));
+    }
+    Ok(Json(cfg))
 }
 
 /// New always-allowed entries must pass 05 §5's rules; ones already saved

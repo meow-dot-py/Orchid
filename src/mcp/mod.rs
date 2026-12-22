@@ -1,11 +1,15 @@
 //! MCP servers (spec 05 §19, decision 0050): programs and services outside
 //! Orchid that offer tools. Orchid is a client for tools only.
 
+pub mod client;
 pub mod entry;
+pub mod manager;
+pub mod secrets;
 pub mod store;
 pub mod tools;
 
 pub use entry::{Entry, Mode};
+pub use manager::Manager;
 pub use store::{servers, Server};
 pub use tools::ServerTool;
 

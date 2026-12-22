@@ -1,0 +1,478 @@
+//! The servers that run (spec 05 §19, *Running the programs*): one process or
+//! connection per server, shared by all chats, started at the first call.
+
+use super::client::{connect, Conn, End, Fail, InUse, Launch, Log, Stopper};
+use super::entry::Entry;
+use super::secrets::{self, Secrets};
+use super::shipped;
+use super::store::{self, Offered, Protocol};
+use crate::events::EventBus;
+use crate::platform::credentials::CredentialStore;
+use crate::platform::paths::RuntimePaths;
+use crate::profile::config::load_config;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// How often unused servers are looked for.
+const SWEEP: Duration = Duration::from_secs(30);
+
+type Started = Result<Arc<Conn>, Fail>;
+
+#[derive(Clone)]
+pub struct Manager(Arc<Inner>);
+
+struct Inner {
+    paths: Arc<RuntimePaths>,
+    creds: CredentialStore,
+    bus: EventBus,
+    slots: Mutex<HashMap<String, Slot>>,
+    tried: Mutex<Option<Tried>>,
+    starts: AtomicU64,
+    closing: AtomicBool,
+    sweeping: AtomicBool,
+}
+
+#[derive(Default)]
+struct Slot {
+    state: State,
+    log: Log,
+    /// The one before may still be ending, and hold a port.
+    last: Option<Arc<Conn>>,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Starting {
+        no: u64,
+        launch: Value,
+        blocked_offline: bool,
+        stopper: Stopper,
+        done: watch::Receiver<Option<Started>>,
+    },
+    Running(Arc<Conn>, bool),
+    Failed(Fail),
+}
+
+/// A server that was started from the form and isn't saved yet.
+pub struct Tried {
+    pub id: String,
+    /// `Entry::launch` and the secrets it was tried with.
+    pub launch: Value,
+    pub given: BTreeMap<String, String>,
+    pub secrets: Arc<Secrets>,
+    pub conn: Arc<Conn>,
+    pub offered: Offered,
+    pub at: Instant,
+    log: Log,
+}
+
+pub enum TryError {
+    /// The saved one is answering a call.
+    Busy,
+    Failed { fail: Fail, log: Vec<String> },
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Manager {
+    pub fn new(paths: Arc<RuntimePaths>, creds: CredentialStore, bus: EventBus) -> Self {
+        Self(Arc::new(Inner {
+            paths,
+            creds,
+            bus,
+            slots: Mutex::default(),
+            tried: Mutex::default(),
+            starts: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
+            sweeping: AtomicBool::new(false),
+        }))
+    }
+
+    // ---- what Settings shows ------------------------------------------------------
+
+    /// `stopped`, `starting`, `running` or `failed`, with the reason.
+    pub fn state(&self, id: &str) -> (&'static str, Option<Fail>) {
+        match lock(&self.0.slots).get(id).map(|s| &s.state) {
+            None | Some(State::Idle) => ("stopped", None),
+            Some(State::Starting { .. }) => ("starting", None),
+            Some(State::Running(c, _)) if !c.is_open() => ("stopped", None),
+            Some(State::Running(..)) => ("running", None),
+            Some(State::Failed(f)) => ("failed", Some(f.clone())),
+        }
+    }
+
+    pub fn log(&self, id: &str) -> Vec<String> {
+        lock(&self.0.slots).get(id).map(|s| s.log.lines()).unwrap_or_default()
+    }
+
+    /// Tell every window.
+    pub fn publish(&self, id: &str) {
+        let (state, error) = self.state(id);
+        let mut data = json!({ "id": id, "state": state });
+        if let Some(f) = error {
+            data["error"] = json!(f.reason);
+        }
+        self.0.bus.publish("mcp.updated", None, None, data);
+    }
+
+    // ---- starting -------------------------------------------------------------------
+
+    fn limits(&self) -> crate::profile::config::Limits {
+        load_config(&self.0.paths).unwrap_or_default().limits
+    }
+
+    fn offline(&self) -> bool {
+        load_config(&self.0.paths).is_ok_and(|c| c.offline)
+    }
+
+    pub fn is_running(&self, entry: &Entry) -> bool {
+        matches!(lock(&self.0.slots).get(&entry.id).map(|s| &s.state), Some(State::Running(c, _)) if c.is_open() && c.launch == entry.launch())
+    }
+
+    /// The connection to a server, started if it has to be. Whoever waits
+    /// can stop waiting: the start goes on for the others.
+    pub async fn get(&self, entry: &Entry) -> Started {
+        let mut done = match self.start(entry) {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(done)) => done,
+            Err(f) => return Err(f),
+        };
+        let r = done.wait_for(Option::is_some).await.ok().and_then(|r| r.clone());
+        r.unwrap_or_else(|| Err(End::Stopped.fail()))
+    }
+
+    /// The connection there is, or the start to wait for.
+    #[allow(clippy::type_complexity)]
+    fn start(&self, entry: &Entry) -> Result<Result<Arc<Conn>, watch::Receiver<Option<Started>>>, Fail> {
+        if self.0.closing.load(Ordering::SeqCst) {
+            return Err(Fail::new("start_failed", "Orchid is closing."));
+        }
+        if entry.blocked_offline() && self.offline() {
+            return Err(Fail::new("offline", "Offline is on, and this server is outside this PC or set to stop with it."));
+        }
+        let launch = entry.launch();
+        let mut slots = lock(&self.0.slots);
+        let slot = slots.entry(entry.id.clone()).or_default();
+        match &slot.state {
+            State::Running(c, _) if c.is_open() && c.launch == launch => return Ok(Ok(c.clone())),
+            State::Starting { launch: l, done, .. } if *l == launch => return Ok(Err(done.clone())),
+            _ => slot.end(End::Stopped),
+        }
+        let secrets = Secrets::of(entry, &entry.id, &self.0.creds, &BTreeMap::new()).map_err(|m| missing(&m));
+        let secrets = match secrets {
+            Ok(s) => Arc::new(s),
+            Err(f) => {
+                slot.state = State::Failed(f.clone());
+                drop(slots);
+                self.publish(&entry.id);
+                return Err(f);
+            }
+        };
+        let no = self.0.starts.fetch_add(1, Ordering::SeqCst);
+        let (tx, done) = watch::channel(None);
+        let stopper = Stopper::default();
+        slot.state = State::Starting { no, launch: launch.clone(), blocked_offline: entry.blocked_offline(), stopper: stopper.clone(), done: done.clone() };
+        let (last, log) = (slot.last.take(), slot.log.clone());
+        drop(slots);
+        self.publish(&entry.id);
+        self.sweep_from_now_on();
+        let how = self.launch(entry, secrets, log.clone());
+        let known = store::known_protocol(&self.0.paths, &entry.id);
+        let (me, id, blocked) = (self.clone(), entry.id.clone(), entry.blocked_offline());
+        tokio::spawn(async move {
+            if let Some(l) = last {
+                l.ended().await;
+            }
+            let r = tokio::select! {
+                why = stopper.stopped() => Err(why.fail()),
+                r = connect(&how, launch, known, stopper.clone()) => r.map(Arc::new),
+            };
+            let mine = {
+                let mut slots = lock(&me.0.slots);
+                let slot = slots.entry(id.clone()).or_default();
+                let mine = matches!(&slot.state, State::Starting { no: n, .. } if *n == no);
+                if mine {
+                    slot.state = match &r {
+                        Ok(c) => State::Running(c.clone(), blocked),
+                        Err(_) if stopper.why().is_some() => State::Idle,
+                        Err(f) => State::Failed(f.clone()),
+                    };
+                }
+                mine
+            };
+            match &r {
+                Ok(c) if mine => {
+                    log.say("connected.");
+                    store::note(&me.0.paths, &id, None, Some(c.protocol));
+                }
+                // Stopped at the very last moment.
+                Ok(c) => c.stopper.stop(End::Stopped),
+                Err(f) => log.say(&f.reason),
+            }
+            let conn = r.as_ref().ok().cloned();
+            let _ = tx.send(Some(r));
+            me.publish(&id);
+            if let Some(c) = conn {
+                me.until_it_ends(&id, &c, &log).await;
+            }
+        });
+        Ok(Err(done))
+    }
+
+    async fn until_it_ends(&self, id: &str, conn: &Arc<Conn>, log: &Log) {
+        conn.ended().await;
+        if conn.stopper.why().is_none() {
+            log.say("the server ended by itself.");
+        }
+        let was_there = {
+            let mut slots = lock(&self.0.slots);
+            match slots.get_mut(id) {
+                Some(slot) if matches!(&slot.state, State::Running(c, _) if Arc::ptr_eq(c, conn)) => {
+                    slot.state = State::Idle;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if was_there {
+            self.publish(id);
+        }
+    }
+
+    fn launch(&self, entry: &Entry, secrets: Arc<Secrets>, log: Log) -> Launch {
+        let limits = self.limits();
+        Launch {
+            place: secrets.filled(&entry.place),
+            secrets,
+            limit: Duration::from_secs(limits.mcp_start_timeout_s),
+            connect_timeout: Duration::from_secs(limits.provider_connect_timeout_s.max(1)),
+            log,
+        }
+    }
+
+    /// The connection, with its tools compared with the accepted ones: at
+    /// each start, and at the first call of each turn. The flag says that
+    /// something new differs.
+    pub async fn ready(&self, entry: &Entry, turn_id: &str) -> Result<(Arc<Conn>, InUse, bool), Fail> {
+        let conn = self.get(entry).await?;
+        let using = conn.in_use();
+        let mut news = false;
+        if conn.first_in(turn_id) {
+            let offered = match conn.offered(Duration::from_secs(self.limits().mcp_start_timeout_s)).await {
+                Ok(o) => o,
+                Err(f) => {
+                    conn.not_listed(turn_id);
+                    return Err(f);
+                }
+            };
+            news = store::note(&self.0.paths, &entry.id, Some(&offered), None);
+            if news {
+                self.publish(&entry.id);
+            }
+        }
+        Ok((conn, using, news))
+    }
+
+    // ---- ending ---------------------------------------------------------------------
+
+    pub fn stop(&self, id: &str) {
+        if let Some(slot) = lock(&self.0.slots).get_mut(id) {
+            slot.end(End::Stopped);
+        }
+        self.publish(id);
+    }
+
+    /// Offline was switched on: end what it blocks.
+    pub fn went_offline(&self) {
+        let mut ended = Vec::new();
+        for (id, slot) in lock(&self.0.slots).iter_mut() {
+            if matches!(&slot.state, State::Starting { blocked_offline: true, .. } | State::Running(_, true)) {
+                slot.end(End::Offline);
+                ended.push(id.clone());
+            }
+        }
+        ended.iter().for_each(|id| self.publish(id));
+    }
+
+    /// Orchid is closing: all of them at once, killed after the grace.
+    pub async fn stop_all(&self) {
+        self.0.closing.store(true, Ordering::SeqCst);
+        let mut conns: Vec<Arc<Conn>> = Vec::new();
+        for slot in lock(&self.0.slots).values_mut() {
+            slot.end(End::Stopped);
+            conns.extend(slot.last.clone());
+        }
+        if let Some(t) = lock(&self.0.tried).take() {
+            t.conn.stopper.stop(End::Stopped);
+            conns.push(t.conn);
+        }
+        futures_util::future::join_all(conns.iter().map(|c| c.ended())).await;
+    }
+
+    /// Stop what nobody used for a while, and a try that was forgotten.
+    pub fn sweep(&self, idle: Option<Duration>) {
+        let mut ended = Vec::new();
+        for (id, slot) in lock(&self.0.slots).iter_mut() {
+            if idle.is_some_and(|idle| matches!(&slot.state, State::Running(c, _) if c.unused_for(idle))) {
+                slot.log.say("stopped, because nothing used it for a while.");
+                slot.end(End::Idle);
+                ended.push(id.clone());
+            }
+        }
+        ended.iter().for_each(|id| self.publish(id));
+        let old = lock(&self.0.tried).take_if(|t| t.at.elapsed() >= Duration::from_secs(shipped().try_minutes * 60));
+        if let Some(t) = old {
+            t.conn.stopper.stop(End::Stopped);
+        }
+    }
+
+    fn sweep_from_now_on(&self) {
+        if self.0.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me: Weak<Inner> = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP).await;
+                let Some(inner) = me.upgrade() else { return };
+                let me = Manager(inner);
+                let minutes = me.limits().mcp_idle_stop_min;
+                me.sweep((minutes > 0).then(|| Duration::from_secs(minutes * 60)));
+            }
+        });
+    }
+
+    // ---- trying one that isn't saved --------------------------------------------------
+
+    /// Start `entry` as the form has it. `id`: the saved server it changes,
+    /// which is stopped first, since two copies can fight over a port.
+    pub async fn try_one(&self, entry: &Entry, id: &str, given: BTreeMap<String, String>) -> Result<(String, Offered, Protocol), TryError> {
+        let log = Log::default();
+        let failed = |fail: Fail| TryError::Failed { fail, log: log.lines() };
+        if entry.blocked_offline() && self.offline() {
+            return Err(failed(Fail::new("offline", "Offline is on. Switch it off to reach this server.")));
+        }
+        let running = {
+            let slots = lock(&self.0.slots);
+            match slots.get(id).map(|s| &s.state) {
+                Some(State::Running(c, _)) if c.busy() => return Err(TryError::Busy),
+                Some(State::Running(c, _)) => Some(c.clone()),
+                _ => None,
+            }
+        };
+        self.end_try(None).await;
+        if !id.is_empty() {
+            self.stop(id);
+        }
+        if let Some(c) = running {
+            c.ended().await;
+        }
+        let secrets = Arc::new(Secrets::of(entry, id, &self.0.creds, &given).map_err(|m| failed(missing(&m)))?);
+        let launch = entry.launch();
+        let how = self.launch(entry, secrets.clone(), log.clone());
+        let stopper = Stopper::default();
+        let conn = Arc::new(connect(&how, launch.clone(), None, stopper.clone()).await.map_err(failed)?);
+        // The page can go away while this waits.
+        let guard = StopOnDrop(Some(stopper));
+        let offered = conn.offered(how.limit).await.map_err(failed)?;
+        guard.keep();
+        let (try_id, protocol) = (uuid::Uuid::new_v4().simple().to_string(), conn.protocol);
+        let t = Tried { id: try_id.clone(), launch, given, secrets, conn, offered: offered.clone(), at: Instant::now(), log };
+        if let Some(old) = lock(&self.0.tried).replace(t) {
+            old.conn.stopper.stop(End::Stopped);
+        }
+        self.sweep_from_now_on();
+        Ok((try_id, offered, protocol))
+    }
+
+    /// `None`: whichever there is.
+    pub async fn end_try(&self, try_id: Option<&str>) {
+        let t = lock(&self.0.tried).take_if(|t| try_id.is_none_or(|id| id == t.id));
+        if let Some(t) = t {
+            t.conn.stopper.stop(End::Stopped);
+            t.conn.ended().await;
+        }
+    }
+
+    /// Take the try `try_id` if it is of exactly this entry.
+    pub fn take_try(&self, try_id: &str, entry: &Entry, given: &BTreeMap<String, String>) -> Option<Tried> {
+        lock(&self.0.tried).take_if(|t| t.id == try_id && t.launch == entry.launch() && given.iter().all(|(k, v)| t.given.get(k) == Some(v)))
+    }
+
+    /// A save that failed: the form can try to save it again.
+    pub fn give_back(&self, t: Tried) {
+        lock(&self.0.tried).get_or_insert(t);
+    }
+
+    /// The tried one was saved as `entry`: it goes on as the server.
+    pub fn adopt(&self, entry: &Entry, t: Tried) {
+        let blocked = entry.blocked_offline();
+        let conn = t.conn;
+        {
+            let mut slots = lock(&self.0.slots);
+            let slot = slots.entry(entry.id.clone()).or_default();
+            slot.end(End::Stopped);
+            slot.log = t.log.clone();
+            slot.state = State::Running(conn.clone(), blocked);
+            if !entry.enabled || !conn.is_open() || (blocked && self.offline()) {
+                slot.end(End::Stopped);
+            }
+        }
+        self.publish(&entry.id);
+        let (me, id) = (self.clone(), entry.id.clone());
+        tokio::spawn(async move { me.until_it_ends(&id, &conn, &t.log).await });
+    }
+
+    /// Forget a server that was removed.
+    pub fn forget(&self, id: &str) {
+        self.stop(id);
+        lock(&self.0.slots).remove(id);
+    }
+
+    /// Which of its secrets have a value.
+    pub fn secrets_of(&self, entry: &Entry) -> Vec<Value> {
+        entry.secrets().iter().map(|n| json!({ "name": n, "set": secrets::is_set(&self.0.creds, &entry.id, n) })).collect()
+    }
+}
+
+impl Slot {
+    fn end(&mut self, why: End) {
+        match std::mem::take(&mut self.state) {
+            State::Starting { stopper, .. } => stopper.stop(why),
+            State::Running(c, _) => {
+                c.stopper.stop(why);
+                self.last = Some(c);
+            }
+            State::Idle | State::Failed(_) => {}
+        }
+    }
+}
+
+struct StopOnDrop(Option<Stopper>);
+
+impl StopOnDrop {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            s.stop(End::Stopped);
+        }
+    }
+}
+
+fn missing(names: &[String]) -> Fail {
+    let list = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    Fail::new("start_failed", format!("Its secret {list} has no value on this PC. Give it in Settings → MCP servers."))
+}

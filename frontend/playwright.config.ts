@@ -5,7 +5,7 @@ import { defineConfig } from '@playwright/test';
 // mock model). Locally they drive the installed Microsoft Edge, so no browser
 // download is needed. CI picks others with ORCHID_E2E_BROWSERS
 // (e.g. "chromium" or "webkit" on Linux). Run with `npm run test:e2e`.
-const PORT = 5199;
+const PORT = Number(process.env.ORCHID_E2E_PORT || 5199); // Its own port for a second run at the same time.
 const BROWSERS = (process.env.ORCHID_E2E_BROWSERS || 'msedge').split(',').map((b) => b.trim()).filter(Boolean);
 
 export default defineConfig({

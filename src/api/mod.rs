@@ -6,6 +6,7 @@ mod checkpoint_routes;
 mod engine_routes;
 mod download_routes;
 mod file_routes;
+mod guard;
 mod hook_routes;
 mod mcp_routes;
 pub(crate) mod fit_routes;
@@ -50,14 +51,13 @@ use crate::permissions::ExecutionController;
 use crate::platform::credentials::CredentialStore;
 use crate::platform::paths::RuntimePaths;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 
 /// Bumped on breaking wire changes (spec 06 §4).
 pub const API_VERSION: u32 = 2;
@@ -174,7 +174,7 @@ pub(crate) struct TextBodyReq {
 /// No browser keeps an API answer on disk: a deleted chat would still be in
 /// its cache (spec 03 §3.3).
 async fn never_cached(req: axum::extract::Request, next: middleware::Next) -> axum::response::Response {
-    let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
+    let api = guard::is_api(req.uri().path());
     let mut resp = next.run(req).await;
     if api {
         resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -282,26 +282,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), verify_auth));
 
-    let cors = CorsLayer::new()
-        .allow_origin([
-            "http://127.0.0.1:5173".parse::<HeaderValue>().unwrap(),
-            "http://localhost:5173".parse::<HeaderValue>().unwrap(),
-        ])
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
-        .allow_credentials(true);
-
     Router::new()
         .nest("/api", api_router)
         .fallback(serve_spa)
+        .layer(middleware::from_fn(guard::guard))
         .layer(middleware::from_fn(never_cached))
-        .layer(cors)
         .with_state(state)
 }

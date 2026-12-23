@@ -86,9 +86,14 @@ pub(crate) async fn get_file_ep(
         "text/plain; charset=utf-8".to_string()
     };
 
+    // Opened by its address, a saved file isn't Orchid's page: no scripts, no
+    // origin. A picture has none of its own, and in its tab the browser's
+    // "Save image as" asks for it once more.
+    let picture = mime.starts_with("image/") && !mime.starts_with("image/svg");
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_SECURITY_POLICY, if picture { "frame-ancestors 'none'" } else { "sandbox; frame-ancestors 'none'" })
         .body(Body::from(data))
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }

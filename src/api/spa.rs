@@ -12,7 +12,7 @@ pub(crate) struct SpaAssets;
 
 pub(crate) async fn serve_spa(uri: axum::http::Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
-    if raw_path == "api" || raw_path.starts_with("api/") {
+    if super::guard::is_api(uri.path()) {
         return api_err(StatusCode::NOT_FOUND, "Not Found").into_response();
     }
 

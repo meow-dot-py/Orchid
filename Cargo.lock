@@ -2626,7 +2626,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
- "tower-http",
  "url",
  "uuid",
  "windows 0.58.0",

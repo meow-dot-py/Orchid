@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Cloud, Cpu, Minus, PanelLeft, PanelRight, Power, Square, WifiOff, X } from 'lucide-react';
+import { Cloud, Cpu, Minus, PanelLeft, PanelRight, Power, Square, SquareTerminal, WifiOff, X } from 'lucide-react';
+import { useAllRunning } from '../../state/running';
 import type { EngineStatus } from '../../api/types';
 import { OrchidIcon } from '../../ui/OrchidIcon';
 
@@ -13,6 +14,9 @@ interface TopBarProps {
   offline: boolean;
   onToggleSidebar: () => void;
   onToggleDrawer: () => void;
+  /** Null while the chat doesn't exist yet. */
+  onToggleTerminal: (() => void) | null;
+  terminalOpen: boolean;
   onToggleEngine: () => void;
 }
 
@@ -24,8 +28,11 @@ export function TopBar({
   offline,
   onToggleSidebar,
   onToggleDrawer,
+  onToggleTerminal,
+  terminalOpen,
   onToggleEngine,
 }: TopBarProps) {
+  const running = useAllRunning();
   const [hasPywebview, setHasPywebview] = useState(() => Boolean(window.pywebview?.api));
 
   useEffect(() => {
@@ -106,7 +113,9 @@ export function TopBar({
         {offline && (
           <div
             className="flex items-center gap-1 px-2 h-7 rounded-md border border-orchid-crimson/40 bg-orchid-crimson/10 font-mono text-[11px] text-orchid-crimson"
-            title="Offline: cloud models, web tools and remote access are off (Settings → General)"
+            title={`Offline: cloud models, web tools and remote access are off (Settings → General)${
+              running ? `. ${running === 1 ? 'A command that runs' : `${running} commands that run`} in the background can still use the network` : ''
+            }`}
           >
             <WifiOff className="w-3 h-3" />
             <span>Offline</span>
@@ -158,6 +167,19 @@ export function TopBar({
             <Power className="w-3.5 h-3.5" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => onToggleTerminal?.()}
+          aria-disabled={!onToggleTerminal}
+          aria-pressed={terminalOpen}
+          title={onToggleTerminal ? 'Terminal (Ctrl+`)' : 'Terminal: a new chat has one after its first message'}
+          className={`p-1.5 rounded-md transition ${
+            !onToggleTerminal ? 'text-obsidian-muted opacity-35 cursor-not-allowed' : terminalOpen ? 'text-obsidian-text bg-obsidian-elevated' : 'text-obsidian-muted hover:text-obsidian-text hover:bg-obsidian-elevated'
+          }`}
+        >
+          <SquareTerminal className="w-4 h-4" />
+        </button>
 
         <button
           type="button"

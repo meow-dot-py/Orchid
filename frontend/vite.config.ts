@@ -16,12 +16,15 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        ws: true,
         // Orchid answers its own page only (06 §1). In development that is
         // the page served here, and no other one.
         configure: (proxy) => {
-          proxy.on('proxyReq', (out, req) => {
+          const asOurs = (out: { setHeader: (k: string, v: string) => void }, req: { headers: { origin?: string } }) => {
             if (req.headers.origin === 'http://127.0.0.1:5173') out.setHeader('origin', 'http://127.0.0.1:8000');
-          });
+          };
+          proxy.on('proxyReq', asOurs);
+          proxy.on('proxyReqWs', asOurs);
         },
       },
     },

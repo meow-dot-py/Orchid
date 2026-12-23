@@ -5,6 +5,7 @@ import type { ApproveExtra, ChatMessage, EngineDiagnosis, MentionItem, SessionDe
 import type { BusEvent, TurnAction, TurnMode } from '../api/wire';
 import { applyTurnEvent, emptyDraft } from './streamEvents';
 import { confirmDialog } from '../ui/dialog';
+import { mayWriteAgain } from './running';
 
 type Setter<T> = Dispatch<SetStateAction<T>>;
 
@@ -345,7 +346,7 @@ export function useChatTurn({
     if (
       !(await confirmDialog({
         title: 'Rewind to here?',
-        body: 'Later messages are removed, and files changed after this point go back to how they were.',
+        body: ['Later messages are removed, and files changed after this point go back to how they were.', mayWriteAgain(activeSession.id)].filter(Boolean).join('\n\n'),
         confirmLabel: 'Rewind',
         danger: true,
       }))

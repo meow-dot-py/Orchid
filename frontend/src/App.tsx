@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { withMeta } from './api/adapter';
 import { api, subscribeEvents } from './api/client';
 import { isDesktopWindow } from './ui/desktop';
@@ -6,6 +6,7 @@ import type { BusEvent, SessionMetaWire } from './api/wire';
 import type {
   SkillInfo,
   AppConfig,
+  BackgroundProcess,
   CommandData,
   EngineStatus,
   FamilyEffort,
@@ -21,6 +22,7 @@ import type {
   ProviderPreset,
   TaskList,
   EditionInfo,
+  TerminalInfo,
 } from './api/types';
 import { ChatStream } from './features/chat/ChatStream';
 import { EngineDiagnosisCard } from './features/chat/EngineDiagnosisCard';
@@ -40,7 +42,14 @@ import { applyApproval, applyQuestionAnswer } from './state/streamEvents';
 import { useChatTurn } from './state/useChatTurn';
 import { useDraftSettings } from './state/useDraftSettings';
 import { useToast } from './state/useToast';
-import { DialogHost } from './ui/dialog';
+import { confirmDialog, DialogHost } from './ui/dialog';
+import { forgetRunning, onProcess, onShowPanel, onTerminalEnded, refreshRunning, whatRuns } from './state/running';
+import { isPanelKey } from './features/terminal/keys';
+
+const TerminalPanel = lazy(() => import('./features/terminal/TerminalPanel'));
+const TERMINAL_OPEN_KEY = 'orchid.terminal.open';
+/** A command that ended by itself after less isn't worth a notification. */
+const LONG_RUN_MS = 60_000;
 
 /** Placeholder until /api/bootstrap delivers data/flavor.json. */
 const UNSET_FLAVOR: FlavorData = { greetings: {}, thinking_words: [], thinking_rotation_ms: 1000 };
@@ -196,6 +205,37 @@ export default function App() {
     localStorage.setItem('orchid.zoom', String(zoom));
   }, [zoom]);
   const [drawerMax, setDrawerMax] = useState(false);
+  // The panel under the chat (05-agent §21), open or not as it was left.
+  const [terminalOpen, setTerminalOpen] = useState(() => localStorage.getItem(TERMINAL_OPEN_KEY) === 'true');
+  useEffect(() => localStorage.setItem(TERMINAL_OPEN_KEY, String(terminalOpen)), [terminalOpen]);
+  /** What the user asked the panel for, in which chat: a tab, or a terminal. */
+  const [terminalAsk, setTerminalAsk] = useState<{ chat?: string; tab?: string } | null>(null);
+  const toggleTerminal = useCallback(() => {
+    if (!visibleSession.current) {
+      showToast('A new chat has a terminal after its first message');
+      return;
+    }
+    setTerminalOpen((open) => !open);
+    setTerminalAsk({ chat: visibleSession.current });
+    // Back to the message box when it closes; an open terminal takes the keys itself.
+    setTimeout(() => {
+      if (document.activeElement === document.body) (document.querySelector('main textarea') as HTMLTextAreaElement | null)?.focus();
+    }, 0);
+  }, [showToast]);
+  useEffect(
+    () =>
+      onShowPanel((ask) => {
+        setTerminalOpen(true);
+        setTerminalAsk({ ...ask, chat: visibleSession.current });
+      }),
+    []
+  );
+  const activeId = activeSession?.id;
+  useEffect(() => {
+    // Another chat, and coming back later, asks for nothing.
+    setTerminalAsk(null);
+    if (activeId) void refreshRunning(activeId);
+  }, [activeId]);
 
   useEffect(() => {
     api
@@ -206,6 +246,7 @@ export default function App() {
         setFamilyEfforts(data.family_efforts || []);
         setProviders(data.providers || []);
         setProviderPresets(data.provider_presets || []);
+        data.processes?.forEach((p) => onProcess(p.session_id, p.process));
         setEdition(data.edition);
         setApiVersion(data.api_version);
         setPresets(data.presets);
@@ -303,8 +344,11 @@ export default function App() {
           setEngine((prev) => ({ ...prev, ...(ev.data as Partial<EngineStatus>) }));
           onEngineStatus(ev.data);
           break;
-        case 'session.created':
         case 'session.deleted':
+          if (ev.session_id) forgetRunning(ev.session_id);
+          refreshSessions();
+          break;
+        case 'session.created':
           refreshSessions();
           break;
         case 'session.updated': {
@@ -315,6 +359,29 @@ export default function App() {
           }
           break;
         }
+        case 'process.started':
+          if (ev.session_id) onProcess(ev.session_id, ev.data.process as BackgroundProcess);
+          break;
+        case 'process.ended': {
+          if (!ev.session_id) break;
+          const p = ev.data.process as BackgroundProcess;
+          const before = onProcess(ev.session_id, p);
+          // Files it wrote between answers show in Files, not in Changes.
+          if (ev.session_id === visible) {
+            api.listFiles(ev.session_id).then((r) => setSessionFiles(r.files)).catch(() => {});
+            setPanelTick((t) => t + 1);
+          }
+          const ran = Date.parse(p.ended_at ?? '') - Date.parse(p.started_at);
+          // Once: what it left behind may end later, with an event of its own.
+          // Not the command: Windows keeps notifications, also an incognito chat's.
+          if (p.state !== 'stopped' && before?.state !== 'left' && ran > LONG_RUN_MS) {
+            notifyIfAway('A background command ended', `It ran for ${Math.round(ran / 60_000)} min${p.exit_code ? ` and ended with code ${p.exit_code}` : ''}.`);
+          }
+          break;
+        }
+        case 'terminal.ended':
+          if (ev.session_id) onTerminalEnded(ev.session_id, ev.data.terminal as TerminalInfo);
+          break;
         case 'mcp.updated':
           mcpUpdated();
           break;
@@ -366,6 +433,7 @@ export default function App() {
         case 'sync.reset':
           refreshSessions();
           if (visible) {
+            void refreshRunning(visible);
             api.getSession(visible).then((res) => setActiveSession(res.session)).catch(() => {});
           }
           break;
@@ -386,6 +454,9 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSettingsOpen(false);
+      } else if (isPanelKey(e)) {
+        e.preventDefault();
+        if (!e.repeat) toggleTerminal();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -421,7 +492,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [enterEmptyState]);
+  }, [enterEmptyState, toggleTerminal]);
 
   // In Orchid's own window, the browser shows through in two places: its
   // right-click menu (Back, Refresh, Print) and its keys (F5, Ctrl+R, Ctrl+P,
@@ -542,6 +613,8 @@ export default function App() {
       } catch (e) {
         showToast(String(e));
       }
+    } else if (cmd === '/terminal') {
+      toggleTerminal();
     } else if (cmd === '/unload') {
       const st = await api.engineUnload();
       setEngine(st);
@@ -567,13 +640,14 @@ export default function App() {
     { id: 'a-incognito', group: 'Actions', label: 'New incognito chat', hint: 'Ctrl+Shift+N', run: () => enterEmptyState(true) },
     { id: 'a-side', group: 'Actions', label: 'Toggle sidebar', hint: 'Ctrl+B', run: () => setSidebarOpen((v) => !v) },
     { id: 'a-panel', group: 'Actions', label: 'Toggle right panel', hint: 'Ctrl+\\', run: () => setDrawerOpen((v) => !v) },
+    { id: 'a-terminal', group: 'Actions', label: 'Open or close the terminal', hint: 'Ctrl+`', run: toggleTerminal },
     { id: 'a-find', group: 'Actions', label: 'Find in this chat', hint: 'Ctrl+Shift+F', run: () => setFindOpen(true) },
     { id: 'a-plan', group: 'Actions', label: 'Toggle Plan mode', hint: 'Shift+Tab', run: () => handleSlashCommand('/plan') },
     { id: 'a-compact', group: 'Actions', label: 'Compact this chat', run: () => handleSlashCommand('/compact') },
     ...(activeSession && !activeSession.incognito
       ? [{ id: 'a-export', group: 'Actions', label: 'Export this chat as Markdown', run: () => api.exportSession(activeSession.id).then((r) => showToast(`Exported to ${r.path}`)) }]
       : []),
-    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'hooks', 'mcp', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
+    ...(['general', 'models', 'providers', 'profile', 'engine', 'permissions', 'hooks', 'mcp', 'terminal', 'shortcuts', 'about'] as SettingsTab[]).map((t) => ({
       id: `s-${t}`,
       group: 'Settings',
       label: `Settings: ${t === 'mcp' ? 'MCP servers' : `${t[0].toUpperCase()}${t.slice(1)}`}`,
@@ -596,6 +670,8 @@ export default function App() {
         offline={Boolean(config?.offline)}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
+        onToggleTerminal={activeSession ? toggleTerminal : null}
+        terminalOpen={terminalOpen && Boolean(activeSession)}
         onToggleEngine={handleToggleEngine}
       />
 
@@ -622,6 +698,9 @@ export default function App() {
           onNewChat={() => enterEmptyState()}
           onToggleIncognito={() => enterEmptyState(!(isEmptyState && incognitoDraft))}
           onKeepSession={async (id) => {
+            // Keeping copies the chat's folder, which ends them (05 §20.4).
+            const running = whatRuns(await refreshRunning(id));
+            if (running && !(await confirmDialog({ title: 'Keep this chat?', body: `Keeping it ends what runs in it: ${running}.`, confirmLabel: 'Keep' }))) return;
             try {
               const meta = await api.keepSession(id);
               setActiveSession((prev) => (prev && prev.id === id ? withMeta(prev, meta) : prev));
@@ -677,8 +756,9 @@ export default function App() {
           }}
         />
 
+        <div className="flex-1 min-w-0 flex flex-col">
         <main
-          className={`flex-1 flex flex-col min-w-0 bg-obsidian-bg relative overflow-x-clip ${
+          className={`flex-1 min-h-0 flex flex-col min-w-0 bg-obsidian-bg relative overflow-x-clip ${
             isEmptyState ? 'justify-center' : ''
           }`}
         >
@@ -905,6 +985,29 @@ export default function App() {
             }}
           />
         </main>
+        {terminalOpen && activeSession && config && (
+          <Suspense fallback={null}>
+            <TerminalPanel
+              key={activeSession.id}
+              sessionId={activeSession.id}
+              goesTo={cloudLabel && !cloudOnThisPc ? cloudLabel : null}
+              zoom={zoom}
+              limits={{
+                terminalKb: config.limits?.terminal_scrollback_kb ?? 0,
+                processKb: config.limits?.background_output_kb ?? 0,
+                messageChars: config.limits?.inline_mention_max_chars ?? 0,
+              }}
+              ask={terminalAsk?.chat === activeSession.id ? terminalAsk : null}
+              onClose={() => setTerminalOpen(false)}
+              onOpenSettings={() => {
+                setSettingsTab('terminal');
+                setSettingsOpen(true);
+              }}
+              onToast={showToast}
+            />
+          </Suspense>
+        )}
+        </div>
 
         <ArtifactsDrawer
           open={drawerOpen}

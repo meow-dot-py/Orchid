@@ -12,9 +12,10 @@ import { ModelsSection } from './ModelsSection';
 import { AboutSection, EngineSection, PermissionsSection, ProfileSection, SHORTCUTS, ShortcutsSection } from './OtherSections';
 import { ProvidersPanel } from './ProvidersPanel';
 import { DownloadsSection } from './DownloadsSection';
+import { TerminalSection } from './TerminalSection';
 import { useDownloads } from '../../state/downloads';
 
-export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'skills' | 'engine' | 'agent' | 'permissions' | 'hooks' | 'mcp' | 'downloads' | 'shortcuts' | 'about';
+export type SettingsTab = 'general' | 'models' | 'providers' | 'profile' | 'skills' | 'engine' | 'agent' | 'permissions' | 'hooks' | 'mcp' | 'terminal' | 'downloads' | 'shortcuts' | 'about';
 
 /** Section names plus words people search for (checklist G5). */
 const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
@@ -24,10 +25,11 @@ const SECTIONS: Array<{ id: SettingsTab; label: string; keywords: string }> = [
   { id: 'profile', label: 'Profile', keywords: 'instructions about me system prompt presets commands' },
   { id: 'skills', label: 'Skills', keywords: 'skills skill.md agent skills load_skill claude antigravity folder instructions' },
   { id: 'engine', label: 'Engine', keywords: 'llama-server vram gpu memory spill log last requests latency' },
-  { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout sub-agents output cleanup leaks no limit think history' },
+  { id: 'agent', label: 'Agent', keywords: 'limits rounds tool rounds loop guard repeat nudges timeout background server watcher sub-agents output cleanup leaks no limit think history' },
   { id: 'permissions', label: 'Permissions', keywords: 'tools ask auto off python shell powershell files web agents delegate' },
   { id: 'hooks', label: 'Hooks', keywords: 'hooks rules before after tool block command format test check automatic guard' },
   { id: 'mcp', label: 'MCP servers', keywords: 'mcp model context protocol servers tools github blender connect npx uvx secrets json paste' },
+  { id: 'terminal', label: 'Terminal', keywords: 'terminal shell console powershell bash cmd wsl git bash scrollback' },
   { id: 'downloads', label: 'Downloads', keywords: 'download hugging face engine llama.cpp build progress resume' },
   { id: 'shortcuts', label: 'Shortcuts', keywords: `keyboard keys ${SHORTCUTS.map(([k, w]) => `${k} ${w}`).join(' ')}` },
   { id: 'about', label: 'About', keywords: 'version edition home runtime keiki' },
@@ -169,6 +171,7 @@ export function SettingsModal(props: SettingsModalProps) {
             {tab === 'permissions' && <PermissionsSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'hooks' && <HooksSection config={config} linkedFolder={props.linkedFolder} onToast={onToast} />}
             {tab === 'mcp' && <McpSection config={config} linkedFolder={props.linkedFolder} keiki={props.edition?.mode === 'keiki'} onToast={onToast} />}
+            {tab === 'terminal' && <TerminalSection config={config} onConfigSaved={props.onConfigSaved} onToast={onToast} />}
             {tab === 'shortcuts' && <ShortcutsSection />}
             {tab === 'about' && <AboutSection edition={props.edition} apiVersion={props.apiVersion} />}
           </div>

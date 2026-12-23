@@ -130,6 +130,16 @@ pub(crate) fn estimate_tokens(wire: &[Value], per_image: u32) -> u32 {
     ((chars / CHARS_PER_TOKEN) as u32).saturating_add(images.saturating_mul(per_image))
 }
 
+/// A prompt whose answer failed with no output is left out, with that
+/// answer, so it is never answered later by accident (05 §1 item 7).
+pub(super) fn left_out(records: &[MessageRecord], i: usize) -> bool {
+    let failed = |r: Option<&MessageRecord>| {
+        matches!(r, Some(MessageRecord::Assistant(a)) if a.error.is_some()
+            && a.rounds.iter().all(|r| r.content.is_empty() && r.thinking.is_empty() && r.tool_calls.is_empty()))
+    };
+    failed(records.get(i)) || (matches!(records.get(i), Some(MessageRecord::User(_))) && failed(records.get(i + 1)))
+}
+
 pub(crate) fn history_to_wire(
     paths: &RuntimePaths,
     session: &SessionMeta,
@@ -156,13 +166,7 @@ pub(crate) fn history_to_wire(
     // its first message (05 §18).
     let mut hook_context = session.extra.get(super::hooks::CONTEXT_KEY).and_then(Value::as_str);
     for (i, record) in kept.iter().enumerate() {
-        // A prompt whose answer failed with no output is left out, with that
-        // answer, so it is never answered later by accident (05 §1 item 7).
-        let failed = |r: Option<&MessageRecord>| {
-            matches!(r, Some(MessageRecord::Assistant(a)) if a.error.is_some()
-                && a.rounds.iter().all(|r| r.content.is_empty() && r.thinking.is_empty() && r.tool_calls.is_empty()))
-        };
-        if failed(Some(record)) || (matches!(record, MessageRecord::User(_)) && failed(kept.get(i + 1))) {
+        if left_out(kept, i) {
             continue;
         }
         match record {
@@ -178,11 +182,13 @@ pub(crate) fn history_to_wire(
                     text.push(u.text.trim().to_string());
                 }
                 text.extend(reminder);
+                let note = u.processes_note.as_ref().map(|n| n.text.clone());
                 let body = if text.is_empty() {
                     "(referenced files)".to_string()
                 } else {
                     text.join("\n\n")
                 };
+                let body = [Some(body), note].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
                 let body = match format_wire_timestamp(&u.at) {
                     Some(stamp) => format!("{stamp}\n{body}"),
                     None => body,
@@ -435,7 +441,7 @@ mod tests {
             id: "u1".into(),
             at: at1.into(),
             text: "check the note".into(),
-            mentions: vec!["note.txt".into()],
+            mentions: vec!["note.txt".into()], ..Default::default()
         })];
         let wire = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false }, &HistoryOpts::default());
         let body = wire[1]["content"].as_str().unwrap();
@@ -448,7 +454,7 @@ mod tests {
             id: "u2".into(),
             at: at1.into(),
             text: "describe this".into(),
-            mentions: vec!["pic.png".into()],
+            mentions: vec!["pic.png".into()], ..Default::default()
         })];
         let wire_img = history_to_wire(&paths, &meta, &img_records, Vision { can_see: true, on: true }, &HistoryOpts::default());
         let parts = wire_img[1]["content"].as_array().unwrap();
@@ -464,13 +470,13 @@ mod tests {
                 id: "u3".into(),
                 at: at1.into(),
                 text: "first msg".into(),
-                mentions: vec![],
+                mentions: vec![], ..Default::default()
             }),
             MessageRecord::User(UserMessage {
                 id: "u4".into(),
                 at: at2.into(),
                 text: "second msg".into(),
-                mentions: vec![],
+                mentions: vec![], ..Default::default()
             }),
         ];
         let wire_merged = history_to_wire(&paths, &meta, &merged_records, Vision { can_see: false, on: false }, &HistoryOpts::default());
@@ -485,7 +491,7 @@ mod tests {
             id: "u5".into(),
             at: "bad-ts".into(),
             text: "plain text".into(),
-            mentions: vec![],
+            mentions: vec![], ..Default::default()
         })];
         let wire_bad = history_to_wire(&paths, &meta, &bad_records, Vision { can_see: false, on: false }, &HistoryOpts::default());
         assert_eq!(wire_bad[1]["content"].as_str().unwrap(), "plain text");
@@ -534,7 +540,7 @@ mod tests {
 
         // Round 0 carry + Round 1 promoted_thinking: carry, signed_thinking and the promoted text (the answer the user saw) all survive.
         let records = vec![
-            MessageRecord::User(UserMessage { id: "u1".into(), at: "2026-12-14T18:00:00Z".into(), text: "q1".into(), mentions: vec![] }),
+            MessageRecord::User(UserMessage { id: "u1".into(), at: "2026-12-14T18:00:00Z".into(), text: "q1".into(), mentions: vec![], ..Default::default() }),
             mk_asst(
                 "a1",
                 vec![
@@ -550,7 +556,7 @@ mod tests {
                     },
                 ],
             ),
-            MessageRecord::User(UserMessage { id: "u2".into(), at: "2026-12-14T18:01:00Z".into(), text: "q2".into(), mentions: vec![] }),
+            MessageRecord::User(UserMessage { id: "u2".into(), at: "2026-12-14T18:01:00Z".into(), text: "q2".into(), mentions: vec![], ..Default::default() }),
         ];
 
         let wire_on = history_to_wire(&paths, &meta, &records, Vision { can_see: false, on: false }, &HistoryOpts::default());

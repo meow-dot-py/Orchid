@@ -77,6 +77,7 @@ export function getSlashItems(commands: CommandData[], filter: string, skills: S
     { cmd: '/plan', desc: 'Toggle read-only Plan Mode', cls: 'text-orchid-amber', isPrompt: false },
     { cmd: '/vision', desc: 'Reload with --mmproj', cls: 'text-orchid-blue', isPrompt: false },
     { cmd: '/compact', desc: 'Compress older turns', cls: 'text-obsidian-text', isPrompt: false },
+    { cmd: '/terminal', desc: 'Open or close the terminal', cls: 'text-obsidian-text', isPrompt: false },
     { cmd: '/unload', desc: 'Free 8 GB VRAM', cls: 'text-obsidian-text', isPrompt: false },
     { cmd: '/status', desc: 'Engine & model status', cls: 'text-obsidian-text', isPrompt: false },
   ].filter((c) => c.cmd.includes(q));

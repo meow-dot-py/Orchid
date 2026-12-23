@@ -13,6 +13,7 @@ import type {
   LeftFile,
   AgentConfigInfo,
   AppConfig,
+  BackgroundProcess,
   BootstrapPayload,
   ChatMessage,
   EngineStatus,
@@ -23,6 +24,9 @@ import type {
   SessionDetail,
   SessionFileInfo,
   SessionSummary,
+  ShellChoice,
+  ShellInfo,
+  TerminalInfo,
   CatalogTier,
   DownloadItem,
   EngineReleaseRow,
@@ -188,6 +192,16 @@ export const api = {
     req<{ header: Record<string, unknown>; messages: { rounds?: unknown[] }[] }>(
       `${sid(id)}/agents/${encodeURIComponent(agentId)}`
     ),
+  // Commands left running, and the user's terminals (05-agent §20-21).
+  listProcesses: (id: string) => req<{ processes: BackgroundProcess[] }>(`${sid(id)}/processes`),
+  processOutput: (id: string, pid: string, since: number) =>
+    req<{ text: string; line: string; next: number; dropped: number }>(`${sid(id)}/processes/${encodeURIComponent(pid)}/output?since=${since}`),
+  stopProcess: (id: string, pid: string) => req<{ process: BackgroundProcess }>(`${sid(id)}/processes/${encodeURIComponent(pid)}/stop`, post()),
+  shells: () => req<{ shells: ShellInfo[] }>('/api/terminals/shells'),
+  listTerminals: (id: string) => req<{ terminals: TerminalInfo[] }>(`${sid(id)}/terminals`),
+  openTerminal: (id: string, how: { shell?: ShellChoice; cols: number; rows: number }) => req<{ terminal: TerminalInfo }>(`${sid(id)}/terminals`, post(how)),
+  closeTerminal: (tid: string) => req<{ closed: boolean }>(`/api/terminals/${encodeURIComponent(tid)}`, { method: 'DELETE' }),
+  terminalSocket: (tid: string) => `ws://${window.location.host}/api/terminals/${encodeURIComponent(tid)}/ws`,
   openUrl: (url: string) => req<{ opened: string }>('/api/system/open-url', post({ url })),
   notify: (title: string, body: string) => req<{ shown: boolean; reason?: string }>('/api/system/notify', post({ title, body })),
   pickFolder: () => req<{ path: string | null }>('/api/system/pick-folder', post()),

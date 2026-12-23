@@ -5,6 +5,7 @@ import { ChevronRight, RotateCcw, RotateCw } from 'lucide-react';
 import { api } from '../../api/client';
 import { leftNote, withFileRetry } from '../../ui/retry';
 import type { ChangedFile, CheckpointTurn } from '../../api/types';
+import { mayWriteAgain, useRunning } from '../../state/running';
 
 const STATUS_COLOR: Record<string, string> = {
   added: 'text-orchid-emerald',
@@ -164,6 +165,8 @@ export function ChangesPanel({
     }
   };
 
+  useRunning(sessionId);
+  const writes = mayWriteAgain(sessionId);
   // Undo needs no confirmation: the banner offers Redo.
   const undo = async (turnId: string, paths?: string[]) => {
     try {
@@ -201,6 +204,7 @@ export function ChangesPanel({
 
   return (
     <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+      {writes && <div className="px-2.5 py-1 rounded-md bg-orchid-amber/10 border border-orchid-amber/30 text-[11px] text-obsidian-text">{writes} Undo doesn't stop it.</div>}
       <div className="flex items-center justify-between gap-2">
         {lastUndo ? (
           <div role="status" className="flex-1 flex items-center gap-2 px-2.5 py-1 rounded-md bg-orchid-amber/10 border border-orchid-amber/30 text-[11px] text-obsidian-text">

@@ -40,8 +40,10 @@ export function Splitter({
     e.preventDefault();
     const startX = e.clientX;
     const startW = width;
+    // The mouse counts in the window's pixels, the width in the page's.
+    const zoom = Number(document.documentElement.style.getPropertyValue('zoom')) || 1;
     const move = (ev: MouseEvent) => {
-      const dx = ev.clientX - startX;
+      const dx = (ev.clientX - startX) / zoom;
       onResize(side === 'right' ? startW + dx : startW - dx);
     };
     const up = () => {

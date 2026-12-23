@@ -16,6 +16,7 @@ export function toolStep(c: ToolCallWire): ToolStep {
     agent_rounds: c.agent_rounds,
     allowed_by: c.allowed_by,
     hooks: c.hooks,
+    process: c.process,
     mcp: c.mcp,
     images: c.images,
     starting: false,

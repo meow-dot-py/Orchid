@@ -3,6 +3,7 @@ import { ArrowUp, ChevronUp, Paperclip, Shield, Square, VenetianMask } from 'luc
 import { api } from '../../api/client';
 import { isOnThisPc, LocalExternalChip } from './ModelList';
 import type { VisionState } from '../../state/vision';
+import { onAddToMessage, runs, showPanel, useRunning } from '../../state/running';
 import { effortLevelsForModel, formatEffortLabel } from '../../state/drafts';
 import type {
   SkillInfo,
@@ -186,6 +187,22 @@ export function Composer(props: ComposerProps) {
   };
 
   const [queueNote, setQueueNote] = useState<string | null>(null);
+
+  // What the user sends here from a terminal (05-agent §21).
+  useEffect(
+    () =>
+      onAddToMessage((more) => {
+        setText((t) => (t.trim() ? `${t.replace(/\s+$/, '')}\n\n${more}` : more));
+        requestAnimationFrame(() => {
+          resize();
+          const ta = textareaRef.current;
+          ta?.focus();
+          ta?.setSelectionRange(ta.value.length, ta.value.length);
+        });
+      }),
+    []
+  );
+  const running = useRunning(props.session?.id ?? null).processes.filter(runs);
 
   const sendWhenReady = useRef(false);
 
@@ -371,6 +388,18 @@ export function Composer(props: ComposerProps) {
       }`}
     >
       <div className="max-w-3xl mx-auto relative">
+        {running.length > 0 && (
+          <button
+            type="button"
+            data-testid="running-chip"
+            onClick={() => showPanel({ tab: `p:${running[running.length - 1].id}` })}
+            title={running.map((p) => `${p.id}: ${p.command}`).join('\n')}
+            className="mb-1.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-obsidian-surface border border-obsidian-border text-[11px] text-obsidian-muted hover:text-obsidian-text hover:border-orchid-emerald/50 transition"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-orchid-emerald animate-subtle-pulse" />
+            {running.length} running
+          </button>
+        )}
         {popover === 'slash' && (
           <SlashPopover
             commands={props.commands}

@@ -8,7 +8,7 @@ use super::think_split::find_lone_close_tag;
 use super::subagent;
 use super::mentions::resolve_mentions;
 use super::prompt::ForServers;
-use super::{hooks, mcp, private};
+use super::{hooks, mcp, private, processes};
 use super::stream::{build_provider_client, compute_telemetry, stream_llm_once, StreamEnd, StreamGuard, StreamPolicy};
 use super::EmitFn;
 use crate::inference::diagnostics::{Latency, RequestLog, RequestRecord};
@@ -92,6 +92,7 @@ pub struct TurnCtx<'a> {
     pub requests: &'a RequestLog,
     pub creds: &'a CredentialStore,
     pub mcp: &'a crate::mcp::Manager,
+    pub processes: &'a crate::processes::Processes,
     pub session_id: &'a str,
     pub turn_id: String,
     pub mode: TurnMode,
@@ -292,16 +293,25 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
             for n in notices {
                 ctx.notice("mention", &n, None).await;
             }
+            let earlier = read_messages(paths, ctx.session_id).map_err(|e| e.to_string())?;
             ctx.append(&MessageRecord::User(UserMessage {
                 id: new_ulid(),
                 at: utc_now_iso(),
                 text: user_text.trim().to_string(),
                 mentions: mentions.to_vec(),
+                processes_note: processes::note(&ctx, &earlier, false),
             }))
             .await?;
             user_saved = true;
             private::allow_mentioned(&ctx, mentions).await;
             hooks::chat_start(&ctx, &mut hook_runs, &stop).await;
+        } else {
+            processes::renew_note(&ctx).await;
+        }
+        // What one of the chat's processes writes meanwhile belongs to this
+        // answer's changes, also when it only talks (05 §20.6).
+        if !ctx.processes.running(ctx.session_id).is_empty() {
+            checkpoint_before(&ctx, "run_command", &json!({})).await;
         }
         hooks::notice_unsettled(&ctx).await;
 
@@ -413,7 +423,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
             // locked tool called anyway is refused in authorize_tool.
             let active_tools = if tools_allowed {
                 get_meta(paths, ctx.session_id)
-                    .map(|m| get_active_schemas(&m.permissions, false))
+                    .map(|m| get_active_schemas(&m.permissions, false, &cfg.limits, false))
                     .unwrap_or_default()
                     .into_iter()
                     .chain(offer.schemas.iter().cloned())
@@ -676,7 +686,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                 let seen = identical_calls.entry(key.clone()).or_insert(0);
                 *seen += 1;
                 if cfg.guards.repeat_call_block && *seen > MAX_IDENTICAL_TOOL_CALLS {
-                    slots[i] = Some(blocked_repeat(&ctx, tc, round_idx).await);
+                    slots[i] = Some(blocked_repeat(&ctx, tc, round_idx, cfg.limits.background_max_wait_s).await);
                     continue;
                 }
                 let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
@@ -705,6 +715,9 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
                         _ => {
                             let done = execute_tool(&ctx, rec, def, round_idx, &stop).await;
                             recount(&mut identical_calls);
+                            if done.fresh {
+                                identical_calls.remove(&key);
+                            }
                             // It may have changed what the server's other
                             // calls return (04 §4.4 item 3).
                             if let Some(slug) = crate::mcp::tools::slug_of(&done.name).filter(|_| done.status == ToolStatus::Done) {
@@ -946,13 +959,17 @@ fn kept_text(raw: &str, args: &Value) -> Option<String> {
 const FREE_ROUND_TOOLS: &[&str] = &["update_tasks"];
 
 /// The 4th identical call in a turn: not run, and the model is told why.
-async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> ToolCallRecord {
+async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize, longest_wait: u64) -> ToolCallRecord {
     let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
     let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
     let meant = mcp::meant(ctx, &name, &args).ok().flatten();
     let raw = serde_json::from_str::<Value>(raw_args).ok().and_then(|args| kept_text(raw_args, &args));
     let (name, args, called_as) = meant.map_or((name, args, None), |m| (m.name, m.args, m.called_as));
+    let output = match &*name {
+        processes::CHECK => format!("Blocked: {MAX_IDENTICAL_TOOL_CALLS} checks like this one brought nothing new. Wait for it in one call instead: wait_s (up to {longest_wait}), with wait_for if you know what it will print. Or go on with something else."),
+        _ => format!("Blocked: this exact call already ran {MAX_IDENTICAL_TOOL_CALLS} times in this turn and its result will not change. Use the earlier results, or try something different."),
+    };
     let rec = ToolCallRecord {
         call_id: tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string(),
         raw_args: if called_as.is_some() { Some(raw_args.to_string()) } else { raw },
@@ -961,9 +978,7 @@ async fn blocked_repeat(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Tool
         args,
         called_as,
         status: ToolStatus::Blocked,
-        output: format!(
-            "Blocked: this exact call already ran {MAX_IDENTICAL_TOOL_CALLS} times in this turn and its result will not change. Use the earlier results, or try something different."
-        ),
+        output,
         wire_extras: crate::inference::providers::tool_call_extras_of(tc),
         ..ToolCallRecord::default()
     };
@@ -1087,9 +1102,20 @@ pub(super) async fn authorize_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usi
     };
     // A server elsewhere opens no file here.
     let elsewhere = checked.def.mcp.as_ref().is_some_and(|t| !t.server.on_this_pc());
-    let private = if elsewhere { None } else { private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await };
+    let private = match processes::output_for(ctx, &checked.rec) {
+        _ if elsewhere => None,
+        // What it returns was printed by that command (05 §20.2).
+        Some((command, to)) => private::ask_for(ctx, "run_command", &json!({ "command": command }), &to, stop).await,
+        None => private::ask_for(ctx, &checked.rec.name, &checked.rec.args, &ctx.model.sends_to, stop).await,
+    };
     let force_ask = asks_for_install(ctx, &checked.rec);
-    approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await
+    let answer = approve_tool(ctx, checked, round_idx, stop, Card { force_ask, private, ..Card::default() }).await;
+    if let Authorized::Ready(rec, _) = &answer {
+        if rec.carded && processes::is_about_one(&rec.name) {
+            processes::allowed(ctx, rec);
+        }
+    }
+    answer
 }
 
 /// What a call's approval card is about, beyond the call itself.
@@ -1185,6 +1211,11 @@ async fn check_tool(ctx: &TurnCtx<'_>, tc: &Value, round_idx: usize) -> Result<C
             return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
         }
     }
+    // Nor can it leave anything running (05 §20.1).
+    if ctx.sub_agent && processes::handles(&name, &args) {
+        rec.output = "Blocked: a sub-agent can't start or read background processes. Run the command without background.".into();
+        return Err(Box::new(finish_tool(ctx, round_idx, rec).await));
+    }
     let level = group_level(ctx, &group);
     let meta = get_meta(ctx.paths, ctx.session_id).ok();
     let locks = |d: &crate::tools::ToolDef, m: &SessionMeta| match &d.mcp {
@@ -1250,20 +1281,21 @@ async fn approve_tool(ctx: &TurnCtx<'_>, checked: Checked, round_idx: usize, sto
 
     // Always-allowed commands (05 §5, decision 0046): only on `ask`, only
     // for the command that would run, and never when something else asks.
+    let background = processes::in_background(&name, &args);
     if level == PermissionLevel::Ask && !force_ask && name == "run_command" {
         let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
         let folder = crate::tools::exec_web::allow_list::chat_folder(ctx.paths, ctx.session_id);
-        if let Some(entry) = crate::tools::exec_web::allow_list::allowed_by(Some(ctx.paths), &cfg.always_allowed_commands, &folder, command) {
+        if let Some(entry) = crate::tools::exec_web::allow_list::allowed_by(Some(ctx.paths), &cfg.always_allowed_commands, &folder, command, background) {
             rec.allowed_by = Some(entry);
             return Authorized::Ready(rec, def);
         }
     }
 
-    let allowed_here = server.as_ref().is_some_and(|(a, _)| a.allowed);
+    let allowed_here = server.as_ref().is_some_and(|(a, _)| a.allowed) || processes::is_about_one(&name);
     if (level == PermissionLevel::Ask && !allowed_here) || force_ask {
         let handle = ctx.ctrl.create_approval(ctx.session_id, &group);
         if name == "run_command" {
-            ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
+            ctx.ctrl.set_approval_command(&handle.approval_id, args.get("command").and_then(|v| v.as_str()).unwrap_or(""), background);
         }
         let approval_id = handle.approval_id.clone();
         let mut card = build_approval_preview(ctx.paths, ctx.session_id, &name, &args);
@@ -1428,6 +1460,10 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
         if checkpoint_before(ctx, &name, &args).await {
             rec.checkpoint = Some(ctx.turn_id.clone());
         }
+        if processes::handles(&name, &args) {
+            processes::run(ctx, &mut rec, stop).await;
+            return complete_tool(ctx, round_idx, rec, stop).await;
+        }
         let closed: Option<Arc<dyn crate::tools::files::Closed>> = if name == "search_files" { Some(Arc::new(private::ClosedFiles::of(ctx))) } else { None };
         dispatch_tool_with(ctx.paths, ctx.session_id, &name, &args, ctx.ctrl, closed).await
     };
@@ -1441,6 +1477,9 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
         ToolStatus::Done
     };
     rec.output = result.get("output").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if ctx.sub_agent && rec.status == ToolStatus::Timeout {
+        rec.output = rec.output.replacen(crate::tools::exec_web::RUN_IT_IN_THE_BACKGROUND, "", 1);
+    }
     if let Some(tasks) = result.get("tasks") {
         ctx.send("tasks.updated", json!({ "tasks": tasks })).await;
     }

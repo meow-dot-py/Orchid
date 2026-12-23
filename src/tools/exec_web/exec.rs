@@ -165,6 +165,20 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// A program of the chat: its folder, its temporary folder, no window.
+pub(crate) fn tool_command(paths: &RuntimePaths, session_id: &str, exe: &str, args: &[String], cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(exe);
+    // Commands in the linked folder still reach the chat's files/ this way.
+    if let Ok(files) = files_dir_for(paths, session_id) {
+        cmd.env("ORCHID_FILES", strip_verbatim(&files));
+    }
+    cmd.args(args).current_dir(cwd);
+    paths.configure_tokio_headless_in(&mut cmd, &paths.chat_tmp_dir(session_id));
+    // Python writes the console's old code page to a pipe otherwise.
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd
+}
+
 pub(crate) async fn exec_subprocess(
     paths: &RuntimePaths,
     run: Subprocess<'_>,
@@ -183,18 +197,8 @@ pub(crate) async fn exec_subprocess(
     };
     let before = snapshot().await;
 
-    let mut cmd = tokio::process::Command::new(exe);
-    // Commands in the linked folder still reach the chat's files/ this way.
-    if let Ok(files) = files_dir_for(paths, session_id) {
-        cmd.env("ORCHID_FILES", strip_verbatim(&files));
-    }
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    paths.configure_tokio_headless_in(&mut cmd, &paths.chat_tmp_dir(session_id));
-    // Python writes the console's old code page to a pipe otherwise.
-    cmd.env("PYTHONIOENCODING", "utf-8").envs(env);
+    let mut cmd = tool_command(paths, session_id, exe, args, cwd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).envs(env);
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -405,6 +409,22 @@ pub async fn run_python_tool(
     }))
 }
 
+/// `text` as it goes between single quotes in PowerShell. The curly ones end
+/// a string there too, and folders are named after chats: *What’s new*.
+pub(crate) fn in_single_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Said when a command took too long, to whom has it (05 §20.1).
+pub(crate) const RUN_IT_IN_THE_BACKGROUND: &str = " run a server or a long task with background: true,";
+
 /// How a command line of the model's or the user's is started.
 /// `stop_on_error`: a script that fails halfway ends there, with a failure.
 pub(crate) fn shell_call(cwd: &Path, command: &str, stop_on_error: bool) -> (&'static str, Vec<String>) {
@@ -413,7 +433,7 @@ pub(crate) fn shell_call(cwd: &Path, command: &str, stop_on_error: bool) -> (&'s
         // e.g. a chat titled "[test] …") and silently falls back to System32:
         // set the location literally first (live test, 2026-12-10). Its output
         // would come in the console's old code page.
-        let mut line = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Set-Location -LiteralPath '{}'; ", cwd.display().to_string().replace('\'', "''"));
+        let mut line = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Set-Location -LiteralPath '{}'; ", in_single_quotes(&cwd.display().to_string()));
         if stop_on_error {
             line.push_str("$ErrorActionPreference = 'Stop'; ");
         }
@@ -439,8 +459,9 @@ pub async fn run_command_tool(
             -1,
             true,
             format!(
-                "Error [timeout]: Timed out after {}s and was terminated. Hint: narrow the command, avoid interactive or non-exiting processes, or raise run_command_timeout_s in Settings → Agent.{}",
+                "Error [timeout]: Timed out after {}s and was terminated. Hint: narrow the command, avoid interactive or non-exiting processes,{} or raise run_command_timeout_s in Settings → Agent.{}",
                 limits.run_command_timeout_s,
+                if limits.background_max > 0 { RUN_IT_IN_THE_BACKGROUND } else { "" },
                 printed_so_far(&out)
             ),
         ),

@@ -33,12 +33,12 @@ It is **local first**. Nothing leaves your PC unless you pick a cloud model, and
 
 - **Runs any `llama.cpp` build.** Vulkan, CUDA, ROCm, SYCL, Metal or plain CPU: put the build in a folder and Orchid finds it, lists its GPUs and picks the one with the most free memory (or the one you choose).
 - **Cloud models when you want them.** Any OpenAI-compatible provider, Gemini included. Keys live in Windows Credential Manager, never in a config file.
-- **An agent that works on files.** It reads, searches, writes, edits, moves and deletes in the chat's own `files/` folder or in a project folder you link, respecting `.gitignore`. It can run Python and PowerShell, search the web and read pages.
+- **An agent that works on files.** It reads, searches, writes, edits, moves and deletes in the chat's own `files/` folder or in a project folder you link, respecting `.gitignore`. It can run Python and PowerShell, keep a dev server running in the background, search the web and read pages.
 - **You stay in charge.** Every kind of tool is *off*, *ask* or *auto*. Writes show their diff before you approve them. Plan mode lets the model plan without touching anything.
 - **Real Undo.** Every change is checkpointed: undo one file, a whole turn, or rewind the chat, and redo if you change your mind. Byte for byte.
 - **Sub-agents.** The model can hand a focused task to another model (say, a fast cloud model for research) and keep going.
 - **Made for small models too.** Thinking budgets, a loop guard that stops a model repeating itself, a context meter, compaction, and a live *Reading → Thinking → Writing* line, so a slow first token is explained.
-- **Nice to live in.** Queue messages while it answers (`Enter`) or interrupt it (`Ctrl+Enter`), a command palette (`Ctrl+K`), HTML artifacts you can preview full size, Markdown and math everywhere, and Windows notifications when an answer is ready.
+- **Nice to live in.** Queue messages while it answers (`Enter`) or interrupt it (`Ctrl+Enter`), a command palette (`Ctrl+K`), a terminal in the chat's folder, HTML artifacts you can preview full size, Markdown and math everywhere, and Windows notifications when an answer is ready.
 
 ## A look around
 
@@ -107,7 +107,7 @@ A cargo build run from `target\` uses `.dev\home` and `.dev\runtime` inside the 
 
 ## Where it's going
 
-Next up: a headless server mode with sign-in, a terminal panel, **Keiki** (Orchid on a portable drive that leaves no trace on the PC), a phone app, and **Spore** (offline models on the phone).
+Next up: a headless server mode with sign-in, **Keiki** (Orchid on a portable drive that leaves no trace on the PC), a phone app, and **Spore** (offline models on the phone).
 
 ## License
 

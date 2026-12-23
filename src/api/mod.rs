@@ -10,11 +10,13 @@ mod guard;
 mod hook_routes;
 mod mcp_routes;
 pub(crate) mod fit_routes;
+mod process_routes;
 mod profile_routes;
 mod provider_routes;
 mod session_routes;
 mod skill_routes;
 mod spa;
+mod terminal_routes;
 mod turn_routes;
 
 use auth::verify_auth;
@@ -82,6 +84,12 @@ pub struct AppState {
     pub downloads: crate::downloads::Manager,
     /// The MCP servers that run (05-agent §19).
     pub mcp: crate::mcp::Manager,
+    /// What the model left running (05-agent §20).
+    pub processes: crate::processes::Processes,
+    /// The user's own shells (05-agent §21).
+    pub terminals: crate::terminal::Terminals,
+    /// Which chats' folders may be renamed.
+    pub holds: crate::processes::holds::FolderHolds,
 }
 
 /// This process's identity for the own-server check, and the way to bring
@@ -112,10 +120,15 @@ impl AppState {
     pub fn with_credentials(paths: RuntimePaths, creds: CredentialStore) -> Self {
         let paths = Arc::new(paths);
         let bus = EventBus::new();
+        let (controller, session_locks) = (ExecutionController::new(), SessionLocks::default());
+        let holds = crate::processes::holds::FolderHolds::new(paths.clone(), session_locks.clone(), controller.clone());
         Self {
             engine: LlamaEngine::new(),
-            controller: ExecutionController::new(),
-            session_locks: SessionLocks::default(),
+            processes: crate::processes::Processes::new(paths.clone(), session_locks.clone(), bus.clone(), holds.clone()),
+            terminals: crate::terminal::Terminals::new(paths.clone(), session_locks.clone(), bus.clone(), holds.clone()),
+            holds,
+            controller,
+            session_locks,
             mcp: crate::mcp::Manager::new(paths.clone(), creds.clone(), bus.clone()),
             bus,
             requests: RequestLog::default(),
@@ -183,6 +196,12 @@ async fn never_cached(req: axum::extract::Request, next: middleware::Next) -> ax
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let terminals = Router::new()
+        .route("/terminals/shells", get(terminal_routes::shells_ep))
+        .route("/sessions/:id/terminals", get(terminal_routes::list_ep).post(terminal_routes::open_ep))
+        .route("/terminals/:id", axum::routing::delete(terminal_routes::close_ep))
+        .route("/terminals/:id/ws", get(terminal_routes::socket_ep))
+        .route_layer(middleware::from_fn(terminal_routes::only_here));
     let api_router = Router::new()
         .route("/bootstrap", get(bootstrap_ep))
         .route("/system/hardware", get(system_hardware_ep))
@@ -211,6 +230,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/:id/tree/trash", post(file_routes::tree_trash_ep))
         .route("/sessions/:id/tasks", get(session_routes::get_tasks_ep).put(session_routes::put_tasks_ep))
         .route("/sessions/:id/keep", post(session_routes::keep_ep))
+        .route("/sessions/:id/processes", get(process_routes::list_ep))
+        .route("/sessions/:id/processes/:pid/output", get(process_routes::output_ep))
+        .route("/sessions/:id/processes/:pid/stop", post(process_routes::stop_ep))
         .route("/sessions/:id/fork", post(session_routes::fork_ep))
         .route("/sessions/:id/agents/:agent_id", get(session_routes::agent_transcript_ep))
         .route("/sessions/:id/export", post(session_routes::export_ep))
@@ -279,6 +301,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/turns/:turn_id/cancel", post(cancel_ep))
         .route("/turns/:turn_id/approvals/:approval_id", post(approve_ep))
         .route("/turns/:turn_id/questions/:question_id", post(answer_question_ep))
+        .merge(terminals)
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), verify_auth));
 

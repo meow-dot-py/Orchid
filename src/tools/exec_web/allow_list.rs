@@ -20,6 +20,9 @@ pub struct AllowedCommand {
     /// linked folder).
     #[serde(default = "everywhere")]
     pub folder: String,
+    /// Also when the command is to go on in the background (05 §20.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 fn everywhere() -> String {
@@ -33,11 +36,12 @@ pub fn de_allowed<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AllowedCommand>
     Ok(items
         .into_iter()
         .filter_map(|v| match v {
-            Value::String(s) => Some(AllowedCommand { command: s, folder: everywhere() }),
+            Value::String(s) => Some(AllowedCommand { command: s, folder: everywhere(), background: false }),
             // A missing or null folder means everywhere.
             Value::Object(o) => o.get("command").and_then(|c| c.as_str()).map(|c| AllowedCommand {
                 command: c.to_string(),
                 folder: o.get("folder").and_then(|f| f.as_str()).map(str::to_string).unwrap_or_else(everywhere),
+                background: o.get("background").and_then(Value::as_bool).unwrap_or(false),
             }),
             _ => None,
         })
@@ -281,8 +285,9 @@ pub fn known_folders(paths: &RuntimePaths) -> Vec<String> {
 }
 
 /// The list entry that lets `command` run without asking in a chat whose
-/// folder is `chat_folder`, if any. Entries that break the rules are skipped.
-pub fn allowed_by(paths: Option<&RuntimePaths>, list: &[AllowedCommand], chat_folder: &str, command: &str) -> Option<String> {
+/// folder is `chat_folder`, if any. Entries that break the rules are skipped,
+/// and for a background start those that don't say they cover one.
+pub fn allowed_by(paths: Option<&RuntimePaths>, list: &[AllowedCommand], chat_folder: &str, command: &str, background: bool) -> Option<String> {
     if list.is_empty() {
         return None;
     }
@@ -291,7 +296,7 @@ pub fn allowed_by(paths: Option<&RuntimePaths>, list: &[AllowedCommand], chat_fo
         return None;
     }
     list.iter()
-        .filter(|e| folder_applies(&e.folder, chat_folder))
+        .filter(|e| folder_applies(&e.folder, chat_folder) && (e.background || !background))
         .filter(|e| r.entry_problem(paths, &e.command).is_none())
         .find(|e| starts_with_entry(command, &e.command))
         .map(|e| e.command.trim().to_string())
@@ -302,7 +307,7 @@ mod tests {
     use super::*;
 
     fn entry(c: &str, f: &str) -> AllowedCommand {
-        AllowedCommand { command: c.into(), folder: f.into() }
+        AllowedCommand { command: c.into(), folder: f.into(), background: false }
     }
 
     #[test]
@@ -316,7 +321,7 @@ mod tests {
     #[test]
     fn still_asks_after_an_allowed_start() {
         let list = [entry("git status", "*"), entry("git log", "*")];
-        assert_eq!(allowed_by(None, &list, "", "git status -s").as_deref(), Some("git status"));
+        assert_eq!(allowed_by(None, &list, "", "git status -s", false).as_deref(), Some("git status"));
         for c in [
             "git status; rm x",
             "git status | more",
@@ -369,48 +374,48 @@ mod tests {
             "cargo test -Zunstable-options",
             "npm test --script-shell=calc",
         ] {
-            assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
+            assert_eq!(allowed_by(None, &list, "", c, false), None, "{c:?} should ask");
         }
-        assert_eq!(allowed_by(None, &list, "", "git log -1 --format=%h:%s HEAD~1").as_deref(), Some("git log"));
+        assert_eq!(allowed_by(None, &list, "", "git log -1 --format=%h:%s HEAD~1", false).as_deref(), Some("git log"));
         let py = [entry("pytest", "*")];
-        assert!(allowed_by(None, &py, "", "pytest --cov=src -q").is_some(), "pytest --cov should run");
+        assert!(allowed_by(None, &py, "", "pytest --cov=src -q", false).is_some(), "pytest --cov should run");
         for ok in ["git log --oneline -5", "git log -- src/main.rs", "git log main..HEAD", "git status --short", "git log -p -1", "git log -1 --stat"] {
-            assert!(allowed_by(None, &list, "", ok).is_some(), "{ok:?} should run");
+            assert!(allowed_by(None, &list, "", ok, false).is_some(), "{ok:?} should run");
         }
         // sh reads `\` and `*` itself, so off Windows they ask.
-        assert_eq!(allowed_by(None, &list, "", "git log --stat src\\x.rs").is_some(), cfg!(windows));
-        assert_eq!(allowed_by(None, &list, "", "git log *.rs").is_some(), cfg!(windows));
+        assert_eq!(allowed_by(None, &list, "", "git log --stat src\\x.rs", false).is_some(), cfg!(windows));
+        assert_eq!(allowed_by(None, &list, "", "git log *.rs", false).is_some(), cfg!(windows));
     }
 
     #[test]
     fn single_dash_long_options() {
         let list = [entry("go test", "*"), entry("cargo test", "*")];
         for c in ["go test -exec=calc", "go test -toolexec=calc", "go test -exec calc", "go test -coverprofile=src/main.go", "go test -trace=x", "go test -memprofile=x"] {
-            assert_eq!(allowed_by(None, &list, "", c), None, "{c:?} should ask");
+            assert_eq!(allowed_by(None, &list, "", c, false), None, "{c:?} should ask");
         }
         for c in ["go test -v ./...", "go test -cover -race", "go test -tr", "cargo test --release", "cargo test -q"] {
-            assert!(allowed_by(None, &list, "", c).is_some(), "{c:?} should run");
+            assert!(allowed_by(None, &list, "", c, false).is_some(), "{c:?} should run");
         }
     }
 
     #[test]
     fn flags_win() {
         let list = [entry("git clone", "*")];
-        assert_eq!(allowed_by(None, &list, "", "git clone https://example.com/x"), None);
+        assert_eq!(allowed_by(None, &list, "", "git clone https://example.com/x", false), None);
     }
 
     #[test]
     fn folders() {
         let list = [entry("git status", "C:/Repos/A")];
-        assert!(allowed_by(None, &list, "c:\\repos\\a\\", "git status").is_some() == cfg!(windows));
-        assert_eq!(allowed_by(None, &list, "C:/Repos/B", "git status"), None);
-        assert_eq!(allowed_by(None, &list, "", "git status"), None);
+        assert!(allowed_by(None, &list, "c:\\repos\\a\\", "git status", false).is_some() == cfg!(windows));
+        assert_eq!(allowed_by(None, &list, "C:/Repos/B", "git status", false), None);
+        assert_eq!(allowed_by(None, &list, "", "git status", false), None);
         let none = [entry("git status", "")];
-        assert!(allowed_by(None, &none, "", "git status").is_some());
-        assert_eq!(allowed_by(None, &none, "C:/Repos/A", "git status"), None);
+        assert!(allowed_by(None, &none, "", "git status", false).is_some());
+        assert_eq!(allowed_by(None, &none, "C:/Repos/A", "git status", false), None);
         let all = [entry("git status", "*")];
-        assert!(allowed_by(None, &all, "C:/Repos/B", "git status").is_some());
-        assert!(allowed_by(None, &all, "", "git status").is_some());
+        assert!(allowed_by(None, &all, "C:/Repos/B", "git status", false).is_some());
+        assert!(allowed_by(None, &all, "", "git status", false).is_some());
     }
 
     #[test]
@@ -433,8 +438,8 @@ mod tests {
     #[test]
     fn bad_entries_in_the_file_are_skipped() {
         let list = [entry("python", "*"), entry("git", "*")];
-        assert_eq!(allowed_by(None, &list, "", "python -c print(1)"), None);
-        assert_eq!(allowed_by(None, &list, "", "git push"), None);
+        assert_eq!(allowed_by(None, &list, "", "python -c print(1)", false), None);
+        assert_eq!(allowed_by(None, &list, "", "git push", false), None);
     }
 
     #[test]

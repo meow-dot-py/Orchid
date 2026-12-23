@@ -304,6 +304,7 @@ fn import_session(paths: &RuntimePaths, old_folder: &Path, slug: &str) -> Result
         incognito: false,
         mcp_allowed: Vec::new(),
         mcp_confirmed: Vec::new(),
+        next_process: 0,
         pinned: false,
         about_me: AboutMe {
             enabled: chat["memory_enabled"].as_bool().unwrap_or(false),
@@ -330,6 +331,7 @@ fn import_session(paths: &RuntimePaths, old_folder: &Path, slug: &str) -> Result
                             .as_array()
                             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                             .unwrap_or_default(),
+                        processes_note: None,
                     })),
                     Some("assistant") => Some(MessageRecord::Assistant(convert_assistant(m, &created, &model_id))),
                     _ => None,

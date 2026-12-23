@@ -7,6 +7,7 @@ pub mod loop_guard;
 mod mcp;
 mod mentions;
 mod private;
+pub(crate) mod processes;
 mod prompt;
 pub mod questions;
 mod stream;

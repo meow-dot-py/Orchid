@@ -23,6 +23,8 @@ import { SentChanges } from './SentChanges';
 import { SubAgentCard } from './SubAgentCard';
 import { McpImages, McpNote } from './McpCard';
 import { QuestionCard, type QuestionAnswer } from './QuestionCard';
+import { BackgroundLine } from './BackgroundLine';
+import { leavesRunning } from '../../state/running';
 import { OrchidIcon } from '../../ui/OrchidIcon';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
@@ -196,9 +198,11 @@ function ToolStepCard({
   sessionId,
   onApprove,
   onCancel,
+  onToast,
 }: {
   step: ToolStep;
   sessionId: string | null;
+  onToast: (m: string) => void;
   onApprove: (id: string, ok: boolean, extra?: ApproveExtra) => void | Promise<void>;
   onCancel: () => void;
 }) {
@@ -286,6 +290,11 @@ function ToolStepCard({
                 Installs / Network
               </span>
             )}
+            {leavesRunning(step) && (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-blue/20 text-orchid-blue border border-orchid-blue/30 shrink-0">
+                Keeps running in the background
+              </span>
+            )}
             {(step.preview.risky || []).map((r) => (
               <span key={r} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-orchid-crimson/20 text-orchid-crimson border border-orchid-crimson/30 shrink-0">
                 {r}
@@ -337,9 +346,16 @@ function ToolStepCard({
 
         <HookLines hooks={step.hooks} className="px-3.5 py-1.5 border-t border-obsidian-border" />
 
+        {isAwaiting && leavesRunning(step) && (
+          <div className="px-3.5 py-2 border-t border-obsidian-border text-[11px] text-obsidian-muted">
+            It goes on after the answer ends, until you or the model stop it. Files it writes between answers can't be undone.
+          </div>
+        )}
+        <BackgroundLine step={step} sessionId={sessionId} onToast={onToast} className="border-t border-obsidian-border" />
         {isAwaiting && step.approval_id && step.preview.always_allow && (
           <AlwaysAllowRow
             key={step.approval_id}
+            background={leavesRunning(step)}
             suggestion={step.preview.always_allow}
             onAllow={(entry) => onApprove(step.approval_id!, true, { alwaysAllow: entry })}
           />
@@ -470,6 +486,7 @@ function ToolStepCard({
           {step.output || '(no output)'}
         </div>
       )}
+      <BackgroundLine step={step} sessionId={sessionId} onToast={onToast} className="border-t border-obsidian-border" />
       <McpImages images={step.images} sessionId={sessionId} />
       <HookLines hooks={step.hooks} className="px-3 pb-1.5" />
     </div>
@@ -521,7 +538,7 @@ function PrivateNote({ ask }: { ask: PrivateAsk }) {
 /** Always allow on a run_command card: an editable entry, saved for the
  * chat's folder before the command runs. A refusal shows under the box and
  * the card keeps waiting (05 §5). */
-function AlwaysAllowRow({ suggestion, onAllow }: { suggestion: { entry: string; folder: string }; onAllow: (entry: string) => void | Promise<void> }) {
+function AlwaysAllowRow({ suggestion, background, onAllow }: { suggestion: { entry: string; folder: string }; background: boolean; onAllow: (entry: string) => void | Promise<void> }) {
   const [entry, setEntry] = useState(suggestion.entry);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -561,7 +578,7 @@ function AlwaysAllowRow({ suggestion, onAllow }: { suggestion: { entry: string; 
         </button>
       </div>
       <div className="mt-1 text-obsidian-muted">
-        Runs this and later commands that start with it, without asking, in {folderLabel(suggestion.folder)}.
+        Runs this and later commands that start with it, without asking, in {folderLabel(suggestion.folder)}{background ? ', also when they keep running in the background' : ''}.
       </div>
       {error && <div className="mt-1 text-orchid-crimson" role="alert">{error}</div>}
     </div>
@@ -878,6 +895,7 @@ export function ChatStream({
                                   sessionId={sessionId}
                                   onApprove={onApproveTool}
                                   onCancel={onCancelRun}
+                                  onToast={onToast}
                                 />
                               )
                             )}

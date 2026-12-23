@@ -28,6 +28,9 @@
 - **Sub-agents** look before they read, say why they stopped, and their cards fold when done and show the rounds used and files opened.
 - **Orchid says when it disagrees** instead of agreeing to please.
 
+- **Commands can keep running in the background:** a dev server, a watcher or a long build goes on while the model works, and after its answer. The model reads the output, waits for news, and stops it. A chip in the top bar shows what runs, with its output and a **Stop** button. The approval card says that a command will keep running, and an always-allowed one still asks unless you tick *also in the background*. Everything ends with its chat or with Orchid. How many, and for how long: Settings → Agent.
+- **A terminal in the chat's folder:** Ctrl+` opens a panel with your own shell (PowerShell, Git Bash, the command prompt or any program: Settings → Terminal). It is yours: the model neither sees it nor types in it. **Send to chat** puts a selection in the message box and sends nothing. Only on the PC that runs Orchid.
+
 - **Your settings file holds only what you changed.** `config.json` used to copy every default, so later improvements to them never reached you. Orchid cleans up the old file once (kept as `config.json.bak`). Instructions, presets, commands, greetings and model families you never edited follow Orchid's too; edited ones are never touched.
 
 **Fixed**

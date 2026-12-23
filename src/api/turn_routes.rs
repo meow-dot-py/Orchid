@@ -7,7 +7,7 @@ use super::{api_code, api_err, ApiError, ApiResult, AppState};
 use crate::agent::{auto_title, stream_chat_turn, EmitFn, TurnCtx, TurnMode};
 use crate::events::Event as BusEvent;
 use crate::library::ids::new_ulid;
-use crate::library::{finish_pending_rename, get_meta, update_meta_with};
+use crate::library::{get_meta, update_meta_with};
 use crate::inference::providers::{is_cloud, leaves_pc, load_providers};
 use crate::permissions::TurnRejected;
 use crate::profile::config::{get_model_by_id, load_config};
@@ -116,6 +116,7 @@ pub(crate) async fn start_turn_ep(
             requests: &st.requests,
             creds: &st.creds,
             mcp: &st.mcp,
+            processes: &st.processes,
             session_id: &sid,
             turn_id: tid,
             mode: body.mode,
@@ -140,10 +141,8 @@ pub(crate) async fn start_turn_ep(
                 st.bus.forget(&sid);
                 return;
             }
-            if !st.session_locks.is_deleted(&sid) && !st.controller.session_busy(&sid) {
-                let _ = finish_pending_rename(&st.paths, &sid);
-            }
         }
+        st.holds.settle(&sid).await;
         maybe_auto_title(&st, &sid).await;
     });
 
@@ -170,7 +169,7 @@ async fn maybe_auto_title(state: &AppState, id: &str) {
     if !get_meta(&state.paths, id).is_ok_and(|m| m.title_is_provisional) {
         return;
     }
-    let idle = !state.controller.session_busy(id);
+    let idle = state.holds.may_rename(id);
     if let Ok(meta) = update_meta_with(&state.paths, id, &json!({ "title": title }), idle) {
         state.publish("session.updated", Some(id), json!({ "session": meta }));
     }
@@ -189,13 +188,13 @@ pub(crate) async fn approve_ep(
     Json(body): Json<ApproveReq>,
 ) -> ApiResult<Json<Value>> {
     if let Some(entry) = body.always_allow.as_deref().filter(|_| body.approved) {
-        let Some((sid, command)) = state.controller.pending_approval_command(&turn_id, &approval_id) else {
+        let Some((sid, command, background)) = state.controller.pending_approval_command(&turn_id, &approval_id) else {
             return Err(api_code(StatusCode::NOT_FOUND, "approval_not_found", "No pending approval with that id for this turn"));
         };
         let Some(command) = command else {
             return Err(api_code(StatusCode::BAD_REQUEST, "bad_request", "Always allow is only for run_command approvals"));
         };
-        save_always_allowed(&state, &sid, &command, entry)?;
+        save_always_allowed(&state, &sid, &command, entry, background)?;
     }
     if let Some(what) = body.allow_in_chat.as_deref().filter(|_| body.approved) {
         match state.controller.pick_in_chat(&turn_id, &approval_id, what) {
@@ -216,7 +215,7 @@ pub(crate) async fn approve_ep(
 
 /// Check an Always allow entry against this command and save it for the
 /// chat's folder (05 §5). A refusal is `400 { error, entry, reason }`.
-fn save_always_allowed(state: &AppState, session_id: &str, command: &str, entry: &str) -> ApiResult<()> {
+fn save_always_allowed(state: &AppState, session_id: &str, command: &str, entry: &str, background: bool) -> ApiResult<()> {
     use crate::tools::exec_web::allow_list::{allowed_by, chat_folder, rules, AllowedCommand};
     let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
     let refuse = |reason: String| -> ApiError {
@@ -227,14 +226,20 @@ fn save_always_allowed(state: &AppState, session_id: &str, command: &str, entry:
         return Err(refuse(reason));
     }
     let folder = chat_folder(paths, session_id);
-    let item = AllowedCommand { command: entry.clone(), folder: folder.clone() };
-    if allowed_by(Some(paths), std::slice::from_ref(&item), &folder, command).is_none() {
+    let item = AllowedCommand { command: entry.clone(), folder: folder.clone(), background };
+    if allowed_by(Some(paths), std::slice::from_ref(&item), &folder, command, background).is_none() {
         return Err(refuse("This command doesn't start with that entry, or holds something that always asks.".to_string()));
     }
     let _write = crate::profile::config::config_write_lock();
     let mut cfg = load_config(paths).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !cfg.always_allowed_commands.contains(&item) {
-        cfg.always_allowed_commands.push(item);
+    let list = &mut cfg.always_allowed_commands;
+    // One that covers less than this is widened, not listed twice.
+    let same = list.iter().position(|e| e.command == item.command && e.folder == item.folder);
+    if same.is_none_or(|i| background && !list[i].background) {
+        match same {
+            Some(i) => list[i].background = true,
+            None => list.push(item),
+        }
         crate::profile::config::save_config(paths, cfg).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
     Ok(())

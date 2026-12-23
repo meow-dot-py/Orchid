@@ -95,7 +95,7 @@ fn test_append_only_messages_heal_torn_tail_and_about_me_snapshot() {
     let paths = RuntimePaths::for_test(tmp.path(), false);
     let id = new_session(&paths, Some("t"));
     let user = |text: &str| {
-        MessageRecord::User(UserMessage { id: new_ulid(), at: "2026-12-09T00:00:00Z".into(), text: text.into(), mentions: vec![] })
+        MessageRecord::User(UserMessage { id: new_ulid(), at: "2026-12-09T00:00:00Z".into(), text: text.into(), mentions: vec![], ..Default::default() })
     };
     append_message(&paths, &id, &user("one")).unwrap();
     // Simulate a crash mid-append.

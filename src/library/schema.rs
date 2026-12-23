@@ -123,8 +123,16 @@ pub struct SessionMeta {
     /// every read, whatever the file says.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incognito: bool,
+    /// Number of the next background process, so an id never comes twice
+    /// (05-agent §20.1). 0: there was none yet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_process: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// An MCP tool the user allowed in one chat (05 §19).
@@ -255,6 +263,28 @@ pub struct ToolCallRecord {
     /// What hooks add to `output` once the tool is done.
     #[serde(skip)]
     pub hook_text: String,
+    /// The background process it started, read or stopped, as the model was
+    /// told (05 §20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessSeen>,
+    /// `check_process` brought something new.
+    #[serde(skip)]
+    pub fresh: bool,
+}
+
+/// A background process as the model knows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessSeen {
+    pub id: String,
+    pub command: String,
+    pub state: crate::processes::State,
+}
+
+/// The `<processes>` note sent with a message (05 §20.5).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProcessesNote {
+    pub text: String,
+    pub processes: Vec<ProcessSeen>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -321,13 +351,16 @@ pub struct ModelRef {
     pub model_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct UserMessage {
     pub id: String,
     pub at: String,
     pub text: String,
     #[serde(default)]
     pub mentions: Vec<String>,
+    /// Kept with the message, so the model reads the same later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes_note: Option<ProcessesNote>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

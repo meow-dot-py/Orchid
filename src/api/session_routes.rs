@@ -161,17 +161,24 @@ pub(crate) async fn keep_ep(State(state): State<AppState>, AxumPath(id): AxumPat
 
 async fn keep(state: AppState, id: String) -> ApiResult<Json<Value>> {
     get_meta(&state.paths, &id).map_err(not_found)?;
+    let saved = || api_err(StatusCode::BAD_REQUEST, "This chat is already saved");
+    // Before anything of it is ended.
+    if state.paths.incognito_chat_dir(&id).is_none() {
+        return Err(saved());
+    }
     // The turn slot keeps turns out, the lock keeps file writes out.
     state.controller.start_turn(&id, &format!("keep-{id}"), false).map_err(|r| api_code(StatusCode::CONFLICT, r.code(), r.message()))?;
+    state.processes.stop_chat(&id, "the chat was kept, which moves its folder", false).await;
     let kept = {
         let lock = state.session_locks.lock_for(&id);
         let _g = lock.lock().await;
+        state.terminals.close_chat(&id).await;
         let (paths, sid) = (state.paths.clone(), id.clone());
         tokio::task::spawn_blocking(move || keep_session(&paths, &sid)).await
     };
     state.controller.end_turn(&id);
     let meta = kept.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| match e {
-        KeepError::NotIncognito => api_err(StatusCode::BAD_REQUEST, "This chat is already saved"),
+        KeepError::NotIncognito => saved(),
         KeepError::NotFound(e) => not_found(e),
         KeepError::Copy(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not keep this chat, so it is still incognito: {e}")),
     })?;
@@ -235,7 +242,7 @@ pub(crate) async fn patch_session_ep(
             return Err(api_code(StatusCode::CONFLICT, "turn_active", "Wait for the answer to finish, or stop it, before changing the linked folder"));
         }
     }
-    let meta = update_meta_with(&state.paths, &id, &body, idle).map_err(|e| match e.kind() {
+    let meta = update_meta_with(&state.paths, &id, &body, state.holds.may_rename(&id)).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => not_found(e),
         _ => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     })?;
@@ -266,8 +273,11 @@ async fn delete(state: AppState, id: String) -> ApiResult<Json<Value>> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    // Before the folder they run in goes (05 §20.4).
+    state.processes.stop_chat(&id, "the chat was closed", false).await;
     let lock = state.session_locks.lock_for(&id);
     let _g = lock.lock().await;
+    state.terminals.close_chat(&id).await;
     let left = match locate(&state.paths, &id) {
         Ok(folder) => {
             state.session_locks.set_deleted_folder(&id, folder);
@@ -285,6 +295,7 @@ async fn delete(state: AppState, id: String) -> ApiResult<Json<Value>> {
         super::io_api_err(&e)
     })?;
     state.requests.forget(&id);
+    state.processes.stop_chat(&id, "the chat was closed", true).await;
     state.bus.forget(&id);
     state.publish("session.deleted", Some(&id), json!({}));
     Ok(Json(json!({ "deleted": true, "files_in_use": left })))

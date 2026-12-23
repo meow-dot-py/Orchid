@@ -241,7 +241,10 @@ test('mcp: the card, allowing a tool in a chat and taking it back, an image, lev
   await send('CALLTOOL mcp__there__echo {"text":"far"}');
   await expect(note.last()).toContainText('Goes to far.example', { timeout: 20_000 });
   await page.getByRole('button', { name: 'Decline' }).click();
-  await expect(page.getByText('Declined').last()).toBeVisible();
+  // What was saved: the card itself says so only until the answer is over.
+  await expect(page.getByText('Cloud answer to: CALLTOOL mcp__there__echo {"text":"far"}')).toBeVisible({ timeout: 20_000 });
+  const saved = await (await request.get(`/api/sessions/${id}`)).json();
+  expect(saved.messages.at(-1).rounds[0].tool_calls[0]).toMatchObject({ name: 'mcp__there__echo', status: 'declined' });
   await expect(composer).toBeVisible({ timeout: 20_000 });
 
   // Levels in this chat, and what it allows.

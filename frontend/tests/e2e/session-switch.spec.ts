@@ -655,7 +655,7 @@ test('user messages render Markdown and math, but prices stay prices', async ({ 
     .toBe(2);
   await page.goto('/');
   await page.getByPlaceholder('Search chats (Ctrl+F)').fill('Markdown chat');
-  await page.getByText('Markdown chat', { exact: true }).click();
+  await page.getByRole('button', { name: /^Markdown chat/ }).click(); // the result, not the row it replaces
   const bubble = page.locator('div.rounded-tr-sm').filter({ hasText: 'costs' });
   await expect(bubble.locator('strong')).toHaveText('bold');
   await expect(bubble).toContainText('$50 and $80');
@@ -1110,6 +1110,8 @@ test('hooks: make, order, see them work, settle a changed file', async ({ page, 
     const lines = page.getByTestId('hook-lines');
     await expect(lines.filter({ hasText: 'Hook · Close a folder' })).toContainText('blocked');
     await expect(page.getByTestId('private-note')).toHaveCount(0);
+    // The saved answer takes the live one's place first, with closed lines.
+    await expect(page.getByTitle('Regenerate response')).toBeVisible();
     await lines.getByText(/Hook · Final check/).click();
     await expect(lines.getByText('GREEN')).toBeVisible();
 

@@ -29,7 +29,7 @@ desktop = ["dep:tao", "dep:wry"]
 
 [dependencies]
 async-stream = "0.3"
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.7", features = ["multipart", "ws"] }
 base64 = "0.22"
 bytes = "1"
 calamine = "0.40"
@@ -54,6 +54,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 similar = "2"
+# Background processes: in their Job Object before they run (05-agent §20.3).
+# rmcp brings the same version.
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "process-group", "kill-on-drop", "creation-flags"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower = { version = "0.5", features = ["util"] }
@@ -75,9 +78,11 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -100,3 +105,4 @@ winresource = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
 rust_xlsxwriter = "0.79"
 tempfile = "3"
+tokio-tungstenite = "0.24"

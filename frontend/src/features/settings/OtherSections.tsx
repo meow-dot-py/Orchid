@@ -297,6 +297,20 @@ function AlwaysAllowedList({ config, onConfigSaved }: { config: AppConfig; onCon
                 <option key={v || 'none'} value={v}>{label}</option>
               ))}
             </select>
+            <label className="shrink-0 flex items-center gap-1 text-[11px] text-obsidian-muted cursor-pointer" title="Off: it still asks when the model wants to leave it running">
+              <input
+                type="checkbox"
+                aria-label={`${e.command} also in the background`}
+                checked={Boolean(e.background)}
+                disabled={busy}
+                onChange={(ev) => {
+                  const on = ev.target.checked;
+                  void save((saved) => saved.map((x) => (same(x, e) ? { ...x, background: on } : x)));
+                }}
+                className="accent-orchid-blue"
+              />
+              Also in the background
+            </label>
             <button type="button" disabled={busy} onClick={() => save((saved) => saved.filter((x) => !same(x, e)))} className="disabled:opacity-50 text-[11px] text-obsidian-muted hover:text-orchid-crimson">
               Remove
             </button>
@@ -360,6 +374,7 @@ export const SHORTCUTS: Array<[string, string]> = [
   ['Ctrl+Shift+F', 'Find in this chat'],
   ['Ctrl+B', 'Toggle sidebar'],
   ['Ctrl+\\', 'Toggle right panel'],
+  ['Ctrl+`', 'Open or close the terminal (the key left of 1)'],
   ['Ctrl+L', 'Focus the message box'],
   ['Enter', 'Send · queue while an answer runs'],
   ['Ctrl+Enter', 'Interrupt the answer and send now'],

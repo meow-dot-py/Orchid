@@ -44,6 +44,8 @@ export interface AppConfig {
   session_defaults: { title: string; preset: string; ctx: number };
   limits?: { queue_max_per_chat?: number } & Record<string, number | undefined>;
   guards?: AgentGuards;
+  /** The user's terminals (05-agent §21). */
+  terminal?: { shell: ShellChoice };
 }
 
 /** Turn-loop guards the user can turn off or tune (05-agent §14). */
@@ -304,6 +306,44 @@ export interface SamplersConfig {
 export interface AllowedCommand {
   command: string;
   folder: string;
+  /** Also when it is to go on in the background (05 §20.2). */
+  background?: boolean;
+}
+
+/** A command the model left running (05-agent §20). `left`: it ended, but
+ *  something it started still runs. */
+export interface BackgroundProcess {
+  id: string;
+  command: string;
+  folder: string;
+  state: 'running' | 'left' | 'ended' | 'stopped';
+  exit_code?: number | null;
+  reason?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+  unread: boolean;
+}
+
+/** `auto`, a found shell's id, or another program. */
+export type ShellChoice = string | { command: string; args: string[] };
+export interface ShellInfo {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+}
+/** One of the user's terminals (05-agent §21). */
+export interface TerminalInfo {
+  id: string;
+  title: string;
+  shell: ShellChoice;
+  state: 'running' | 'ended';
+  exit_code: number | null;
+  /** Something besides the shell runs in it. */
+  busy: boolean;
+  /** False: this shell may write down what is typed, in a chat that shouldn't. */
+  traceless: boolean;
+  windows_build: number | null;
 }
 
 /** Why a call waits: the private files in it, and who would get them. */
@@ -366,6 +406,8 @@ export interface ToolStep {
   allowed_by?: string;
   /** The user's hooks that ran on it (05 §18). */
   hooks?: HookRun[];
+  /** The background process it started, read or stopped (05 §20). */
+  process?: { id: string; command: string; state: string };
   /** delegate calls: the sub-agent run (saved id, rounds, and live state while it runs). */
   agent_id?: string;
   agent_rounds?: number;
@@ -694,6 +736,8 @@ export interface BootstrapPayload {
   engine: EngineStatus;
   sessions: SessionSummary[];
   incognito_sessions?: SessionSummary[];
+  /** The background commands that run now, in all chats (05 §20). */
+  processes?: { session_id: string; process: BackgroundProcess }[];
   /** How Orchid shows this page: `window`, `app`, `browser` or `none`. */
   ui_mode?: string;
   edition?: EditionInfo;

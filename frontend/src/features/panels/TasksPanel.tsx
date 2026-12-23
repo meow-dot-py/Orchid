@@ -1,6 +1,6 @@
 // Tasks panel (spec 05 §8): the session's task list, live, editable. User
 // edits are written back and the model sees them on its next turn.
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type DragEvent } from 'react';
 import { Check, Circle, CircleDot, GripVertical, Plus, X } from 'lucide-react';
 import { api } from '../../api/client';
 import type { TaskItem, TaskList } from '../../api/types';
@@ -39,6 +39,12 @@ export function TasksPanel({
     void save(next);
   };
 
+  /** The gap the mouse is nearest to, over row `i`. */
+  const gapUnder = (e: DragEvent<HTMLElement>, i: number) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return e.clientY < r.top + r.height / 2 ? i : i + 1;
+  };
+
   const save = async (next: TaskItem[]) => {
     try {
       onTasks(await api.putTasks(sessionId, next));
@@ -68,12 +74,13 @@ export function TasksPanel({
           onDragOver={(e) => {
             if (dragFrom === null) return;
             e.preventDefault();
-            const r = e.currentTarget.getBoundingClientRect();
-            setDropAt(e.clientY < r.top + r.height / 2 ? i : i + 1);
+            setDropAt(gapUnder(e, i));
           }}
           onDrop={(e) => {
             e.preventDefault();
-            if (dragFrom !== null && dropAt !== null) move(dragFrom, dropAt);
+            // Asked again, not taken from `dropAt`: after a quick drop that may
+            // not be there yet.
+            if (dragFrom !== null) move(dragFrom, gapUnder(e, i));
             setDragFrom(null);
             setDropAt(null);
           }}

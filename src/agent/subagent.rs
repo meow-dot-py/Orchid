@@ -572,6 +572,7 @@ async fn agent_rounds(
         requests: ctx.requests,
         creds: ctx.creds,
         mcp: ctx.mcp,
+        processes: ctx.processes,
         session_id: ctx.session_id,
         turn_id: ctx.turn_id.clone(),
         mode: TurnMode::Normal,
@@ -623,7 +624,7 @@ async fn agent_rounds(
 
     let schemas: Vec<Value> = meta
         .as_ref()
-        .map(|m| get_active_schemas(&m.permissions, m.plan_mode))
+        .map(|m| get_active_schemas(&m.permissions, m.plan_mode, &cfg.limits, true))
         .unwrap_or_default()
         .into_iter()
         .filter(|s| {
@@ -813,7 +814,7 @@ fn save_transcript(
     if let Some(c) = &plan.changes {
         header["changes"] = c.summary();
     }
-    let user = MessageRecord::User(UserMessage { id: new_ulid(), at: started_at.to_string(), text: user_text.to_string(), mentions: Vec::new() });
+    let user = MessageRecord::User(UserMessage { id: new_ulid(), at: started_at.to_string(), text: user_text.to_string(), mentions: Vec::new(), ..Default::default() });
     let assistant = MessageRecord::Assistant(AssistantMessage {
         id: new_ulid(),
         at: utc_now_iso(),

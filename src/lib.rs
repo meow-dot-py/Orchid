@@ -8,6 +8,8 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod permissions;
 pub mod platform;
+pub mod processes;
 pub mod profile;
 pub mod shell;
+pub mod terminal;
 pub mod tools;

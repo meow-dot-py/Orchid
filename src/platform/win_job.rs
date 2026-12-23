@@ -107,6 +107,33 @@ impl WindowsJobObject {
         }
     }
 
+    /// End everything in it.
+    #[cfg(windows)]
+    pub fn terminate(&self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: the job is ours, and open as long as `self`.
+        let _ = unsafe { TerminateJobObject(HANDLE(self.handle as *mut _), 1) };
+    }
+
+    /// The programs in it now.
+    #[cfg(windows)]
+    pub fn pids(&self) -> Vec<u32> {
+        use std::mem::size_of;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST};
+        const HEAD: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+        // More than fit: the first ones are enough for every use.
+        let mut room = vec![0usize; HEAD + 1024];
+        // SAFETY: `room` is as long as said, and aligned for the struct.
+        unsafe {
+            let _ = QueryInformationJobObject(HANDLE(self.handle as *mut _), JobObjectBasicProcessIdList, room.as_mut_ptr().cast(), (room.len() * size_of::<usize>()) as u32, None);
+            let list = &*room.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let n = (list.NumberOfProcessIdsInList as usize).min(room.len() - HEAD);
+            room[HEAD..HEAD + n].iter().map(|p| *p as u32).collect()
+        }
+    }
+
     pub fn close(&mut self) {
         #[cfg(windows)]
         {

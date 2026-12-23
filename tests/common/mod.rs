@@ -17,6 +17,12 @@ pub fn mcp_stub_exe() -> PathBuf {
     EXE.get_or_init(|| example("mcp_stub")).clone()
 }
 
+/// Path of the programs to leave running of `examples/proc_stub.rs`.
+pub fn proc_stub_exe() -> PathBuf {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| example("proc_stub")).clone()
+}
+
 /// Asks cargo for the artifact path (the target-dir layout is not stable
 /// across cargo versions); a no-op build when it is already up to date.
 fn example(name: &str) -> PathBuf {

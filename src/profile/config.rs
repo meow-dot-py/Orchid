@@ -78,6 +78,13 @@ pub const AGENT_RANGES: &[Range] = &[
     r("limits.delegate_changes_max_chars", 2000, 500000, None, false),
     r("limits.run_python_timeout_s", 1, 3600, None, false),
     r("limits.run_command_timeout_s", 1, 3600, None, false),
+    r("limits.background_max", 1, 50, Some("none"), false),
+    r("limits.background_max_min", 1, 10080, Some("no limit"), false),
+    r("limits.background_max_wait_s", 5, 900, None, false),
+    r("limits.background_first_wait_s", 1, 30, Some("don't wait"), false),
+    r("limits.background_output_kb", 16, 8192, None, false),
+    r("limits.terminal_max", 1, 32, None, false),
+    r("limits.terminal_scrollback_kb", 64, 8192, None, false),
     r("limits.hook_timeout_s", 1, 3600, None, false),
     r("limits.hook_output_max_chars", 200, 20000, None, false),
     r("limits.hook_continues", 1, 5, Some("off"), false),
@@ -150,6 +157,18 @@ pub struct Limits {
     pub read_file_max_lines: usize,
     pub run_python_timeout_s: u64,
     pub run_command_timeout_s: u64,
+    /// Background processes (05 §20): how many at once in all chats, for how
+    /// long, the longest wait of one check and of a start, and how much of
+    /// each one's output is kept.
+    pub background_max: usize,
+    pub background_max_min: u64,
+    pub background_max_wait_s: u64,
+    pub background_first_wait_s: u64,
+    pub background_output_kb: usize,
+    /// Terminals (05 §21): how many at once, and what each keeps of its
+    /// output for a page that comes back.
+    pub terminal_max: usize,
+    pub terminal_scrollback_kb: usize,
     pub subprocess_stdout_max_bytes: usize,
     pub subprocess_stderr_max_bytes: usize,
     pub calc_timeout_s: u64,
@@ -230,6 +249,13 @@ pub struct DownloadsCfg {
     pub disk_margin_mb: u64,
 }
 
+/// The user's terminals (05-agent §21).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TerminalCfg {
+    /// `auto`, the id of a shell found on this PC, or `{command, args}`.
+    pub shell: crate::terminal::shells::Choice,
+}
+
 /// The fit estimate's allowances (04-inference §3.3) and the benchmark length
 /// (§3.5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,6 +294,7 @@ pub struct AppConfig {
     pub fit_estimate: FitEstimate,
     /// Opt-in downloads (04-inference §2.5).
     pub downloads: DownloadsCfg,
+    pub terminal: TerminalCfg,
     /// When a local model's projector loads unless the model says
     /// (`always` or `when_needed`, 04-inference §2.4).
     pub vision_load_default: String,

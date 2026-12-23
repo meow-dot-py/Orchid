@@ -1704,13 +1704,13 @@ fn test_web_tool_descriptions_and_off_gating() {
     let mut perms = PermissionMap::default();
     perms.insert("web_search".into(), PermissionLevel::Off);
     perms.insert("fetch_url".into(), PermissionLevel::Off);
-    let off_schemas = get_active_schemas(&perms, false);
+    let off_schemas = get_active_schemas(&perms, false, &Default::default(), false);
     assert!(!off_schemas.iter().any(|s| s["function"]["name"] == "web_search"));
     assert!(!off_schemas.iter().any(|s| s["function"]["name"] == "fetch_url"));
 
     perms.insert("web_search".into(), PermissionLevel::Ask);
     perms.insert("fetch_url".into(), PermissionLevel::Auto);
-    let on_schemas = get_active_schemas(&perms, false);
+    let on_schemas = get_active_schemas(&perms, false, &Default::default(), false);
     let ws = on_schemas.iter().find(|s| s["function"]["name"] == "web_search").expect("web_search schema");
     let fu = on_schemas.iter().find(|s| s["function"]["name"] == "fetch_url").expect("fetch_url schema");
     let ws_desc = ws["function"]["description"].as_str().unwrap();
@@ -1815,7 +1815,7 @@ async fn test_phase_7_12_schemas_subagent_provenance_and_max_rounds() {
     let mut perms = PermissionMap::default();
     perms.insert("web_search".into(), PermissionLevel::Auto);
     perms.insert("fetch_url".into(), PermissionLevel::Auto);
-    let schemas = get_active_schemas(&perms, false);
+    let schemas = get_active_schemas(&perms, false, &Default::default(), false);
     let fu = schemas.iter().find(|s| s["function"]["name"] == "fetch_url").unwrap();
     let fu_props = &fu["function"]["parameters"]["properties"];
     assert!(fu_props.get("offset").is_some() && fu_props.get("max_chars").is_some(), "{fu}");
@@ -2206,7 +2206,7 @@ async fn test_always_allowed_commands_phase_8_2() {
     // A bad entry already in the file doesn't block other saves, and is
     // skipped when matching.
     let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
-    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "python".into(), folder: "*".into() });
+    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "python".into(), folder: "*".into(), background: false });
     save_config(&h.paths, cfg.clone()).unwrap();
     let full = serde_json::to_value(&cfg).unwrap();
     assert_eq!(put(full).await.status(), 200, "Settings sends the whole config back");
@@ -2315,7 +2315,7 @@ async fn test_always_allowed_commands_phase_8_2() {
     // A listed program still asks when the command installs; run_python
     // never uses the list, and Always allow is refused on its card.
     let mut cfg = orchid::profile::config::load_config(&h.paths).unwrap();
-    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "winget".into(), folder: "*".into() });
+    cfg.always_allowed_commands.push(orchid::tools::exec_web::allow_list::AllowedCommand { command: "winget".into(), folder: "*".into(), background: false });
     save_config(&h.paths, cfg).unwrap();
     let other = h.new_session(json!({ "permissions": { "shell": "ask", "run_python": "ask" } })).await;
     h.mock.script.lock().unwrap().extend([

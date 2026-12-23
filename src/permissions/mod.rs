@@ -148,6 +148,8 @@ struct ApprovalEntry {
     group: String,
     /// The command a `run_command` approval would run (for Always allow).
     command: Option<String>,
+    /// And whether it would go on in the background.
+    background: bool,
     /// What "in this chat" can mean on a private-file card (05-agent §5.1).
     in_chat: Vec<String>,
     /// Which of those the user picked.
@@ -357,6 +359,7 @@ impl ExecutionController {
                 session_id: session_id.to_string(),
                 group: group.to_string(),
                 command: None,
+                background: false,
                 in_chat: Vec::new(),
                 picked: None,
                 tx: Some(tx),
@@ -368,19 +371,19 @@ impl ExecutionController {
         }
     }
 
-    pub fn set_approval_command(&self, approval_id: &str, command: &str) {
+    pub fn set_approval_command(&self, approval_id: &str, command: &str, background: bool) {
         if let Some(e) = self.inner.lock().unwrap().approvals.get_mut(approval_id) {
-            e.command = Some(command.to_string());
+            (e.command, e.background) = (Some(command.to_string()), background);
         }
     }
 
     /// The session and command of a `run_command` approval still waiting in
-    /// `turn_id`'s session.
-    pub fn pending_approval_command(&self, turn_id: &str, approval_id: &str) -> Option<(String, Option<String>)> {
+    /// `turn_id`'s session, and whether it is for the background.
+    pub fn pending_approval_command(&self, turn_id: &str, approval_id: &str) -> Option<(String, Option<String>, bool)> {
         let sid = self.session_of_turn(turn_id)?;
         let guard = self.inner.lock().unwrap();
         let e = guard.approvals.get(approval_id).filter(|e| e.session_id == sid && e.tx.is_some())?;
-        Some((sid.clone(), e.command.clone()))
+        Some((sid.clone(), e.command.clone(), e.background))
     }
 
     /// What the card offers to remember: `file`, `folder`.

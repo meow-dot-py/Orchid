@@ -103,9 +103,16 @@ pub fn all_tool_defs() -> Vec<ToolDef> {
         ToolDef::own(
             "run_command",
             "shell",
-            "Execute a PowerShell command (30s timeout). It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (python app.py, not python files/app.py). $env:ORCHID_FILES is the full path of files/.",
+            "Execute a PowerShell command. It runs in the linked folder (@/) if one is linked, else inside files/: name paths from there, without the @/ or files/ prefix (python app.py, not python files/app.py). $env:ORCHID_FILES is the full path of files/. It is ended after {timeout}s.",
             true,
         ),
+        ToolDef::own(
+            crate::agent::processes::CHECK,
+            "shell",
+            "New output and state of a background command. Waits wait_s seconds (default 5, at most {max_wait}) unless it ends or prints wait_for first.",
+            false,
+        ),
+        ToolDef::own(crate::agent::processes::STOP, "shell", "End a background command and all it started.", false),
         ToolDef::own(
             "run_python",
             "run_python",
@@ -369,6 +376,17 @@ fn tool_parameters(name: &str) -> Value {
             "properties": { "command": { "type": "string" } },
             "required": ["command"]
         }),
+        crate::agent::processes::CHECK => json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "wait_s": { "type": "integer" },
+                "wait_for": { "type": "string", "description": "Plain text" },
+                "offset": { "type": "integer", "description": "Read again from this position" }
+            },
+            "required": ["id"]
+        }),
+        crate::agent::processes::STOP => json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
         "run_python" => json!({
             "type": "object",
             "properties": { "code": { "type": "string" } },
@@ -396,20 +414,32 @@ fn tool_parameters(name: &str) -> Value {
     }
 }
 
-pub fn get_active_schemas(session_perms: &PermissionMap, plan_mode: bool) -> Vec<Value> {
+/// What `run_command` says about the background, when the model has it.
+const BACKGROUND_HINT: &str = " For a server, a watcher or anything longer, pass background: true: it returns an id (p1) and goes on.";
+
+/// The tools a model gets. `sub_agent`: without background processes.
+pub fn get_active_schemas(session_perms: &PermissionMap, plan_mode: bool, limits: &crate::profile::config::Limits, sub_agent: bool) -> Vec<Value> {
+    let background = !sub_agent && limits.background_max > 0;
     let mut defs = all_tool_defs();
     defs.sort_by(|a, b| a.name.cmp(&b.name));
     defs.into_iter()
         .filter(|td| {
             effective_permission(&td.group, session_perms, plan_mode) != PermissionLevel::Off
         })
+        .filter(|td| background || !matches!(&*td.name, crate::agent::processes::CHECK | crate::agent::processes::STOP))
         .map(|td| {
+            let mut description = td.description.replace("{timeout}", &limits.run_command_timeout_s.to_string()).replace("{max_wait}", &limits.background_max_wait_s.to_string());
+            let mut parameters = tool_parameters(&td.name);
+            if background && td.name == "run_command" {
+                description.push_str(BACKGROUND_HINT);
+                parameters["properties"]["background"] = json!({ "type": "boolean" });
+            }
             json!({
                 "type": "function",
                 "function": {
                     "name": td.name,
-                    "description": td.description,
-                    "parameters": tool_parameters(&td.name),
+                    "description": description,
+                    "parameters": parameters,
                 }
             })
         })
@@ -430,7 +460,7 @@ pub fn truncate_output(text: &str, max_chars: usize) -> String {
     )
 }
 
-fn format_with_commas(n: usize) -> String {
+pub(crate) fn format_with_commas(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (idx, ch) in s.chars().rev().enumerate() {
@@ -470,6 +500,9 @@ pub fn build_approval_preview(
             let of = |install: bool| flags.iter().filter(|f| (f.kind == "install") == install).map(|f| f.label.clone()).collect::<Vec<_>>();
             let mut v = json!({ "kind": kind, "risky": of(false), "installs": of(true) });
             v[key] = json!(text);
+            if crate::agent::processes::in_background(name, args) {
+                v["background"] = json!(true);
+            }
             if name == "run_command" {
                 // The entry Always allow would save, if it can (05 §5).
                 let r = exec_web::allow_list::rules(Some(paths));
@@ -664,7 +697,7 @@ pub async fn dispatch_tool_with(
         }
         // Run by the turn itself (it needs the engine, keys and events).
         "load_skill" => crate::profile::skills::load_skill_tool(paths, session_id, args).map(|text| json!({ "output": text })),
-        "list_models" | "delegate" | "ask_user" => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
+        "list_models" | "delegate" | "ask_user" | crate::agent::processes::CHECK | crate::agent::processes::STOP => return json!({ "output": format!("{name} runs inside the turn"), "error": true }),
         _ => return json!({ "output": format!("Unknown tool: {name}"), "error": true }),
     };
 

@@ -216,7 +216,7 @@ fn test_plan_mode_non_destructive_overlay_and_sorted_schemas() {
     assert_eq!(effective_permission("calc", &perms, true), "auto");
     assert_eq!(perms.get("shell").copied(), Some(PermissionLevel::Auto));
 
-    let schemas = get_active_schemas(&perms, true);
+    let schemas = get_active_schemas(&perms, true, &Default::default(), false);
     let names: Vec<String> = schemas
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap().to_string())

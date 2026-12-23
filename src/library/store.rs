@@ -252,6 +252,7 @@ pub fn create_session_in(paths: &RuntimePaths, req: NewSession<'_>, incognito: b
         incognito,
         mcp_allowed: Vec::new(),
         mcp_confirmed: Vec::new(),
+        next_process: 0,
         extra: Map::new(),
     };
     meta.model.provider = provider_of(paths, &meta.model.model_id);

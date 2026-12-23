@@ -29,6 +29,8 @@ pub(crate) struct ScanDirReq {
 }
 
 pub(crate) async fn bootstrap_ep(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    // First: what changes while the rest is read comes again as an event.
+    let event_seq = state.bus.last_seq();
     let cfg = load_config(&state.paths)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let reg = load_models(&state.paths)
@@ -65,6 +67,7 @@ pub(crate) async fn bootstrap_ep(State(state): State<AppState>) -> ApiResult<Jso
         "engine": engine_st,
         "sessions": sessions,
         "incognito_sessions": list_incognito(&state.paths),
+        "processes": state.processes.all_running().iter().map(|p| json!({ "session_id": p.session_id, "process": p.json() })).collect::<Vec<_>>(),
         "ui_mode": state.instance.mode.lock().map(|m| m.clone()).unwrap_or_default(),
         "edition": edition,
         "fallback_samplers": SamplerProfile::default(),
@@ -72,7 +75,7 @@ pub(crate) async fn bootstrap_ep(State(state): State<AppState>) -> ApiResult<Jso
         "provider_presets": crate::inference::providers::presets()["presets"],
         "offline": cfg.offline,
         "api_version": super::API_VERSION,
-        "event_seq": state.bus.last_seq(),
+        "event_seq": event_seq,
         "damaged_sessions": damaged_folders(&state.paths)
             .iter()
             .map(|p| to_slash_string(p))

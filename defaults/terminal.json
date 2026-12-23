@@ -1,0 +1,62 @@
+{
+  "shells": [
+    {
+      "id": "pwsh",
+      "name": "PowerShell 7",
+      "os": "windows",
+      "paths": ["%ProgramFiles%\\PowerShell\\7\\pwsh.exe", "pwsh.exe"],
+      "args": ["-NoLogo", "-NoExit", "-Command", "Set-Location -LiteralPath '{folder}'{private}"],
+      "private": "; Set-PSReadLineOption -HistorySaveStyle SaveNothing"
+    },
+    {
+      "id": "powershell",
+      "name": "Windows PowerShell",
+      "os": "windows",
+      "paths": ["%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"],
+      "args": ["-NoLogo", "-NoExit", "-Command", "Set-Location -LiteralPath '{folder}'{private}"],
+      "private": "; Set-PSReadLineOption -HistorySaveStyle SaveNothing"
+    },
+    {
+      "id": "cmd",
+      "name": "Command Prompt",
+      "os": "windows",
+      "paths": ["%SystemRoot%\\System32\\cmd.exe"],
+      "private": ""
+    },
+    {
+      "id": "git-bash",
+      "name": "Git Bash",
+      "os": "windows",
+      "paths": ["%ProgramFiles%\\Git\\bin\\bash.exe", "%LOCALAPPDATA%\\Programs\\Git\\bin\\bash.exe"],
+      "beside": { "program": "git.exe", "path": "..\\bin\\bash.exe" },
+      "args": ["--login", "-i"],
+      "env": { "TERM": "xterm-256color", "CHERE_INVOKING": "1" },
+      "private_env": { "HISTFILE": "" },
+      "may_still_write": true
+    },
+    {
+      "id": "wsl",
+      "name": "WSL",
+      "os": "windows",
+      "paths": ["%SystemRoot%\\System32\\wsl.exe"],
+      "needs": "wsl_distribution"
+    },
+    {
+      "id": "login",
+      "name": "Your shell",
+      "os": "unix",
+      "paths": ["%SHELL%"],
+      "env": { "TERM": "xterm-256color", "COLORTERM": "truecolor" },
+      "private_env": { "HISTFILE": "" },
+      "may_still_write": true
+    },
+    {
+      "id": "sh",
+      "name": "sh",
+      "os": "unix",
+      "paths": ["/bin/sh"],
+      "env": { "TERM": "xterm-256color", "COLORTERM": "truecolor" },
+      "private_env": { "HISTFILE": "" }
+    }
+  ]
+}

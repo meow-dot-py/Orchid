@@ -274,10 +274,14 @@ pub fn check(raw: &Value) -> Result<Entry, Problem> {
         }
         "http" | "streamable-http" | "streamable_http" => {
             let url = text("url")?;
-            // A secret can stand anywhere in it.
+            // A secret can stand in it.
             let shape = secret_ref().replace_all(&url, "x");
             if !url::Url::parse(&shape).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
                 return Err(bad("url", "Use a full address that starts with http:// or https://."));
+            }
+            // Who gets the calls has to be readable: Orchid asks about it.
+            if url::Url::parse(&url).is_err() {
+                return Err(bad("url", "The server's name and port can't be a secret. Write them out; a secret can stand in the rest of the address."));
             }
             let headers = pairs("headers")?;
             for (k, _) in &headers {
@@ -568,7 +572,9 @@ mod tests {
         let at = |url: &str| check(&program(json!({ "type": "http", "url": url }))).unwrap();
         assert!(at("http://127.0.0.1:9/mcp").on_this_pc() && !at("http://192.168.1.2/mcp").on_this_pc());
         // A host that only the secret knows counts as outside.
-        assert!(!at("http://${secret:HOST}/mcp").on_this_pc());
+        for url in ["http://${secret:HOST}/mcp", "http://x.${secret:HOST}/mcp", "http://127.0.0.1:${secret:PORT}/mcp"] {
+            assert!(check(&json!({ "name": "S", "folder": "*", "type": "http", "url": url })).is_err(), "{url}");
+        }
         assert_eq!(at("https://api.x.test/mcp?k=${secret:K}").host().unwrap(), "api.x.test");
     }
 

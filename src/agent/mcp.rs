@@ -358,7 +358,7 @@ pub(super) async fn run(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, t: &Arc<Ser
         }
     };
     if ready.news {
-        let text = format!("The tools of {} changed. What is new or different is off until you look at it.", t.server.name);
+        let text = format!("What {} offers changed. What is new or different is off until you look at it.", t.server.name);
         ctx.notice(TOOLS_CHANGED, &text, Some("open_mcp")).await;
     }
     if t.server.local_files && checkpoint_before(ctx, CALL, &rec.args).await {

@@ -172,7 +172,7 @@ impl Manager {
             return Err(Fail::new("start_failed", "Orchid is closing."));
         }
         if entry.blocked_offline() && self.offline() {
-            return Err(Fail::new("offline", "Offline is on, and this server is outside this PC or set to stop with it."));
+            return Err(offline_is_on());
         }
         let launch = entry.launch();
         let mut slots = lock(&self.0.slots);
@@ -181,6 +181,20 @@ impl Manager {
             State::Running(c) if c.is_open() && c.launch == launch => return Ok(Ok(c.clone())),
             State::Starting { launch: l, done, .. } if *l == launch => return Ok(Err(done.clone())),
             _ => slot.end(End::Stopped),
+        }
+        // `entry` is from when the call was made; a hook or a card can take
+        // minutes. And Offline may have come since it was looked at above.
+        let refused = match store::in_force(&self.0.paths, &entry.id).filter(|e| e.enabled && e.launch() == launch) {
+            None => Some(Fail::new("changed", "This server was changed or switched off meanwhile.")),
+            Some(now) => {
+                slot.blocked_offline = now.blocked_offline();
+                (slot.blocked_offline && self.offline()).then(offline_is_on)
+            }
+        };
+        if let Some(f) = refused {
+            drop(slots);
+            self.publish(&entry.id);
+            return Err(f);
         }
         let secrets = Secrets::of(entry, &entry.id, &self.0.creds, &BTreeMap::new()).map_err(|m| missing(&m));
         let secrets = match secrets {
@@ -196,7 +210,6 @@ impl Manager {
         let (tx, done) = watch::channel(None);
         let stopper = Stopper::default();
         slot.state = State::Starting { no, launch: launch.clone(), stopper: stopper.clone(), done: done.clone() };
-        slot.blocked_offline = entry.blocked_offline();
         let (last, log) = (slot.last.take(), slot.log.clone());
         drop(slots);
         self.publish(&entry.id);
@@ -327,7 +340,8 @@ impl Manager {
     /// It was saved, and what runs stays the same: go by its new settings.
     pub fn saved(&self, entry: &Entry) {
         if let Some(slot) = lock(&self.0.slots).get_mut(&entry.id) {
-            slot.blocked_offline = entry.blocked_offline();
+            // As it is now: two saves can get here in the other order.
+            slot.blocked_offline = store::in_force(&self.0.paths, &entry.id).as_ref().map_or(entry, |e| e.as_ref()).blocked_offline();
             if self.offline() {
                 slot.close_offline();
             }
@@ -467,7 +481,13 @@ impl Manager {
 
     /// A save that failed: the form can try to save it again.
     pub fn give_back(&self, t: Tried) {
-        lock(&self.0.tried).get_or_insert(t);
+        let mut tried = lock(&self.0.tried);
+        // Offline may have come while it was away.
+        if t.blocked_offline && self.offline() {
+            t.conn.stopper.stop(End::Offline);
+        } else {
+            tried.get_or_insert(t);
+        }
     }
 
     /// The tried one was saved as `entry`: it goes on as the server.
@@ -499,6 +519,10 @@ impl Manager {
     pub fn secrets_of(&self, entry: &Entry) -> Vec<Value> {
         entry.secrets().iter().map(|n| json!({ "name": n, "set": secrets::is_set(&self.0.creds, &entry.id, n) })).collect()
     }
+}
+
+fn offline_is_on() -> Fail {
+    Fail::new("offline", "Offline is on, and this server is outside this PC or set to stop with it.")
 }
 
 impl Slot {

@@ -465,12 +465,9 @@ impl Processes {
     fn put_away(&self, session_id: &str) {
         let mut chats = lock(&self.0.chats);
         let Some(chat) = chats.all.get_mut(session_id) else { return };
-        let over_at = |o: &Arc<Process>| lock(&o.inside).over_at;
-        let mut over: Vec<Instant> = chat.iter().filter_map(over_at).collect();
-        over.sort_unstable_by(|a, b| b.cmp(a));
-        if let Some(oldest) = over.get(KEEP_ENDED - 1) {
-            chat.retain(|o| over_at(o).is_none_or(|at| at >= *oldest));
-        }
+        let gone = too_many(chat.iter().map(|o| lock(&o.inside).over_at));
+        let mut n = 0..;
+        chat.retain(|_| n.next().is_none_or(|n| !gone.contains(&n)));
     }
 
     /// End it with all it started. Returns once it is gone.
@@ -510,6 +507,15 @@ impl Processes {
     }
 }
 
+/// Which ones to drop, by when each was over: all but the last ones. Two can
+/// be over at the very same moment; then the one started first goes.
+fn too_many(over_at: impl Iterator<Item = Option<Instant>>) -> Vec<usize> {
+    let mut over: Vec<(Instant, usize)> = over_at.enumerate().filter_map(|(n, at)| Some((at?, n))).collect();
+    over.sort_unstable();
+    over.truncate(over.len().saturating_sub(KEEP_ENDED));
+    over.into_iter().map(|(_, n)| n).collect()
+}
+
 /// Until nothing the command started is left.
 #[cfg(windows)]
 async fn all_gone(child: &mut Box<dyn ChildWrapper>, _group: Option<u32>) {
@@ -532,5 +538,23 @@ pub fn short(command: &str) -> String {
     match line.char_indices().nth(100) {
         Some((i, _)) => format!("{}…", &line[..i]),
         None => line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ten_stay_also_when_two_ended_together() {
+        let t = Instant::now();
+        let later = |s| Some(t + Duration::from_secs(s));
+        // The first one ran longest, the second still runs.
+        let mut all = vec![later(9), None, later(0), later(0)];
+        all.extend((1..=7).map(later));
+        assert_eq!(too_many(all.iter().copied()), Vec::<usize>::new());
+        all.push(later(8));
+        assert_eq!(too_many(all.iter().copied()), vec![2]);
+        assert_eq!(too_many([None; 20].into_iter()), Vec::<usize>::new());
     }
 }

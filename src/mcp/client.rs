@@ -119,6 +119,9 @@ impl Log {
 pub struct Launch {
     /// With the secrets in it.
     pub place: Place,
+    /// Of the address as the user wrote it: what they were told and asked
+    /// about went by that.
+    pub origin: Option<url::Origin>,
     pub secrets: Arc<Secrets>,
     pub limit: Duration,
     pub connect_timeout: Duration,
@@ -540,8 +543,11 @@ async fn keep_log(mut from: impl tokio::io::AsyncRead + Unpin, log: Log, secrets
 fn reach(l: &Launch, redirect: &Redirect) -> Result<StreamableHttpClientTransport<reqwest::Client>, Fail> {
     let Place::Address { url, headers } = &l.place else { unreachable!("only for addresses") };
     let no = |why: String| Fail::new("start_failed", l.secrets.blank(&why));
-    if url::Url::parse(url).is_err() {
+    let Ok(filled) = url::Url::parse(url) else {
         return Err(no("With its secrets filled in, this is not an address.".into()));
+    };
+    if l.origin.as_ref().is_some_and(|o| *o != filled.origin()) {
+        return Err(no("With its secrets filled in, this address leads to another server than the one it names.".into()));
     }
     let noted = redirect.clone();
     // The system's proxy would see calls to this PC, and a redirect would

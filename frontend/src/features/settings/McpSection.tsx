@@ -37,6 +37,7 @@ const text = (e: unknown) => (e instanceof Error ? e.message : String(e));
 interface Accept {
   accept?: { name: string; hash: string }[];
   accept_instructions?: boolean;
+  forget?: string[];
 }
 interface Pasted {
   entry: McpEntry;
@@ -160,7 +161,11 @@ export function McpSection({ config, linkedFolder, keiki, onToast }: { config: A
                 <span className="flex items-center gap-2 text-xs text-obsidian-text">
                   {s.entry.name}
                   <span className={`text-[11px] ${STATE[s.state][1]}`}>{STATE[s.state][0]}</span>
-                  {(s.tools || []).some((t) => t.state === 'new' || t.state === 'changed') && <span className="text-[11px] text-orchid-amber">Its tools changed</span>}
+                  {(s.tools || []).some((t) => t.state === 'new' || t.state === 'changed') ? (
+                    <span className="text-[11px] text-orchid-amber">Its tools changed</span>
+                  ) : (
+                    s.new_instructions !== undefined && <span className="text-[11px] text-orchid-amber">Its instructions changed</span>
+                  )}
                 </span>
                 <span className="block truncate text-[11px] text-obsidian-muted">
                   {s.on_this_pc ? 'On this PC' : <span className="text-violet-300">{hostOf(s.entry)}</span>} · {count(s)} · {folderLabel(s.entry.folder)}
@@ -328,6 +333,7 @@ function ServerPage({
         busy={busy}
         onSave={set}
         onAccept={(tools, instructions) => onChange(e, { accept: tools.map(({ name, hash }) => ({ name, hash })), accept_instructions: instructions })}
+        onForget={(tools) => onChange(e, { forget: tools.map((t) => t.name) })}
       />
       <section className="space-y-3.5">
         <div className="flex flex-wrap items-end gap-4">

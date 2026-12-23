@@ -553,6 +553,24 @@ impl Drop for Unwritable {
     }
 }
 
+/// Nothing to accept, nothing said.
+#[tokio::test]
+async fn a_tool_that_is_gone_is_no_news() {
+    let h = H::new().await;
+    let stub = Stub::new(json!({ "tools": tools(&["echo", "other"]) }));
+    let saved = serve(&h, &stub, "One", json!({})).await;
+    let sid = plain_chat(&h).await;
+    h.act(id(&saved), "stop").await;
+    stub.set(json!({ "tools": tools(&["echo"]) }));
+    for (tool, want) in [("echo", "done"), ("other", "blocked")] {
+        let (_, fin) = turn_with(&h, &sid, json!([]), vec![use_tool(Way::Full, &format!("mcp__one__{tool}"), json!({}))], yes()).await;
+        assert_eq!(the_call(&fin)["status"], want, "{fin}");
+        assert_eq!(output(&fin).contains("no longer has"), want == "blocked", "{fin}");
+    }
+    assert_eq!(calls(&stub).len(), 1);
+    assert!(h.events.lock().unwrap().iter().all(|e| e["data"]["code"] != "mcp_tools_changed"));
+}
+
 /// Orchid's copy can't be written: the change is still seen, each time.
 #[tokio::test]
 async fn a_changed_tool_and_a_full_disk() {

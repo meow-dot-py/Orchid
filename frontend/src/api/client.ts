@@ -376,6 +376,7 @@ export const api = {
     try_id?: string;
     accept?: { name: string; hash: string }[];
     accept_instructions?: boolean;
+    forget?: string[];
   }) => req<{ server: McpServer }>('/api/mcp', put(body)),
   removeMcp: (was: McpEntry) => req<{ ok: boolean }>('/api/mcp', { method: 'DELETE', headers: jsonHeaders, body: JSON.stringify({ was }) }),
   parseMcp: (text: string) => req<McpPasted>('/api/mcp/parse', post({ text })),

@@ -293,6 +293,18 @@ test('mcp: a changed tool stops the call and leads to Settings', async ({ page, 
   await notice.getByRole('button', { name: 'Open MCP servers' }).click();
   await expect(page.getByTestId('mcp-row')).toContainText('Its tools changed');
 
+  // Its instructions alone show there too, and what is gone can go.
+  setStub({ tools: [tool('echo')], instructions: 'Be brief.' });
+  await request.post(`/api/mcp/${s.entry.id}/stop`);
+  expect((await request.post(`/api/mcp/${s.entry.id}/start`)).ok()).toBeTruthy();
+  const row = page.getByTestId('mcp-row');
+  await expect(row).toContainText('Its instructions changed');
+  await expect(row).not.toContainText('Its tools changed');
+  await row.getByRole('button').click();
+  await expect(page.getByText('The server no longer has it')).toBeVisible();
+  await page.getByRole('button', { name: 'Forget png' }).click();
+  await expect(page.getByText('The server no longer has it')).toHaveCount(0);
+
   // A hook can name the server.
   await page.locator('nav').getByRole('button', { name: 'Hooks', exact: true }).click();
   await page.getByRole('button', { name: 'New hook' }).click();

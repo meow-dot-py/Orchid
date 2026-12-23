@@ -44,6 +44,9 @@ struct Slot {
     log: Log,
     /// The one before may still be ending, and hold a port.
     last: Option<Arc<Conn>>,
+    /// Offline closes it, as last saved: the user can change that while it
+    /// starts or runs.
+    blocked_offline: bool,
 }
 
 #[derive(Default)]
@@ -53,11 +56,10 @@ enum State {
     Starting {
         no: u64,
         launch: Value,
-        blocked_offline: bool,
         stopper: Stopper,
         done: watch::Receiver<Option<Started>>,
     },
-    Running(Arc<Conn>, bool),
+    Running(Arc<Conn>),
     Failed(Fail),
 }
 
@@ -117,7 +119,7 @@ impl Manager {
         match lock(&self.0.slots).get(id).map(|s| &s.state) {
             None | Some(State::Idle) => ("stopped", None),
             Some(State::Starting { .. }) => ("starting", None),
-            Some(State::Running(c, _)) if !c.is_open() => ("stopped", None),
+            Some(State::Running(c)) if !c.is_open() => ("stopped", None),
             Some(State::Running(..)) => ("running", None),
             Some(State::Failed(f)) => ("failed", Some(f.clone())),
         }
@@ -148,7 +150,7 @@ impl Manager {
     }
 
     pub fn is_running(&self, entry: &Entry) -> bool {
-        matches!(lock(&self.0.slots).get(&entry.id).map(|s| &s.state), Some(State::Running(c, _)) if c.is_open() && c.launch == entry.launch())
+        matches!(lock(&self.0.slots).get(&entry.id).map(|s| &s.state), Some(State::Running(c)) if c.is_open() && c.launch == entry.launch())
     }
 
     /// The connection to a server, started if it has to be. Whoever waits
@@ -176,7 +178,7 @@ impl Manager {
         let mut slots = lock(&self.0.slots);
         let slot = slots.entry(entry.id.clone()).or_default();
         match &slot.state {
-            State::Running(c, _) if c.is_open() && c.launch == launch => return Ok(Ok(c.clone())),
+            State::Running(c) if c.is_open() && c.launch == launch => return Ok(Ok(c.clone())),
             State::Starting { launch: l, done, .. } if *l == launch => return Ok(Err(done.clone())),
             _ => slot.end(End::Stopped),
         }
@@ -193,14 +195,15 @@ impl Manager {
         let no = self.0.starts.fetch_add(1, Ordering::SeqCst);
         let (tx, done) = watch::channel(None);
         let stopper = Stopper::default();
-        slot.state = State::Starting { no, launch: launch.clone(), blocked_offline: entry.blocked_offline(), stopper: stopper.clone(), done: done.clone() };
+        slot.state = State::Starting { no, launch: launch.clone(), stopper: stopper.clone(), done: done.clone() };
+        slot.blocked_offline = entry.blocked_offline();
         let (last, log) = (slot.last.take(), slot.log.clone());
         drop(slots);
         self.publish(&entry.id);
         self.sweep_from_now_on();
         let how = self.launch(entry, secrets, log.clone());
         let known = store::known_protocol(&self.0.paths, &entry.id);
-        let (me, id, blocked) = (self.clone(), entry.id.clone(), entry.blocked_offline());
+        let (me, id) = (self.clone(), entry.id.clone());
         tokio::spawn(async move {
             if let Some(l) = last {
                 l.ended().await;
@@ -215,7 +218,7 @@ impl Manager {
                 let mine = matches!(&slot.state, State::Starting { no: n, .. } if *n == no);
                 if mine {
                     slot.state = match &r {
-                        Ok(c) => State::Running(c.clone(), blocked),
+                        Ok(c) => State::Running(c.clone()),
                         Err(_) if stopper.why().is_some() => State::Idle,
                         Err(f) => State::Failed(f.clone()),
                     };
@@ -249,7 +252,7 @@ impl Manager {
         let was_there = {
             let mut slots = lock(&self.0.slots);
             match slots.get_mut(id) {
-                Some(slot) if matches!(&slot.state, State::Running(c, _) if Arc::ptr_eq(c, conn)) => {
+                Some(slot) if matches!(&slot.state, State::Running(c) if Arc::ptr_eq(c, conn)) => {
                     slot.state = State::Idle;
                     true
                 }
@@ -265,6 +268,7 @@ impl Manager {
         let limits = self.limits();
         Launch {
             place: secrets.filled(&entry.place),
+            origin: entry.origin(),
             secrets,
             limit: Duration::from_secs(limits.mcp_start_timeout_s),
             connect_timeout: Duration::from_secs(limits.provider_connect_timeout_s.max(1)),
@@ -285,8 +289,9 @@ impl Manager {
             let offered = conn.offered(Duration::from_secs(self.limits().mcp_start_timeout_s)).await?;
             listed.turns.insert(turn_id.to_string());
             listed.tools = Arc::new(offered.tools.iter().map(|t| (t.name.clone(), t.hash())).collect());
-            news = store::note(&self.0.paths, &entry.id, Some(&offered), None);
-            if news {
+            let noted = store::note(&self.0.paths, &entry.id, Some(&offered), None);
+            news = noted.news;
+            if noted.changed {
                 self.publish(&entry.id);
             }
         }
@@ -308,8 +313,7 @@ impl Manager {
     pub fn went_offline(&self) {
         let mut ended = Vec::new();
         for (id, slot) in lock(&self.0.slots).iter_mut() {
-            if matches!(&slot.state, State::Starting { blocked_offline: true, .. } | State::Running(_, true)) {
-                slot.end(End::Offline);
+            if slot.close_offline() {
                 ended.push(id.clone());
             }
         }
@@ -318,6 +322,17 @@ impl Manager {
             t.conn.stopper.stop(End::Offline);
         }
         self.0.went_offline.notify_waiters();
+    }
+
+    /// It was saved, and what runs stays the same: go by its new settings.
+    pub fn saved(&self, entry: &Entry) {
+        if let Some(slot) = lock(&self.0.slots).get_mut(&entry.id) {
+            slot.blocked_offline = entry.blocked_offline();
+            if self.offline() {
+                slot.close_offline();
+            }
+        }
+        self.publish(&entry.id);
     }
 
     /// Ends when Offline closes this entry.
@@ -351,7 +366,7 @@ impl Manager {
     pub fn sweep(&self, idle: Option<Duration>) {
         let mut ended = Vec::new();
         for (id, slot) in lock(&self.0.slots).iter_mut() {
-            if idle.is_some_and(|idle| matches!(&slot.state, State::Running(c, _) if c.unused_for(idle))) {
+            if idle.is_some_and(|idle| matches!(&slot.state, State::Running(c) if c.unused_for(idle))) {
                 slot.log.say("stopped, because nothing used it for a while.");
                 slot.end(End::Idle);
                 ended.push(id.clone());
@@ -394,8 +409,8 @@ impl Manager {
         let running = {
             let slots = lock(&self.0.slots);
             match slots.get(id).map(|s| &s.state) {
-                Some(State::Running(c, _)) if c.busy() => return Err(TryError::Busy),
-                Some(State::Running(c, _)) => Some(c.clone()),
+                Some(State::Running(c)) if c.busy() => return Err(TryError::Busy),
+                Some(State::Running(c)) => Some(c.clone()),
                 _ => None,
             }
         };
@@ -457,15 +472,15 @@ impl Manager {
 
     /// The tried one was saved as `entry`: it goes on as the server.
     pub fn adopt(&self, entry: &Entry, t: Tried) {
-        let blocked = entry.blocked_offline();
         let conn = t.conn;
         {
             let mut slots = lock(&self.0.slots);
             let slot = slots.entry(entry.id.clone()).or_default();
             slot.end(End::Stopped);
             slot.log = t.log.clone();
-            slot.state = State::Running(conn.clone(), blocked);
-            if !entry.enabled || !conn.is_open() || (blocked && self.offline()) {
+            slot.state = State::Running(conn.clone());
+            slot.blocked_offline = entry.blocked_offline();
+            if !entry.enabled || !conn.is_open() || (slot.blocked_offline && self.offline()) {
                 slot.end(End::Stopped);
             }
         }
@@ -487,10 +502,19 @@ impl Manager {
 }
 
 impl Slot {
+    /// Offline is on. Returns whether that ended it.
+    fn close_offline(&mut self) -> bool {
+        let ends = self.blocked_offline && matches!(self.state, State::Starting { .. } | State::Running(_));
+        if ends {
+            self.end(End::Offline);
+        }
+        ends
+    }
+
     fn end(&mut self, why: End) {
         match std::mem::take(&mut self.state) {
             State::Starting { stopper, .. } => stopper.stop(why),
-            State::Running(c, _) => {
+            State::Running(c) => {
                 c.stopper.stop(why);
                 self.last = Some(c);
             }

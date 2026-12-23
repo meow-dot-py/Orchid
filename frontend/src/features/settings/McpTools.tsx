@@ -40,15 +40,18 @@ export function McpTools({
   busy,
   onSave,
   onAccept,
+  onForget,
 }: {
   server: McpServer;
   busy: boolean;
   onSave: (patch: Partial<McpEntry>) => void;
   onAccept: (tools: McpTool[], instructions: boolean) => void;
+  onForget: (tools: McpTool[]) => void;
 }) {
   const [filter, setFilter] = useState('');
   const all = server.tools || [];
   const news = all.filter((t) => t.state === 'new' || t.state === 'changed');
+  const gone = all.filter((t) => t.state === 'gone');
   const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
   const listed = all.filter((t) => !news.includes(t) && words.every((w) => `${t.name} ${t.description}`.toLowerCase().includes(w)));
   const setMode = (t: McpTool, mode: string) => {
@@ -105,13 +108,23 @@ export function McpTools({
       )}
       <div className="flex items-center gap-3">
         <span className="flex-1 text-xs font-semibold text-obsidian-text">Tools</span>
+        {gone.length > 1 && (
+          <button type="button" disabled={busy} onClick={() => onForget(gone)} className={btnCls}>
+            Forget the {gone.length} it no longer has
+          </button>
+        )}
         <input aria-label="Filter tools" placeholder="Filter" value={filter} onChange={(e) => setFilter(e.target.value)} className={`${inputCls} !w-52`} />
       </div>
       <div className="space-y-0.5">
         {listed.map((t) => (
           <ToolDetails key={t.name} tool={t}>
             {t.state === 'gone' ? (
-              <span className="shrink-0 text-[11px] text-obsidian-muted">The server no longer has it</span>
+              <span className="flex shrink-0 items-center gap-2 text-[11px] text-obsidian-muted">
+                The server no longer has it
+                <button type="button" aria-label={`Forget ${t.name}`} title="Take it off this list. If it comes back, you are asked to accept it." disabled={busy} onClick={() => onForget([t])} className={btnCls}>
+                  Forget
+                </button>
+              </span>
             ) : (
               <Segments label={t.name} disabled={busy} value={t.level || 'on'} options={[['on', 'On'], ['ask', 'Always ask'], ['off', 'Off']]} onChange={(m) => setMode(t, m)} />
             )}

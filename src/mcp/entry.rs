@@ -92,6 +92,14 @@ impl Entry {
         }
     }
 
+    /// Where the calls go, unless a secret is part of that.
+    pub fn origin(&self) -> Option<url::Origin> {
+        match &self.place {
+            Place::Program { .. } => None,
+            Place::Address { url, .. } => url::Url::parse(url).ok().map(|u| u.origin()),
+        }
+    }
+
     /// Offline closes it.
     pub fn blocked_offline(&self) -> bool {
         !self.on_this_pc() || (self.is_program() && self.stop_offline)

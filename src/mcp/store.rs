@@ -348,21 +348,41 @@ pub fn elsewhere(paths: &RuntimePaths, id: &str) -> bool {
     fs::read_dir(all_homes(paths)).into_iter().flatten().flatten().map(|d| d.path()).any(|d| d != mine && d.join(&name).is_file())
 }
 
+pub struct Noted {
+    /// Settings has something else to show.
+    pub changed: bool,
+    /// There is something for the user to accept that wasn't there before. A
+    /// tool that is only gone is none: some servers take tools away and
+    /// bring them back.
+    pub news: bool,
+}
+
 /// Note in Orchid's copy what a server offers now and how it speaks.
-/// Returns whether what differs from the accepted tools is news.
-pub fn note(paths: &RuntimePaths, id: &str, offered: Option<&Offered>, protocol: Option<Protocol>) -> bool {
+pub fn note(paths: &RuntimePaths, id: &str, offered: Option<&Offered>, protocol: Option<Protocol>) -> Noted {
     let _one = saving();
-    let Some(old) = load_saved(paths, id) else { return false };
+    let Some(old) = load_saved(paths, id) else { return Noted { changed: false, news: false } };
     let mut new = old.clone();
     new.protocol = protocol.or(old.protocol);
     if let Some(o) = offered {
         new.found = (!alike(o, &old.accepted)).then(|| o.clone());
     }
-    let news = new.found != old.found;
+    let before = to_accept(&old);
+    let noted = Noted { changed: new.found != old.found, news: to_accept(&new).iter().any(|x| !before.contains(x)) };
     if new != old {
         let _ = write_json_atomic(&saved_path(paths, id), &new);
     }
-    news
+    noted
+}
+
+/// What waits for the user's yes: tools with their hash, and instructions.
+fn to_accept(s: &Saved) -> HashSet<(Option<String>, String)> {
+    let Some(found) = &s.found else { return HashSet::new() };
+    let known: HashSet<_> = s.accepted.tools.iter().map(|t| (Some(t.name.clone()), t.hash())).collect();
+    let mut out: HashSet<_> = found.tools.iter().map(|t| (Some(t.name.clone()), t.hash())).filter(|t| !known.contains(t)).collect();
+    if found.instructions != s.accepted.instructions {
+        out.insert((None, found.instructions.clone().unwrap_or_default()));
+    }
+    out
 }
 
 /// The same tools and instructions; the order doesn't matter.
@@ -452,17 +472,27 @@ mod tests {
         // Another order is no change.
         let mut turned = accepted.clone();
         turned.tools.reverse();
-        assert!(!note(&paths, &e.id, Some(&turned), Some(Protocol::Old)));
+        let n = note(&paths, &e.id, Some(&turned), Some(Protocol::Old));
+        assert!(!n.news && !n.changed);
+        // One that is only gone is no news, nor when it comes back.
+        let news = |o: &Offered| note(&paths, &e.id, Some(o), None).news;
+        let fewer = Offered { instructions: Some("Be brief.".into()), ..offered(&[("a", "one"), ("b", "two")]) };
+        assert!(!news(&fewer) && names() == ["a", "b"]);
+        assert!(!news(&accepted) && names() == ["a", "b", "c"]);
+        // Instructions alone are.
+        assert!(news(&Offered { instructions: Some("Be long.".into()), ..accepted.clone() }));
         assert!(names() == ["a", "b", "c"] && servers(&paths)[0].instructions.is_some());
         let now = offered(&[("a", "one"), ("b", "two!"), ("d", "four")]);
-        assert!(note(&paths, &e.id, Some(&now), None) && !note(&paths, &e.id, Some(&now), None));
+        assert!(news(&now) && !news(&now));
+        // Said already; less of the same isn't said again.
+        assert!(!news(&offered(&[("a", "one"), ("b", "two!")])) && news(&now));
         assert!(names() == ["a"] && servers(&paths)[0].instructions.as_deref() == Some("Be brief."));
         let w = load(&paths).servers.remove(0);
         let states: Vec<_> = w.tools(100).iter().map(|k| (k.now.name.clone(), k.state)).collect();
         assert_eq!(states, [("a".into(), ToolState::Ok), ("b".into(), ToolState::Changed), ("c".into(), ToolState::Gone), ("d".into(), ToolState::New)]);
         assert_eq!(w.saved.unwrap().protocol, Some(Protocol::Old));
         // Back to what was accepted.
-        assert!(note(&paths, &e.id, Some(&accepted), None));
+        assert!(note(&paths, &e.id, Some(&accepted), None).changed);
         assert_eq!(names(), ["a", "b", "c"]);
     }
 }

@@ -385,3 +385,101 @@ async fn offline_closes_what_leaves_the_pc() {
     let near = Stub::http(json!({}));
     assert_eq!(h.attempt(&near.entry("near"), json!({})).await.0, 200);
 }
+
+/// *Stop it when Offline* set while the server starts or runs, before Offline
+/// or during it.
+#[tokio::test]
+async fn stop_when_offline_set_later() {
+    let h = H::new().await;
+    let offline = |on: bool| h.c.put(h.url("/config")).json(&json!({ "offline": on })).send();
+    for starting in [false, true] {
+        for before in [true, false] {
+            let stub = Stub::new(json!({}));
+            let was = h.add(stub.entry("late")).await;
+            if starting {
+                h.act(id(&was), "stop").await;
+                stub.set(json!({ "wait_ms": 2500 }));
+            }
+            let n = stub.starts().len();
+            let start = async {
+                if starting { h.act(id(&was), "start").await } else { (200, json!({})) }
+            };
+            let ((status, b), now) = tokio::join!(start, async {
+                if starting {
+                    until("the start", || stub.starts().len() > n).await;
+                }
+                if !before {
+                    offline(true).await.unwrap();
+                }
+                let mut now = was.clone();
+                now["stop_offline"] = json!(true);
+                let (status, b) = h.put(json!({ "was": was, "entry": now })).await;
+                assert_eq!(status, 200, "{b}");
+                // Saving it doesn't stop it; Offline does. A start goes on
+                // and ends before Offline comes.
+                if before && starting {
+                    let end = Instant::now() + Duration::from_secs(15);
+                    while h.server("late").await["state"] != "running" {
+                        assert!(Instant::now() < end, "it did not start");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                if before {
+                    assert_eq!(h.server("late").await["state"], "running");
+                    offline(true).await.unwrap();
+                }
+                b["server"]["entry"].clone()
+            });
+            assert_eq!(status, if starting && !before { 409 } else { 200 }, "{starting} {before}: {b}");
+            assert_eq!(h.server("late").await["state"], "stopped", "{starting} {before}");
+            until("the program to end", || stub.starts().iter().all(|p| !alive(*p))).await;
+            offline(false).await.unwrap();
+            h.c.delete(h.url("/mcp")).json(&json!({ "was": now })).send().await.unwrap();
+        }
+    }
+}
+
+/// What the user was told about an address (on this PC, which host) holds
+/// for the one that is contacted.
+#[tokio::test]
+async fn a_secret_does_not_move_the_address() {
+    let h = H::new().await;
+    let stub = Stub::http(json!({}));
+    let port = stub.http.as_ref().unwrap().1;
+    let mut e = stub.entry("moved");
+    e["url"] = json!(format!("http://${{secret:WHO}}@127.0.0.1:{port}/mcp"));
+    for (who, ok) in [("me", true), ("me@far.invalid/", false), ("far.invalid/?", false), ("127.0.0.1:1/", false)] {
+        let (status, b) = h.attempt(&e, json!({ "secrets": { "WHO": who } })).await;
+        assert_eq!(status == 200, ok, "{who}: {b}");
+        assert!(ok || b["reason"].as_str().unwrap().contains("another server"), "{who}: {b}");
+        assert!(!b.to_string().contains("far.invalid"), "{b}");
+    }
+}
+
+/// Tools the server no longer has stay listed until the user forgets them.
+#[tokio::test]
+async fn tools_that_are_gone() {
+    let h = H::new().await;
+    let stub = Stub::new(json!({ "tools": common::mcp::tools(&["a", "b", "c"]) }));
+    let e = h.add(stub.entry("less")).await;
+    let again = || async {
+        h.act(id(&e), "stop").await;
+        assert_eq!(h.act(id(&e), "start").await.0, 200);
+        let s = h.server("less").await;
+        s["tools"].as_array().unwrap().iter().map(|t| format!("{} {}", t["name"].as_str().unwrap(), t["state"].as_str().unwrap())).collect::<Vec<_>>()
+    };
+    let forget = |names: Value| h.put(json!({ "was": e, "entry": e, "forget": names }));
+    assert_eq!(forget(json!(["a"])).await.0, 409, "nothing is gone");
+    stub.set(json!({ "tools": common::mcp::tools(&["a"]) }));
+    assert_eq!(again().await, ["a ok", "b gone", "c gone"]);
+    assert_eq!(forget(json!(["a"])).await.0, 409, "it is still there");
+    // Back as it was: it works again.
+    stub.set(json!({ "tools": common::mcp::tools(&["a", "b"]) }));
+    assert_eq!(again().await, ["a ok", "b ok", "c gone"]);
+    let (status, b) = forget(json!(["c"])).await;
+    assert!(status == 200 && names(&b["server"]["tools"]) == ["a", "b"], "{b}");
+    assert_eq!(again().await, ["a ok", "b ok"]);
+    // Back after that: it has to be accepted.
+    stub.set(json!({ "tools": common::mcp::tools(&["a", "b", "c"]) }));
+    assert_eq!(again().await, ["a ok", "b ok", "c new"]);
+}

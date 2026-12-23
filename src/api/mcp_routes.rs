@@ -193,6 +193,9 @@ pub(crate) struct PutReq {
     accept: Vec<Accept>,
     #[serde(default)]
     accept_instructions: bool,
+    /// Accepted tools that the server no longer has.
+    #[serde(default)]
+    forget: Vec<String>,
 }
 
 pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<PutReq>) -> ApiResult<Json<Value>> {
@@ -219,6 +222,12 @@ pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<P
                 let shown = s.found.as_ref().and_then(|f| f.tools.iter().find(|t| t.name == a.name && t.hash() == a.hash)).ok_or_else(changed)?;
                 accepted.tools.retain(|t| t.name != a.name);
                 accepted.tools.push(shown.clone());
+            }
+            for name in &body.forget {
+                if s.found.as_ref().is_none_or(|f| f.tools.iter().any(|t| t.name == *name)) {
+                    return Err(changed());
+                }
+                accepted.tools.retain(|t| t.name != *name);
             }
             if let Some(f) = s.found.as_ref().filter(|_| body.accept_instructions) {
                 accepted.instructions = f.instructions.clone();
@@ -258,7 +267,7 @@ pub(crate) async fn put_mcp_ep(State(state): State<AppState>, Json(body): Json<P
     state.controller.revoke(|_, g| g == group);
     match tried {
         Some(t) => state.mcp.adopt(&saved, t),
-        None if saved.enabled && old.is_some_and(|o| o.launch() == saved.launch()) => state.mcp.publish(&saved.id),
+        None if saved.enabled && old.is_some_and(|o| o.launch() == saved.launch()) => state.mcp.saved(&saved),
         None => state.mcp.stop(&saved.id),
     }
     let w = store::load(&state.paths).servers.into_iter().find(|w| w.entry.as_ref().is_ok_and(|e| e.id == saved.id)).ok_or_else(changed)?;

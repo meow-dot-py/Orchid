@@ -216,13 +216,13 @@ pub fn text_max(paths: &RuntimePaths) -> usize {
     load_config(paths).unwrap_or_default().limits.mcp_text_max_chars
 }
 
-/// The servers a chat could use, with the tools as the user accepted them.
-/// Without those that wait for the user or are off.
 /// The entry with this id, if it is what the user saved on this PC.
 pub fn in_force(paths: &RuntimePaths, id: &str) -> Option<Arc<Entry>> {
     load(paths).servers.into_iter().filter(|w| w.in_force()).filter_map(|w| w.entry.ok()).find(|e| e.id == id)
 }
 
+/// The servers a chat could use, with the tools as the user accepted them.
+/// Without those that wait for the user or are off.
 pub fn servers(paths: &RuntimePaths) -> Vec<Server> {
     let loaded = load(paths);
     if loaded.servers.is_empty() {
@@ -380,6 +380,15 @@ pub fn note(paths: &RuntimePaths, id: &str, offered: Option<&Offered>, protocol:
     }
     // Waiting since before the last save: said then.
     new.told.extend(to_accept(&old));
+    // One that is back as accepted works again: its next change is news.
+    if let Some(o) = offered {
+        let same = |t: &&Listed| o.tools.iter().any(|x| x.name == t.name && x.hash() == t.hash());
+        let back: HashSet<&str> = old.accepted.tools.iter().filter(same).map(|t| t.name.as_str()).collect();
+        new.told.retain(|(name, _)| match name {
+            Some(n) => !back.contains(n.as_str()),
+            None => o.instructions != old.accepted.instructions,
+        });
+    }
     let known = new.told.len();
     new.told.extend(to_accept(&new));
     let noted = Noted { changed: new.found != old.found, news: new.told.len() > known };
@@ -515,5 +524,7 @@ mod tests {
         // Back to what was accepted.
         assert!(note(&paths, &e.id, Some(&accepted), None).changed);
         assert_eq!(names(), ["a", "b", "c"]);
+        // What worked again goes off again: that is said.
+        assert!(news(&now));
     }
 }

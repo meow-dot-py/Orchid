@@ -180,13 +180,14 @@ impl Manager {
         match &slot.state {
             State::Running(c) if c.is_open() && c.launch == launch => return Ok(Ok(c.clone())),
             State::Starting { launch: l, done, .. } if *l == launch => return Ok(Err(done.clone())),
-            _ => slot.end(End::Stopped),
+            _ => {}
         }
         // `entry` is from when the call was made; a hook or a card can take
         // minutes. And Offline may have come since it was looked at above.
         let refused = match store::in_force(&self.0.paths, &entry.id).filter(|e| e.enabled && e.launch() == launch) {
             None => Some(Fail::new("changed", "This server was changed or switched off meanwhile.")),
             Some(now) => {
+                slot.end(End::Stopped);
                 slot.blocked_offline = now.blocked_offline();
                 (slot.blocked_offline && self.offline()).then(offline_is_on)
             }

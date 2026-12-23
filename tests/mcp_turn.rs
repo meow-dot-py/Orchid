@@ -253,18 +253,32 @@ async fn a_slow_hook_and_an_entry_changed_meanwhile() {
         format!("touch '{0}'; while [ -e '{0}' ]; do sleep 0.05; done", mark.display())
     };
     set_hooks(&h, json!([hook("slow", "before_tool", json!({ "tools": ["mcp"], "command": line, "timeout_s": 60 }))])).await;
-    for change_it in [json!({ "stop_offline": true }), json!({ "enabled": false })] {
+    for change_it in [json!({ "stop_offline": true }), json!({ "env": { "NEW": "1" } }), json!({ "enabled": false })] {
         h.act(id(&saved), "stop").await;
         let n = stub.starts().len();
         h.mock.script.lock().unwrap().extend([use_tool(Way::Full, "mcp__one__echo", json!({})), Script::Text("ok")]);
         let t = h.send(&sid, "go", json!([])).await;
         until("the hook", || mark.exists()).await;
-        saved = change(&h, &saved, change_it.clone()).await;
+        let edited = change_it.get("env").is_some();
+        if edited {
+            // What runs from here on is the new one, and the old call leaves it alone.
+            let mut now = saved.clone();
+            now["env"] = change_it["env"].clone();
+            let (status, b) = h.attempt(&now, json!({ "id": id(&saved) })).await;
+            assert_eq!(status, 200, "{b}");
+            let (status, b) = h.put(json!({ "was": saved, "entry": now, "try_id": b["try_id"] })).await;
+            assert_eq!(status, 200, "{b}");
+            saved = b["server"]["entry"].clone();
+        } else {
+            saved = change(&h, &saved, change_it.clone()).await;
+        }
+        let n = n + edited as usize;
         h.c.put(h.url("/config")).json(&json!({ "offline": change_it.get("stop_offline").is_some() })).send().await.unwrap();
         std::fs::remove_file(&mark).unwrap();
         let fin = h.finished(&t).await;
         assert_ne!(the_call(&fin)["status"], "done", "{fin}");
         assert_eq!(stub.starts().len(), n, "{change_it}: it was started");
+        assert_eq!(h.server("One").await["state"] == "running", edited, "{change_it}");
         h.c.put(h.url("/config")).json(&json!({ "offline": false })).send().await.unwrap();
     }
 }

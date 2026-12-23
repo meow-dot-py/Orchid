@@ -1,6 +1,6 @@
 // Command palette, Ctrl+K (checklist I1): chats, actions, settings sections
 // and models in one searchable list.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 
 export interface PaletteItem {
@@ -22,11 +22,13 @@ export function CommandPalette({ open, items, onClose }: { open: boolean; items:
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  useEffect(() => {
+  // Before the next key can arrive: what is typed right after the shortcut is
+  // for here, all of it.
+  useLayoutEffect(() => {
     if (open) {
       setQuery('');
       setCursor(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      inputRef.current?.focus();
     }
   }, [open]);
 

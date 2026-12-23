@@ -238,6 +238,51 @@ async fn a_waiting_card_closes_when_its_server_goes() {
     assert!(calls(&stub).is_empty());
 }
 
+/// A call from before the entry was changed doesn't start it as it was.
+#[tokio::test]
+async fn a_slow_hook_and_an_entry_changed_meanwhile() {
+    let h = H::new().await;
+    let stub = Stub::new(json!({}));
+    let mut saved = serve(&h, &stub, "One", json!({ "level": "auto" })).await;
+    let sid = plain_chat(&h).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mark = dir.path().join("mark");
+    let line = if cfg!(windows) {
+        format!("Set-Content '{0}' x; while (Test-Path '{0}') {{ Start-Sleep -Milliseconds 50 }}", mark.display())
+    } else {
+        format!("touch '{0}'; while [ -e '{0}' ]; do sleep 0.05; done", mark.display())
+    };
+    set_hooks(&h, json!([hook("slow", "before_tool", json!({ "tools": ["mcp"], "command": line, "timeout_s": 60 }))])).await;
+    for change_it in [json!({ "stop_offline": true }), json!({ "env": { "NEW": "1" } }), json!({ "enabled": false })] {
+        h.act(id(&saved), "stop").await;
+        let n = stub.starts().len();
+        h.mock.script.lock().unwrap().extend([use_tool(Way::Full, "mcp__one__echo", json!({})), Script::Text("ok")]);
+        let t = h.send(&sid, "go", json!([])).await;
+        until("the hook", || mark.exists()).await;
+        let edited = change_it.get("env").is_some();
+        if edited {
+            // What runs from here on is the new one, and the old call leaves it alone.
+            let mut now = saved.clone();
+            now["env"] = change_it["env"].clone();
+            let (status, b) = h.attempt(&now, json!({ "id": id(&saved) })).await;
+            assert_eq!(status, 200, "{b}");
+            let (status, b) = h.put(json!({ "was": saved, "entry": now, "try_id": b["try_id"] })).await;
+            assert_eq!(status, 200, "{b}");
+            saved = b["server"]["entry"].clone();
+        } else {
+            saved = change(&h, &saved, change_it.clone()).await;
+        }
+        let n = n + edited as usize;
+        h.c.put(h.url("/config")).json(&json!({ "offline": change_it.get("stop_offline").is_some() })).send().await.unwrap();
+        std::fs::remove_file(&mark).unwrap();
+        let fin = h.finished(&t).await;
+        assert_ne!(the_call(&fin)["status"], "done", "{fin}");
+        assert_eq!(stub.starts().len(), n, "{change_it}: it was started");
+        assert_eq!(h.server("One").await["state"] == "running", edited, "{change_it}");
+        h.c.put(h.url("/config")).json(&json!({ "offline": false })).send().await.unwrap();
+    }
+}
+
 // ---- mcp_call and mcp_describe ------------------------------------------------------------
 
 #[tokio::test]
@@ -551,6 +596,24 @@ impl Drop for Unwritable {
     fn drop(&mut self) {
         Self::set(&self.0, false);
     }
+}
+
+/// Nothing to accept, nothing said.
+#[tokio::test]
+async fn a_tool_that_is_gone_is_no_news() {
+    let h = H::new().await;
+    let stub = Stub::new(json!({ "tools": tools(&["echo", "other"]) }));
+    let saved = serve(&h, &stub, "One", json!({})).await;
+    let sid = plain_chat(&h).await;
+    h.act(id(&saved), "stop").await;
+    stub.set(json!({ "tools": tools(&["echo"]) }));
+    for (tool, want) in [("echo", "done"), ("other", "blocked")] {
+        let (_, fin) = turn_with(&h, &sid, json!([]), vec![use_tool(Way::Full, &format!("mcp__one__{tool}"), json!({}))], yes()).await;
+        assert_eq!(the_call(&fin)["status"], want, "{fin}");
+        assert_eq!(output(&fin).contains("no longer has"), want == "blocked", "{fin}");
+    }
+    assert_eq!(calls(&stub).len(), 1);
+    assert!(h.events.lock().unwrap().iter().all(|e| e["data"]["code"] != "mcp_tools_changed"));
 }
 
 /// Orchid's copy can't be written: the change is still seen, each time.

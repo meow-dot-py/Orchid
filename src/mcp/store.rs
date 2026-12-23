@@ -11,7 +11,7 @@ use crate::tools::exec_web::allow_list::norm_folder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,14 @@ pub struct Saved {
     /// What the server offered last, when that isn't what was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found: Option<Offered>,
+    /// What the user was told about since the last save: a tool that waits
+    /// for a yes, goes and comes back is said once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<Waiting>,
 }
+
+/// A tool's name with its hash, or no name and the instructions.
+type Waiting = (Option<String>, String);
 
 /// An entry of `mcp.json`.
 #[derive(Debug, Clone)]
@@ -209,6 +216,11 @@ pub fn text_max(paths: &RuntimePaths) -> usize {
     load_config(paths).unwrap_or_default().limits.mcp_text_max_chars
 }
 
+/// The entry with this id, if it is what the user saved on this PC.
+pub fn in_force(paths: &RuntimePaths, id: &str) -> Option<Arc<Entry>> {
+    load(paths).servers.into_iter().filter(|w| w.in_force()).filter_map(|w| w.entry.ok()).find(|e| e.id == id)
+}
+
 /// The servers a chat could use, with the tools as the user accepted them.
 /// Without those that wait for the user or are off.
 pub fn servers(paths: &RuntimePaths) -> Vec<Server> {
@@ -319,7 +331,7 @@ pub fn save(paths: &RuntimePaths, was: Option<&Value>, mut now: Value, make: imp
     if let Some(dir) = copy.parent() {
         fs::create_dir_all(dir).map_err(io_err)?;
     }
-    write_json_atomic(&copy, &Saved { entry: now.clone(), accepted, protocol, tried, found }).map_err(io_err)?;
+    write_json_atomic(&copy, &Saved { entry: now.clone(), accepted, protocol, tried, found, told: BTreeSet::new() }).map_err(io_err)?;
     write_file(paths, was, Some(&now))?;
     Ok(Arc::new(entry))
 }
@@ -348,21 +360,59 @@ pub fn elsewhere(paths: &RuntimePaths, id: &str) -> bool {
     fs::read_dir(all_homes(paths)).into_iter().flatten().flatten().map(|d| d.path()).any(|d| d != mine && d.join(&name).is_file())
 }
 
+pub struct Noted {
+    /// Settings has something else to show.
+    pub changed: bool,
+    /// There is something for the user to accept that wasn't there before. A
+    /// tool that is only gone is none: some servers take tools away and
+    /// bring them back.
+    pub news: bool,
+}
+
 /// Note in Orchid's copy what a server offers now and how it speaks.
-/// Returns whether what differs from the accepted tools is news.
-pub fn note(paths: &RuntimePaths, id: &str, offered: Option<&Offered>, protocol: Option<Protocol>) -> bool {
+pub fn note(paths: &RuntimePaths, id: &str, offered: Option<&Offered>, protocol: Option<Protocol>) -> Noted {
     let _one = saving();
-    let Some(old) = load_saved(paths, id) else { return false };
+    let Some(old) = load_saved(paths, id) else { return Noted { changed: false, news: false } };
     let mut new = old.clone();
     new.protocol = protocol.or(old.protocol);
     if let Some(o) = offered {
         new.found = (!alike(o, &old.accepted)).then(|| o.clone());
     }
-    let news = new.found != old.found;
+    // Waiting since before the last save: said then.
+    new.told.extend(to_accept(&old));
+    // One that is back as accepted works again: its next change is news.
+    if let Some(o) = offered {
+        let same = |t: &&Listed| o.tools.iter().any(|x| x.name == t.name && x.hash() == t.hash());
+        let back: HashSet<&str> = old.accepted.tools.iter().filter(same).map(|t| t.name.as_str()).collect();
+        new.told.retain(|(name, _)| match name {
+            Some(n) => !back.contains(n.as_str()),
+            None => o.instructions != old.accepted.instructions,
+        });
+    }
+    let known = new.told.len();
+    new.told.extend(to_accept(&new));
+    let noted = Noted { changed: new.found != old.found, news: new.told.len() > known };
+    // A server that never says the same twice.
+    if new.told.len() > TOLD_MAX {
+        new.told = to_accept(&new);
+    }
     if new != old {
         let _ = write_json_atomic(&saved_path(paths, id), &new);
     }
-    news
+    noted
+}
+
+const TOLD_MAX: usize = 2000;
+
+/// What waits for the user's yes: tools with their hash, and instructions.
+fn to_accept(s: &Saved) -> BTreeSet<Waiting> {
+    let Some(found) = &s.found else { return BTreeSet::new() };
+    let known: HashSet<_> = s.accepted.tools.iter().map(|t| (Some(t.name.clone()), t.hash())).collect();
+    let mut out: BTreeSet<_> = found.tools.iter().map(|t| (Some(t.name.clone()), t.hash())).filter(|t| !known.contains(t)).collect();
+    if found.instructions != s.accepted.instructions {
+        out.insert((None, found.instructions.clone().unwrap_or_default()));
+    }
+    out
 }
 
 /// The same tools and instructions; the order doesn't matter.
@@ -452,17 +502,29 @@ mod tests {
         // Another order is no change.
         let mut turned = accepted.clone();
         turned.tools.reverse();
-        assert!(!note(&paths, &e.id, Some(&turned), Some(Protocol::Old)));
+        let n = note(&paths, &e.id, Some(&turned), Some(Protocol::Old));
+        assert!(!n.news && !n.changed);
+        // One that is only gone is no news, nor when it comes back.
+        let news = |o: &Offered| note(&paths, &e.id, Some(o), None).news;
+        let fewer = Offered { instructions: Some("Be brief.".into()), ..offered(&[("a", "one"), ("b", "two")]) };
+        assert!(!news(&fewer) && names() == ["a", "b"]);
+        assert!(!news(&accepted) && names() == ["a", "b", "c"]);
+        // Instructions alone are.
+        assert!(news(&Offered { instructions: Some("Be long.".into()), ..accepted.clone() }));
         assert!(names() == ["a", "b", "c"] && servers(&paths)[0].instructions.is_some());
         let now = offered(&[("a", "one"), ("b", "two!"), ("d", "four")]);
-        assert!(note(&paths, &e.id, Some(&now), None) && !note(&paths, &e.id, Some(&now), None));
+        assert!(news(&now) && !news(&now));
+        // Said already, also when it goes and comes back.
+        assert!(!news(&offered(&[("a", "one"), ("b", "two!")])) && !news(&now));
         assert!(names() == ["a"] && servers(&paths)[0].instructions.as_deref() == Some("Be brief."));
         let w = load(&paths).servers.remove(0);
         let states: Vec<_> = w.tools(100).iter().map(|k| (k.now.name.clone(), k.state)).collect();
         assert_eq!(states, [("a".into(), ToolState::Ok), ("b".into(), ToolState::Changed), ("c".into(), ToolState::Gone), ("d".into(), ToolState::New)]);
         assert_eq!(w.saved.unwrap().protocol, Some(Protocol::Old));
         // Back to what was accepted.
-        assert!(note(&paths, &e.id, Some(&accepted), None));
+        assert!(note(&paths, &e.id, Some(&accepted), None).changed);
         assert_eq!(names(), ["a", "b", "c"]);
+        // What worked again goes off again: that is said.
+        assert!(news(&now));
     }
 }

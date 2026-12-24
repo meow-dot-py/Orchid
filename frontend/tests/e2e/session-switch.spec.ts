@@ -292,6 +292,8 @@ test('a delegated sub-agent shows as a card with its answer and transcript', asy
   await expect(card).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 });
   await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
   await expect(card).toHaveAttribute('aria-expanded', 'false');
+  // The saved answer takes the live one's place first, with a folded card.
+  await expect(page.getByTitle('Regenerate response')).toBeVisible();
   await card.click();
   await expect(page.getByText('Sub answer to: List three orchid colors.').first()).toBeVisible();
   await page.getByRole('button', { name: 'Transcript' }).click();
@@ -318,6 +320,7 @@ test('a review card names the changes it sends, and so does the sub-agent card',
   await expect(sent).toContainText('+2 −0');
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(page.getByText('Tool step finished.')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTitle('Regenerate response')).toBeVisible(); // saved
 
   // Also in a chat opened later.
   await page.reload();

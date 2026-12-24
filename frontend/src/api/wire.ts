@@ -93,6 +93,16 @@ export type MessageRecordWire =
     }
   | { type: 'marker'; id: string; at: string; kind: string; through_message_id: string | null };
 
+/** A turn that is still running, with all it has said (06 §3). */
+export interface TurnSoFar {
+  turn_id: string;
+  /** The last event that is in here, or came before it. */
+  seq: number;
+  /** Now, by the clock of the events. */
+  at: string;
+  events: BusEvent[];
+}
+
 export interface BusEvent {
   seq: number;
   at: string;

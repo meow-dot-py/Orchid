@@ -30,7 +30,7 @@ use crate::platform::paths::RuntimePaths;
 use crate::profile::config::{get_model_by_id, load_config, ModelProfile};
 use crate::profile::families::load_families;
 use crate::tools::{build_approval_preview, dispatch_tool_with, find_tool_def, get_active_schemas, level_of};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +46,7 @@ const MAX_IDENTICAL_TOOL_CALLS: usize = 3;
 const THINK_WATCHDOG_SLACK: u32 = 96;
 
 /// What a turn does with the conversation (spec 06 §2).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnMode {
     /// A new user message.
@@ -758,6 +758,11 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
     .await;
 
     let cancelled = stop.is_cancelled();
+    if cancelled && !user_saved {
+        // Stopped while its model was loading: what the user wrote stays.
+        let message = UserMessage { id: new_ulid(), at: utc_now_iso(), text: user_text.trim().to_string(), mentions: mentions.to_vec(), processes_note: None };
+        user_saved = ctx.append(&MessageRecord::User(message)).await.is_ok();
+    }
     // A user stop is a stop reason, not an error (spec 03 §5).
     let error = match &result {
         _ if cancelled => {

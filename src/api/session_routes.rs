@@ -66,14 +66,18 @@ fn not_found(e: impl ToString) -> super::ApiError {
 }
 
 fn session_payload(state: &AppState, id: &str) -> ApiResult<Value> {
+    // Before the messages: an answer that is saved meanwhile is in both, and
+    // counts as saved.
+    let turn = state.bus.turn_so_far(id);
     let session = get_meta(&state.paths, id).map_err(not_found)?;
     let messages = read_messages(&state.paths, id).map_err(not_found)?;
+    let turn = turn.filter(|t| !matches!(messages.last(), Some(MessageRecord::Assistant(a)) if a.turn_id == t.turn_id));
     let files = list_files(&state.paths, id).unwrap_or_default();
     let recap = read_recap(&state.paths, id).unwrap_or_default();
     // Which rules file the linked folder contributes to the prompt (05 §6).
     let rules_file = crate::library::workspace::rules_file(&session).map(|(name, _)| name);
     let tasks = crate::library::tasks::read_tasks(&state.paths, id);
-    Ok(json!({ "session": session, "messages": messages, "files": files, "recap": recap, "rules_file": rules_file, "tasks": tasks }))
+    Ok(json!({ "session": session, "messages": messages, "files": files, "recap": recap, "rules_file": rules_file, "tasks": tasks, "turn": turn }))
 }
 
 /// Reject changes while a turn of this session (or, for summarizers that
@@ -177,6 +181,12 @@ async fn keep(state: AppState, id: String) -> ApiResult<Json<Value>> {
         tokio::task::spawn_blocking(move || keep_session(&paths, &sid)).await
     };
     state.controller.end_turn(&id);
+    // Also when it failed: what was refused meanwhile can go on.
+    if !matches!(kept, Ok(Ok(_))) {
+        if let Ok(meta) = get_meta(&state.paths, &id) {
+            state.publish("session.updated", Some(&id), json!({ "session": meta }));
+        }
+    }
     let meta = kept.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| match e {
         KeepError::NotIncognito => saved(),
         KeepError::NotFound(e) => not_found(e),

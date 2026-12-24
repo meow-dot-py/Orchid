@@ -51,9 +51,10 @@ function upsertStep(steps: ToolStep[], step: ToolStep): ToolStep[] {
 
 /**
  * Pure reducer: applies one `turn.*` bus event (spec 06 §3) to the live
- * assistant draft. Other events return the draft unchanged.
+ * assistant draft. Other events return the draft unchanged. `clock` says when
+ * something was, on this PC's clock: now, unless the event is an old one.
  */
-export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
+export function applyTurnEvent(m: ChatMessage, ev: BusEvent, clock: (at: string) => number = () => Date.now()): ChatMessage {
   const d = ev.data;
   const round = typeof d.round === 'number' ? d.round : 0;
   switch (ev.type) {
@@ -82,20 +83,22 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
         d.channel === 'thinking' ? { ...r, thinking: r.thinking + text } : { ...r, content: r.content + text }
       );
       // llama.cpp streams one token per delta: count them for the status line.
+      // A turn joined halfway has many in one piece: how many, and since when.
+      const tokens = Number(d.n ?? 1);
       // Live thinking time (the saved message replaces it): first to latest
       // thinking token of each round, added up.
       if (d.channel === 'thinking') {
-        const now = Date.now();
-        const start = m.think_round_start ?? now;
+        const now = clock(ev.at);
+        const start = m.think_round_start ?? clock(String(d.from ?? ev.at));
         return {
           ...next,
           reading: null,
-          think_tokens: (m.think_tokens || 0) + 1,
+          think_tokens: (m.think_tokens || 0) + tokens,
           think_round_start: start,
           think_duration_s: (m.think_done_s || 0) + (now - start) / 1000,
         };
       }
-      return { ...next, reading: null, content_tokens: (m.content_tokens || 0) + 1 };
+      return { ...next, reading: null, content_tokens: (m.content_tokens || 0) + tokens };
     }
     case 'turn.approval_required':
       return withRound(m, round, (r) => ({
@@ -137,7 +140,7 @@ export function applyTurnEvent(m: ChatMessage, ev: BusEvent): ChatMessage {
           args: (d.args as Record<string, unknown>) || {},
           status: 'running',
           output: '',
-          started_at: Date.now(),
+          started_at: clock(ev.at),
           ...(d.allowed_by ? { allowed_by: String(d.allowed_by) } : {}),
           ...(d.mcp ? { mcp: d.mcp as ToolStep['mcp'], starting: Boolean(d.starting) } : {}),
         }),

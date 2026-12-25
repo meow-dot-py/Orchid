@@ -39,7 +39,7 @@
 - **Your settings file holds only what you changed.** `config.json` used to copy every default, so later improvements to them never reached you. Orchid cleans up the old file once (kept as `config.json.bak`). Instructions, presets, commands, greetings and model families you never edited follow Orchid's too; edited ones are never touched.
 
 **Fixed**
-- **Undo no longer deletes a file that git ignores** when the model edited it after running a command in the same answer. It is restored, as it should be.
+- **Undo no longer deletes files that were there before the answer.** It could, when the model edited a file after running a command and the file is ignored by git or in a folder like `target` or `node_modules`, and when a command only changed the capitals of a name. A file that another program holds open when an answer ends no longer counts as deleted.
 - **An answer goes on after a reload.** A page opened, reloaded or reconnected in the middle of an answer now shows it from its beginning and follows it, with **Stop** and any card that waits. The same in a second window, and in a chat that something else started. Several chats with cloud models can answer at the same time; before, the page let only one.
 - Editing and resending a message, or asking again, no longer touches the chat while another one has the engine.
 - **Stop** or `Ctrl+Enter` right after sending did nothing, and stopping while a model was loading lost the message.

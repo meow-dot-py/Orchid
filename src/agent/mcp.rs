@@ -361,7 +361,7 @@ pub(super) async fn run(ctx: &TurnCtx<'_>, rec: &mut ToolCallRecord, t: &Arc<Ser
         let text = format!("What {} offers changed. What is new or different is off until you look at it.", t.server.name);
         ctx.notice(TOOLS_CHANGED, &text, Some("open_mcp")).await;
     }
-    if t.server.local_files && checkpoint_before(ctx, CALL, &rec.args).await {
+    if t.server.local_files && checkpoint_before(ctx, CALL, &rec.args).await == Ok(true) {
         rec.checkpoint = Some(ctx.turn_id.clone());
     }
     if stop.is_cancelled() {

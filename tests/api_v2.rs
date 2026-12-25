@@ -4564,3 +4564,95 @@ async fn undo_restores_an_ignored_file_edited_after_a_command() {
     assert_eq!(std::fs::read_to_string(mine("old.txt")).ok().as_deref(), Some("keep me\n"));
     assert!(!mine("new.txt").exists());
 }
+
+/// Undo never deletes a file that was there before the answer, whatever kept
+/// the look at the folder before a command from seeing it.
+#[tokio::test]
+async fn undo_never_deletes_what_was_there() {
+    let edit = |path: &str| call("edit_file", json!({ "path": path, "old_text": "mine", "new_text": "changed" }));
+    // What the folder holds; its .gitignore; what the model edits after a command.
+    let mut cases = vec![
+        ("src/target/mod.rs", "", "@/src/target/mod.rs"),
+        ("node_modules/x/index.js", "", "@/node_modules/x/index.js"),
+        ("sub/a.txt", "*\n!*/\n!*.txt\n", "@/sub/a.txt"),
+        ("plain/b.txt", "", "@/plain/b.txt"),
+    ];
+    if cfg!(windows) {
+        cases.push(("src/Main.rs", "", "@/SRC/main.RS"));
+        cases.push(("Local/c.txt", "local/\n", "@/LOCAL/C.txt"));
+    }
+    for (file, ignore, path) in cases {
+        let h = H::new().await;
+        let dir = TempDir::new().unwrap();
+        let there = dir.path().join(file);
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "mine\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
+        let sid = chat_with(&h, "m", Some(dir.path())).await;
+        h.mock.script.lock().unwrap().extend([shell("echo hi", "echo hi"), edit(path), edit(path), Script::Text("done")]);
+        let t = h.send(&sid, "go", json!([])).await;
+        h.finished(&t).await;
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "changed\n", "{path}");
+        h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+        assert_eq!(std::fs::read_to_string(&there).ok().as_deref(), Some("mine\n"), "{path}");
+        h.post(&format!("/sessions/{sid}/checkpoints/{t}/redo"), json!({})).await;
+        assert_eq!(std::fs::read_to_string(&there).ok().as_deref(), Some("changed\n"), "{path}");
+    }
+}
+
+/// Only the capitals of a name changed: the same file, not a new one.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_name_in_other_capitals_is_the_same_file() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("readme.md"), "one").unwrap();
+    std::fs::write(dir.path().join("notes.md"), "two").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let command = "Rename-Item readme.md tmp1; Rename-Item tmp1 README.md; Rename-Item notes.md tmp2; Rename-Item tmp2 NOTES.md; [IO.File]::WriteAllText(\"$PWD\\NOTES.md\", 'changed')";
+    h.mock.script.lock().unwrap().extend([shell(command, ""), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("NOTES.md")).unwrap(), "changed", "{}", h.messages_file(&sid));
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).ok();
+    assert_eq!((read("readme.md").as_deref(), read("notes.md").as_deref()), (Some("one"), Some("two")));
+}
+
+/// Another program holds a file when the answer ends: that isn't "deleted".
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_that_is_locked_at_the_end_was_not_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let there = dir.path().join("held.txt");
+    std::fs::write(&there, "one").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([shell("echo hi", ""), shell("Start-Sleep 3", ""), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.wait("the second command", |e| e["type"] == "turn.tool_result").await;
+    let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&there).unwrap();
+    h.finished(&t).await;
+    drop(held);
+    std::fs::write(&there, "edited later by the user").unwrap();
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/redo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "edited later by the user");
+}
+
+/// What a command makes too big for the look at the folder is still undone.
+#[tokio::test]
+async fn a_file_that_grew_past_the_limit_is_put_back() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let there = dir.path().join("log.txt");
+    std::fs::write(&there, "small").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([shell("[IO.File]::WriteAllText(\"$PWD\\log.txt\", 'x' * 22MB)", "head -c 23068672 /dev/zero > log.txt"), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert!(std::fs::metadata(&there).unwrap().len() > 20 * 1024 * 1024);
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "small");
+}

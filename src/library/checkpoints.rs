@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// Files larger than this are not snapshotted by the whole-tree pass.
 const TREE_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// In place of the blob of a file that was there after the turn and couldn't
+/// be read.
+const UNREAD: &str = "unread";
 /// Folders never walked by the whole-tree pass.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 
@@ -133,9 +136,9 @@ pub fn turn_roots(paths: &RuntimePaths, session_id: &str, turn_id: &str) -> Vec<
 
 /// `.gitignore` exclusions of the linked folder in `roots`; `files/` has none
 /// for the whole-tree pass.
-pub fn ignored_in(roots: &[(String, PathBuf)]) -> impl Fn(&str, &str) -> bool {
+pub fn ignored_in(roots: &[(String, PathBuf)]) -> impl Fn(&str, &str, bool) -> bool {
     let linked = root_dir(roots, "linked").map(|d| GitIgnore::load(d));
-    move |root: &str, rel: &str| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, false))
+    move |root: &str, rel: &str, is_dir: bool| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, is_dir))
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -261,7 +264,10 @@ pub fn rule_files_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest)
 fn left_out_by(dir: &Path, m: &Manifest) -> impl Fn(&str, &str) -> bool {
     let rules = read_rules(dir, &m.tree_ignore);
     let seen: HashSet<String> = m.tree_left_out.iter().cloned().collect();
-    move |root: &str, path: &str| rules.get(root).is_some_and(|g| g.is_ignored(path, false)) || seen.contains(&format!("{root}:{path}"))
+    move |root: &str, path: &str| {
+        let folders = path.match_indices('/').map(|(i, _)| &path[..=i]);
+        rules.get(root).is_some_and(|g| g.is_ignored(path, false)) || folders.chain([path]).any(|p| seen.contains(&format!("{root}:{p}")))
+    }
 }
 
 /// Record a file's content before `turn_id` first changes it. `target` is
@@ -300,35 +306,56 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
     save_manifest(&dir, &m)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, too_big: &mut Vec<PathBuf>, ignored: &dyn Fn(&str) -> bool) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
+/// What a pass over a root found.
+#[derive(Default)]
+struct Seen {
+    files: Vec<PathBuf>,
+    /// There, but not looked at, other than by the ignore rules: `path` of a
+    /// file, `path/` of a folder. Nothing in here may ever count as new.
+    skipped: Vec<String>,
+}
+
+fn walk(root: &Path, dir: &Path, seen: &mut Seen, ignored: &dyn Fn(&str, bool) -> bool) {
+    let at = |p: &Path| p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let Ok(rd) = fs::read_dir(dir) else {
+        seen.skipped.push(format!("{}/", at(dir)));
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        if ft.is_symlink() || ignored(&rel) {
+        let rel = at(&p);
+        let Ok(ft) = e.file_type() else {
+            seen.skipped.extend([format!("{rel}/"), rel]);
+            continue;
+        };
+        if ignored(&rel, ft.is_dir()) {
             continue;
         }
-        if ft.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) {
-                walk(root, &p, out, too_big, ignored);
+        if ft.is_symlink() {
+            seen.skipped.extend([format!("{rel}/"), rel]);
+        } else if ft.is_dir() {
+            if SKIP_DIRS.contains(&&*e.file_name().to_string_lossy()) {
+                seen.skipped.push(format!("{rel}/"));
+            } else {
+                walk(root, &p, seen, ignored);
             }
-        } else if ft.is_file() {
-            if e.metadata().is_ok_and(|m| m.len() <= TREE_MAX_FILE_BYTES) { out.push(p) } else { too_big.push(p) }
+        } else if e.metadata().is_ok_and(|m| ft.is_file() && m.len() <= TREE_MAX_FILE_BYTES) {
+            seen.files.push(p);
+        } else {
+            seen.skipped.push(rel);
         }
     }
 }
 
 /// Content of every tracked file of every root: `root:path` → blob, and the
 /// files that could not be saved.
-fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
+fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str, bool) -> bool) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
     let (mut map, mut left_out) = (BTreeMap::new(), Vec::new());
     for (name, root_dir) in roots {
-        let (mut files, mut big) = (Vec::new(), Vec::new());
-        walk(root_dir, root_dir, &mut files, &mut big, &|rel| ignored(name, rel));
-        left_out.extend(big.iter().filter_map(|f| rel_key(root_dir, f)).map(|rel| format!("{name}:{rel}")));
-        for f in files {
+        let mut seen = Seen::default();
+        walk(root_dir, root_dir, &mut seen, &|rel, is_dir| ignored(name, rel, is_dir));
+        left_out.extend(seen.skipped.iter().map(|rel| format!("{name}:{rel}")));
+        for f in seen.files {
             let Some(rel) = rel_key(root_dir, &f) else { continue };
             match fs::read(&f) {
                 Ok(bytes) => drop(map.insert(format!("{name}:{rel}"), store_blob(dir, &bytes)?)),
@@ -345,7 +372,7 @@ pub fn snapshot_tree(
     session_id: &str,
     turn_id: &str,
     roots: &[(String, PathBuf)],
-    ignored: &dyn Fn(&str, &str) -> bool,
+    ignored: &dyn Fn(&str, &str, bool) -> bool,
 ) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
     let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
@@ -383,10 +410,17 @@ fn is_blob(name: &str, bytes: &[u8]) -> bool {
     name == format!("{}-{}", hash_hex(bytes), bytes.len())
 }
 
+/// Whether a key names one of `keys` in other capitals, where that is the same
+/// file: a renamed `readme.md` isn't a new `README.md`.
+fn same_name<'a>(keys: impl Iterator<Item = &'a String>) -> impl Fn(&str) -> bool {
+    let known: HashSet<String> = if cfg!(windows) { keys.map(|k| k.to_lowercase()).collect() } else { HashSet::new() };
+    move |key: &str| known.contains(&key.to_lowercase())
+}
+
 /// What the running turn's commands changed so far: `(root, path, blob
 /// before)` of every file that no longer matches the turn's `tree`. Only
 /// reads, unlike `finish_turn`.
-pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, Option<String>)> {
+pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str, bool) -> bool) -> Vec<(String, String, Option<String>)> {
     let (Some(tree), Ok(dir)) = (&m.tree, cp_dir(paths, session_id)) else { return Vec::new() };
     let was_there = left_out_by(&dir, m);
     let mut out = Vec::new();
@@ -397,10 +431,12 @@ pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, 
         }
     }
     for (name, dir) in roots {
-        let mut files = Vec::new();
-        walk(dir, dir, &mut files, &mut Vec::new(), &|rel| ignored(name, rel));
-        for rel in files.iter().filter_map(|f| rel_key(dir, f)) {
-            if !tree.contains_key(&format!("{name}:{rel}")) && !was_there(name, &rel) {
+        let mut seen = Seen::default();
+        walk(dir, dir, &mut seen, &|rel, is_dir| ignored(name, rel, is_dir));
+        let same = same_name(tree.keys());
+        for rel in seen.files.iter().filter_map(|f| rel_key(dir, f)) {
+            let key = format!("{name}:{rel}");
+            if !tree.contains_key(&key) && !was_there(name, &rel) && !same(&key) {
                 out.push((name.clone(), rel, None));
             }
         }
@@ -445,19 +481,28 @@ pub fn finish_turn(
     session_id: &str,
     turn_id: &str,
     roots: &[(String, PathBuf)],
-    ignored: &dyn Fn(&str, &str) -> bool,
+    ignored: &dyn Fn(&str, &str, bool) -> bool,
 ) -> io::Result<Vec<Entry>> {
     let dir = cp_dir(paths, session_id)?;
     let Some(mut m) = load_manifest(&dir, turn_id) else {
         return Ok(Vec::new());
     };
     if let Some(before) = m.tree.take() {
-        let (now, _) = tree_state(&dir, roots, ignored)?;
+        let (now, unseen) = tree_state(&dir, roots, ignored)?;
         let was_there = left_out_by(&dir, &m);
+        let same = same_name(before.keys());
         let keys: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
         for key in keys {
             let (root, path) = key.split_once(':').unwrap_or(("files", key));
             if m.entries.iter().any(|e| e.root == root && e.path == path) {
+                continue;
+            }
+            // Still there, but in use by another program, say: nobody knows
+            // whether it changed, and it wasn't deleted.
+            if !now.contains_key(key) && unseen.contains(key) && root_dir(roots, root).is_some_and(|d| fs::File::open(d.join(path)).is_err()) {
+                continue;
+            }
+            if !before.contains_key(key) && same(key) {
                 continue;
             }
             if before.get(key) != now.get(key) && (before.contains_key(key) || !was_there(root, path)) {
@@ -470,6 +515,8 @@ pub fn finish_turn(
         e.after = match root_dir(roots, &e.root).map(|d| d.join(&e.path)) {
             Some(p) => match fs::read(&p) {
                 Ok(bytes) => Some(store_blob(&dir, &bytes)?),
+                // Undo has what was before; Redo would have to guess.
+                Err(_) if fs::symlink_metadata(&p).is_ok() => Some(UNREAD.to_string()),
                 Err(_) => None,
             },
             None => e.before.clone(),
@@ -526,6 +573,7 @@ fn put_state(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)]
     };
     let target = dir.join(&e.path);
     match state {
+        Some(blob) if blob == UNREAD => Err(io::Error::other("what the answer left in it couldn't be read, so there is nothing to put back")),
         Some(blob) => {
             let bytes = read_blob(paths, session_id, blob)?;
             if let Some(parent) = target.parent() {

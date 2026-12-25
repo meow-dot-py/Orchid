@@ -282,15 +282,19 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
     if m.entries.iter().any(|e| e.root == root && e.path == path) {
         return Ok(());
     }
-    // A whole-tree snapshot already holds the turn-start state.
-    let key = format!("{root}:{path}");
-    let before = if let Some(tree) = &m.tree {
-        tree.get(&key).cloned()
-    } else {
-        match fs::read(target) {
+    // A whole-tree snapshot already holds the turn-start state, except for
+    // what it left out (ignored, too big, unreadable). Such a file isn't new:
+    // taken for one, Undo would delete it.
+    let kept = m.tree.as_ref().map(|tree| tree.get(&format!("{root}:{path}")).cloned());
+    let before = match kept {
+        Some(Some(blob)) => Some(blob),
+        Some(None) if !left_out_by(&dir, &m)(root, &path) => None,
+        _ => match fs::read(target) {
             Ok(bytes) => Some(store_blob(&dir, &bytes)?),
+            // There, but it can't be read now: no change without a way back.
+            Err(e) if target.exists() => return Err(e),
             Err(_) => None,
-        }
+        },
     };
     m.entries.push(Entry { root: root.to_string(), path, before, after: None, undone: false });
     save_manifest(&dir, &m)

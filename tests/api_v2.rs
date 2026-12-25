@@ -4534,3 +4534,33 @@ async fn a_chat_tells_what_its_running_turn_said_so_far() {
     let v = chat().await;
     assert_eq!((&v["turn"], v["messages"].as_array().unwrap().len()), (&Value::Null, 2));
 }
+
+/// A command records the folder without what git ignores. A file it left out
+/// is still one that was there: Undo puts it back, and never deletes it.
+#[tokio::test]
+async fn undo_restores_an_ignored_file_edited_after_a_command() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "local/\n").unwrap();
+    std::fs::create_dir(dir.path().join("local")).unwrap();
+    let mine = |n: &str| dir.path().join("local").join(n);
+    std::fs::write(mine("settings.txt"), "mine\n").unwrap();
+    std::fs::write(mine("old.txt"), "keep me\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([
+        shell("echo hi", "echo hi"),
+        call("edit_file", json!({ "path": "@/local/settings.txt", "old_text": "mine", "new_text": "changed" })),
+        call("delete_file", json!({ "path": "@/local/old.txt" })),
+        write("@/local/new.txt", "made in this turn"),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(mine("settings.txt")).unwrap(), "changed\n");
+    assert!(!mine("old.txt").exists() && mine("new.txt").exists());
+    let r = h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(std::fs::read_to_string(mine("settings.txt")).ok().as_deref(), Some("mine\n"));
+    assert_eq!(std::fs::read_to_string(mine("old.txt")).ok().as_deref(), Some("keep me\n"));
+    assert!(!mine("new.txt").exists());
+}

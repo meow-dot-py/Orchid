@@ -4715,5 +4715,7 @@ async fn rewind_goes_to_the_beginning_and_no_further() {
     assert_eq!(std::fs::read_to_string(at("later.md")).ok().as_deref(), Some("written after a crash"));
     assert_eq!(std::fs::read_to_string(at("mended.md")).ok().as_deref(), Some("mended by hand"));
     assert_eq!(std::fs::read_to_string(at("made.md")).ok().as_deref(), Some("made by hand"));
-    assert!(crashed.exists());
+    // Its title may have renamed the chat's folder meanwhile.
+    let now = orchid::library::locate(&h.paths, &sid).unwrap().join("checkpoints").join(crashed.file_name().unwrap());
+    assert!(now.exists(), "{} (was {})", now.display(), crashed.display());
 }

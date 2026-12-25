@@ -509,7 +509,9 @@ pub fn finish_turn(
         return Ok(Vec::new());
     };
     if let Some(before) = m.tree.take() {
-        let (now, unseen) = tree_state(&dir, roots, ignored)?;
+        // When the folder can't be looked at, nothing is known of what commands
+        // did; what the file tools did is still here.
+        let (now, unseen) = tree_state(&dir, roots, ignored).unwrap_or_else(|_| (before.clone(), Vec::new()));
         let was_there = left_out_by(&dir, &m);
         let same = same_name(before.keys());
         let keys: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
@@ -683,11 +685,31 @@ pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) ->
     let newest = keep.iter().max();
     let mut dropped: Vec<Manifest> = list(paths, session_id).into_iter().filter(|m| newest.is_none_or(|n| m.turn_id > *n)).collect();
     dropped.sort_by(|a, b| b.turn_id.cmp(&a.turn_id));
+    // An undone change is done with: the file may hold what the user wrote
+    // since. Unless a newer answer that goes too changed it again: then the way
+    // back leads through it. Written down first, so a retry knows it as well.
+    let mut again: HashSet<(String, String)> = HashSet::new();
+    for m in &mut dropped {
+        let mut reopened = false;
+        for e in &mut m.entries {
+            let place = (e.root.clone(), folded(&e.path));
+            if !e.undone {
+                again.insert(place);
+            } else if again.contains(&place) {
+                e.undone = false;
+                reopened = true;
+            }
+        }
+        if reopened {
+            save_manifest(&dir, m)?;
+        }
+    }
     let (mut restored, mut left) = (Vec::new(), Vec::new());
     for mut m in dropped {
         for i in 0..m.entries.len() {
-            // Also those undone before, in whatever order: the oldest one, which
-            // comes last, says how the file was.
+            if m.entries[i].undone {
+                continue;
+            }
             if let Some(folder) = m.elsewhere(&m.entries[i], &roots) {
                 left.push((folder.to_string(), m.entries[i].clone()));
                 continue;

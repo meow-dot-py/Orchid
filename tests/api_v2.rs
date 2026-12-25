@@ -4686,6 +4686,7 @@ async fn rewind_goes_to_the_beginning_and_no_further() {
     let at = |n: &str| dir.path().join(n);
     std::fs::write(at("notes.md"), "mine").unwrap();
     std::fs::write(at("later.md"), "written after a crash").unwrap();
+    std::fs::write(at("mended.md"), "mine").unwrap();
     let sid = chat_with(&h, "m", Some(dir.path())).await;
     let turn = async |script: Vec<Script>| {
         h.mock.script.lock().unwrap().extend(script);
@@ -4701,13 +4702,18 @@ async fn rewind_goes_to_the_beginning_and_no_further() {
     let crashed = checkpoints.join("01AAAAAAAAAAAAAAAAAAAAAAAA.json");
     let linked = dir.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
     std::fs::write(&crashed, json!({ "turn_id": "01AAAAAAAAAAAAAAAAAAAAAAAA", "at": "2099-01-01T00:00:00Z", "linked": linked, "entries": [{ "root": "linked", "path": "later.md", "before": null, "after": null }] }).to_string()).unwrap();
-    let first = turn(vec![call("delete_file", json!({ "path": "@/notes.md" }))]).await;
+    let first = turn(vec![call("delete_file", json!({ "path": "@/notes.md" })), write("@/mended.md", "by the model"), write("@/made.md", "by the model")]).await;
     turn(vec![write("@/notes.md", "new one")]).await;
     h.post(&format!("/sessions/{sid}/checkpoints/{first}/undo"), json!({})).await;
+    // What the user writes after an Undo is theirs.
+    std::fs::write(at("mended.md"), "mended by hand").unwrap();
+    std::fs::write(at("made.md"), "made by hand").unwrap();
     let messages = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().clone();
     let r = h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": messages[2]["id"] })).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     assert_eq!(std::fs::read_to_string(at("notes.md")).ok().as_deref(), Some("mine"));
     assert_eq!(std::fs::read_to_string(at("later.md")).ok().as_deref(), Some("written after a crash"));
+    assert_eq!(std::fs::read_to_string(at("mended.md")).ok().as_deref(), Some("mended by hand"));
+    assert_eq!(std::fs::read_to_string(at("made.md")).ok().as_deref(), Some("made by hand"));
     assert!(crashed.exists());
 }

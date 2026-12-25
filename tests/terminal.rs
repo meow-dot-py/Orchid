@@ -225,6 +225,27 @@ async fn a_page_that_does_not_read_holds_the_shell_and_ctrl_c_still_works() {
     a.until("<back>").await;
 }
 
+/// Keys don't queue behind output that nobody takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_is_heard_while_the_connection_is_full() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    let file = h.paths.home.join("full.pid");
+    let id = open(&h, &sid, stub(&["flood", &file.to_string_lossy()])).await;
+    let mut a = Shown::new(&h, &id).await;
+    until("its number", || std::fs::read_to_string(&file).is_ok_and(|t| !t.is_empty())).await;
+    let pid: u32 = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+    // This page says it has taken in plenty, and takes in nothing.
+    for _ in 0..20 {
+        a.tell(json!({ "seen": 64 * 1024 * 1024 })).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t0 = Instant::now();
+    a.typed("\x03").await;
+    until("Ctrl+C to end it", || !alive(pid)).await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_never_hangs_and_leaves_nothing() {
     let h = H::new().await;

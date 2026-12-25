@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -86,46 +87,57 @@ struct Told {
     seen: Option<u64>,
 }
 
-async fn serve(mut socket: WebSocket, mut page: Page) {
-    // The first size after the replay makes a full-screen program draw.
-    let mut fresh = true;
-    loop {
-        tokio::select! {
-            e = page.next() => {
-                let (message, last) = match e {
-                    Event::Output(o) => (Message::Binary(o), false),
-                    Event::Replayed => (Message::Text(json!({ "replayed": true }).to_string()), false),
-                    Event::Exit(e) => (Message::Text(json!({ "exit": e.0 }).to_string()), false),
-                    Event::TakenOver => (Message::Close(Some(CloseFrame { code: TAKEN_OVER, reason: "shown elsewhere".into() })), true),
-                };
-                if socket.send(message).await.is_err() {
-                    return;
-                }
-                if last {
-                    // Until the page closes too: what it still sends would
-                    // otherwise cut the connection before it reads why.
-                    let _ = tokio::time::timeout(LAST_WORDS, async { while let Some(Ok(_)) = socket.recv().await {} }).await;
-                    return;
-                }
+/// What is printed and what is typed go their own ways: a page that is slow to
+/// take output in still has its Ctrl+C heard at once.
+async fn serve(socket: WebSocket, mut page: Page) {
+    let (mut to_page, mut from_page) = socket.split();
+    let terminal = page.terminal.clone();
+    let shown = page.id();
+    // Ends with `true` when another page shows it now.
+    let prints = async {
+        loop {
+            let (message, last) = match page.next().await {
+                Event::Output(o) => (Message::Binary(o), false),
+                Event::Replayed => (Message::Text(json!({ "replayed": true }).to_string()), false),
+                Event::Exit(e) => (Message::Text(json!({ "exit": e.0 }).to_string()), false),
+                Event::TakenOver => (Message::Close(Some(CloseFrame { code: TAKEN_OVER, reason: "shown elsewhere".into() })), true),
+            };
+            if to_page.send(message).await.is_err() || last {
+                return last;
             }
-            m = socket.recv() => match m {
-                Some(Ok(Message::Binary(typed))) => {
-                    page.terminal.write(typed);
+        }
+    };
+    let hears = async {
+        // The first size after the replay makes a full-screen program draw.
+        let mut fresh = true;
+        while let Some(Ok(m)) = from_page.next().await {
+            match m {
+                Message::Binary(typed) => {
+                    terminal.write(typed);
                 }
-                Some(Ok(Message::Text(t))) => {
+                Message::Text(t) => {
                     let Ok(told) = serde_json::from_str::<Told>(&t) else { continue };
                     if let Some(n) = told.seen {
-                        page.seen(n);
+                        terminal.seen(shown, n);
                     }
                     if let Some((cols, rows)) = told.resize {
-                        let t = page.terminal.clone();
+                        let t = terminal.clone();
                         let again = std::mem::take(&mut fresh);
                         let _ = tokio::task::spawn_blocking(move || t.resize(cols, rows, again)).await;
                     }
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                Message::Close(_) => return,
+                _ => {}
             }
         }
+    };
+    let taken_over = tokio::select! {
+        over = prints => over,
+        _ = hears => false,
+    };
+    if taken_over {
+        // Until the page closes too: what it still sends would otherwise cut
+        // the connection before it reads why.
+        let _ = tokio::time::timeout(LAST_WORDS, async { while let Some(Ok(_)) = from_page.next().await {} }).await;
     }
 }

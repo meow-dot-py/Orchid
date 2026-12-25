@@ -178,10 +178,11 @@ export default function App() {
     setSessionFiles,
     setSummaryText,
     showToast,
+    usesEngine: !cloudLabel,
     queueCap: config?.limits?.queue_max_per_chat ?? 0,
   });
   const {
-    turnSession,
+    load: loadChat,
     streamingActive,
     streamingMsg,
     setStreamingMsg,
@@ -298,8 +299,10 @@ export default function App() {
     async (id: string) => {
       openingSession.current = id;
       try {
-        const res = await api.getSession(id);
+        const res = await loadChat(id);
         if (openingSession.current !== id) return;
+        // From now on, not from the next drawing on: a turn may start in it.
+        visibleSession.current = id;
         setActiveSession(res.session);
         setSessionFiles(res.files);
         setSummaryText(res.recap);
@@ -310,7 +313,7 @@ export default function App() {
         showToast(String(e));
       }
     },
-    [showToast, syncFromSession]
+    [showToast, syncFromSession, loadChat]
   );
 
   /** A Windows notification when Orchid needs you and the window is not
@@ -333,7 +336,7 @@ export default function App() {
 
   // One event stream for the whole app (spec 06 §3); turn events go to the
   // chat hook, everything else keeps sidebar, engine pill and files in sync.
-  const { onEvent: onTurnEvent, onEngineStatus } = chat;
+  const { onEvent: onTurnEvent, resync, forget: forgetTurns } = chat;
   useEffect(() => {
     if (eventSeq === null) return;
     const handle = (ev: BusEvent) => {
@@ -342,10 +345,12 @@ export default function App() {
       switch (ev.type) {
         case 'engine.status':
           setEngine((prev) => ({ ...prev, ...(ev.data as Partial<EngineStatus>) }));
-          onEngineStatus(ev.data);
           break;
         case 'session.deleted':
-          if (ev.session_id) forgetRunning(ev.session_id);
+          if (ev.session_id) {
+            forgetRunning(ev.session_id);
+            forgetTurns(ev.session_id);
+          }
           refreshSessions();
           break;
         case 'session.created':
@@ -432,15 +437,13 @@ export default function App() {
           break;
         case 'sync.reset':
           refreshSessions();
-          if (visible) {
-            void refreshRunning(visible);
-            api.getSession(visible).then((res) => setActiveSession(res.session)).catch(() => {});
-          }
+          if (visible) void refreshRunning(visible);
+          resync();
           break;
       }
     };
     return subscribeEvents(eventSeq, handle);
-  }, [eventSeq, onTurnEvent, onEngineStatus, refreshSessions]);
+  }, [eventSeq, onTurnEvent, resync, forgetTurns, refreshSessions]);
 
   useEffect(() => {
     // Browsers write page titles to their history (03 §3.3): only a tab in
@@ -736,7 +739,7 @@ export default function App() {
             }
             refreshSessions();
           }}
-          runningSessionId={streamingActive ? turnSession : null}
+          answering={chat.answering}
           onPinSession={async (id, pinned) => {
             await api.patchSessionRaw(id, { pinned });
             refreshSessions();
@@ -768,8 +771,8 @@ export default function App() {
             greeting={currentGreeting}
             incognito={incognitoDraft}
             messages={activeSession?.messages || []}
-            streamingMsg={turnSession === activeSession?.id ? streamingMsg : null}
-            streamingActive={streamingActive && turnSession === activeSession?.id}
+            streamingMsg={streamingMsg}
+            streamingActive={streamingActive}
             streamingStartedAt={streamingStartedAt}
             statusMessage={statusMessage}
             flavor={flavor}
@@ -778,16 +781,16 @@ export default function App() {
               if (extra?.alwaysAllow) {
                 // The entry may be refused: mark the card only once it is saved.
                 await chat.approve(aid, approved, extra);
-                setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
+                setStreamingMsg((m) => applyApproval(m, aid, approved));
                 // The list changed on the server: Settings must not send the old one back.
                 refreshConfig();
                 return;
               }
-              setStreamingMsg((m) => (m ? applyApproval(m, aid, approved) : m));
+              setStreamingMsg((m) => applyApproval(m, aid, approved));
               await chat.approve(aid, approved, extra);
             }}
             onAnswerQuestion={async (qid, answer) => {
-              setStreamingMsg((m) => (m ? applyQuestionAnswer(m, qid) : m));
+              setStreamingMsg((m) => applyQuestionAnswer(m, qid));
               await chat.answerQuestion(qid, answer);
             }}
             onCancelRun={handleCancelRun}
@@ -863,9 +866,9 @@ export default function App() {
 
           <Composer
             isEmptyState={isEmptyState}
-            isGenerating={streamingActive && turnSession === activeSession?.id}
+            isGenerating={streamingActive}
             ready={Boolean(config)}
-            busyElsewhere={streamingActive && turnSession !== activeSession?.id}
+            busyElsewhere={!streamingActive && chat.engineTaken}
             session={activeSession}
             sessions={sessions}
             files={sessionFiles}
@@ -1027,7 +1030,7 @@ export default function App() {
           onSessionUpdated={setActiveSession}
           onToast={showToast}
           refreshKey={panelTick}
-          busy={streamingActive && turnSession === activeSession?.id}
+          busy={streamingActive}
           maximized={drawerMax}
           onToggleMaximize={() => setDrawerMax((v) => !v)}
         />

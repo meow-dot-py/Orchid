@@ -206,5 +206,7 @@ pub(crate) async fn benchmark_ep(State(state): State<AppState>, axum::extract::P
     }
     .await;
     state.controller.end_turn(CLAIM);
+    // The engine is free: a page may have a message that waits for it.
+    state.publish("engine.status", None, json!(state.engine.status()));
     res
 }

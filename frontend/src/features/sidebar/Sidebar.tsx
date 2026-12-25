@@ -22,8 +22,8 @@ interface SidebarProps {
   onExportSession: (id: string) => void;
   onPinSession: (id: string, pinned: boolean) => void;
   onOpenSessionFolder: (id: string) => void;
-  /** Chat whose turn is running (badge, checklist H3). */
-  runningSessionId: string | null;
+  /** The chats that are answering (badge, checklist H3). */
+  answering: string[];
   onOpenSettings: () => void;
 }
 
@@ -70,7 +70,7 @@ export function Sidebar({
   onExportSession,
   onPinSession,
   onOpenSessionFolder,
-  runningSessionId,
+  answering,
   onOpenSettings,
 }: SidebarProps) {
   const downloading = useDownloads().some((d) => d.state === 'running' || d.state === 'queued');
@@ -289,7 +289,7 @@ export function Sidebar({
                     }`}
                   >
                     <span className={`truncate min-w-0 flex items-center gap-1.5 ${active ? 'font-medium' : ''}`}>
-                      {s.id === runningSessionId && (
+                      {answering.includes(s.id) && (
                         <span title="Answering">
                           <Loader2 className="w-3 h-3 shrink-0 text-orchid-amber animate-spin" />
                         </span>

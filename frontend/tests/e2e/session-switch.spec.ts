@@ -43,6 +43,38 @@ test('switching sessions mid-turn never mixes streams', async ({ page, request }
   await expect(page.getByText('Answer to: quiet question')).toHaveCount(0);
 });
 
+test('a stop or an interrupt right after sending is not lost', async ({ page, request }) => {
+  await page.goto('/');
+  const box = page.locator('main textarea');
+  const send = page.getByTitle('Send (Enter)');
+  // The message takes a moment to arrive: its answer has no id yet. And its
+  // model is loaded only then.
+  await request.post('/api/engine/unload');
+  await page.route('**/api/sessions/*/turns', async (route) => {
+    await new Promise((r) => setTimeout(r, 400));
+    await route.continue();
+  });
+  await box.fill('SLOWTYPE stopped early');
+  await box.press('Enter');
+  await expect(page.getByTitle('Stop generation (Esc)')).toBeVisible();
+  await box.press('Escape');
+  await expect(send).toBeVisible({ timeout: 4_000 }); // the whole answer takes longer
+  await expect(page.getByText('· Stopped by user')).toHaveCount(1);
+  await expect(page.getByText('SLOWTYPE stopped early', { exact: true })).toHaveCount(1);
+
+  await box.fill('SLOWTYPE wrong');
+  await box.press('Enter');
+  await expect(page.getByTitle('Stop generation (Esc)')).toBeVisible();
+  await box.fill('better');
+  await box.press('Control+Enter');
+  await expect(page.getByText('· Stopped by user')).toHaveCount(2, { timeout: 4_000 });
+  await expect(page.getByText('better', { exact: true }).first()).toBeVisible();
+  await expect(send).toBeVisible({ timeout: 15_000 });
+  await page.unroute('**/api/sessions/*/turns');
+  const [chat] = (await (await request.get('/api/sessions')).json()).sessions;
+  await request.delete(`/api/sessions/${chat.id}`);
+});
+
 test('while a turn runs: Enter queues (capped), the queue sends itself, Ctrl+Enter interrupts, Esc stops', async ({ page }) => {
   await page.goto('/');
   const composer = page.getByPlaceholder('Ask anything, @ to mention, / for commands');

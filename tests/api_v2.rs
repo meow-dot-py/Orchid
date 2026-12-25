@@ -215,10 +215,19 @@ async fn test_event_replay_and_reset() {
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
     assert!(text.contains("session.created") && text.contains("turn.finished"));
 
-    // A seq from another server run forces a resync.
-    let resp = h.c.get(h.url("/events?since=999999")).send().await.unwrap();
-    let chunk = tokio::time::timeout(Duration::from_secs(5), resp.bytes_stream().next()).await.unwrap().unwrap().unwrap();
-    assert!(String::from_utf8_lossy(&chunk).contains("sync.reset"));
+    // A place in another server run forces a resync, and what comes after it
+    // arrives, although it counts from 1 again.
+    for (since, id) in [("?since=999999", None), ("", Some("999999")), ("", Some("otherrun.1"))] {
+        let mut ask = h.c.get(h.url(&format!("/events{since}")));
+        if let Some(id) = id {
+            ask = ask.header("Last-Event-ID", id);
+        }
+        let mut stream = ask.send().await.unwrap().bytes_stream();
+        let mut next = async || String::from_utf8_lossy(&tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("an event").unwrap().unwrap()).into_owned();
+        assert!(next().await.contains("sync.reset"));
+        h.state.publish("engine.status", None, json!({ "mark": since }));
+        assert!(next().await.contains("engine.status"), "{since} {id:?}");
+    }
 }
 
 #[tokio::test]
@@ -4500,4 +4509,28 @@ async fn test_a_hook_leaves_nothing_running() {
     assert!(!dir.path().join("late.txt").exists());
     let tmp = std::fs::read_dir(h.paths.chat_tmp_dir(&sid)).map_or(0, |d| d.count());
     assert_eq!(tmp, 0, "nothing of it stays in the chat's temporary folder");
+}
+
+/// A page that comes in the middle of an answer gets all of it so far.
+#[tokio::test]
+async fn a_chat_tells_what_its_running_turn_said_so_far() {
+    let h = H::new().await;
+    let created: Value = h.post("/sessions", json!({ "title": "Join", "patch": { "permissions": { "files_write": "ask" } } })).await.json().await.unwrap();
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    let path = format!("/sessions/{sid}");
+    let chat = || h.get(&path);
+    assert_eq!(chat().await["turn"], Value::Null);
+    h.mock.script.lock().unwrap().extend([Script::ToolCall { name: "write_file", args: json!({ "path": "files/a.txt", "content": "x" }) }, Script::Text("written")]);
+    let t = h.send(&sid, "write it", json!([])).await;
+    let card = h.approval(&t).await["data"]["approval_id"].as_str().unwrap().to_string();
+    let turn = chat().await["turn"].clone();
+    let events = turn["events"].as_array().unwrap();
+    assert_eq!((&turn["turn_id"], &events[0]["type"], &events[0]["data"]["text"], &events[0]["data"]["mode"]), (&json!(t), &json!("turn.started"), &json!("write it"), &json!("normal")));
+    let waiting = events.last().unwrap();
+    assert_eq!((&waiting["type"], &waiting["data"]["approval_id"]), (&json!("turn.approval_required"), &json!(card)));
+    assert!(waiting["seq"].as_u64() <= turn["seq"].as_u64());
+    h.post(&format!("/turns/{t}/approvals/{card}"), json!({ "approved": true })).await;
+    h.finished(&t).await;
+    let v = chat().await;
+    assert_eq!((&v["turn"], v["messages"].as_array().unwrap().len()), (&Value::Null, 2));
 }

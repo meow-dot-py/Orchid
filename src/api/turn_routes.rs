@@ -95,7 +95,8 @@ pub(crate) async fn start_turn_ep(
         "turn.started",
         Some(&id),
         Some(&turn_id),
-        json!({ "provider": meta.model.provider, "model_id": meta.model.model_id }),
+        // `text`: the message is saved only once the model is loaded.
+        json!({ "provider": meta.model.provider, "model_id": meta.model.model_id, "local": !cloud, "mode": body.mode, "text": body.text, "mentions": body.mentions }),
     );
 
     let st = state.clone();
@@ -263,14 +264,15 @@ pub(crate) async fn answer_question_ep(
     }
 }
 
-fn sse_event(ev: &BusEvent) -> Event {
+fn sse_event(bus: &crate::events::EventBus, ev: &BusEvent) -> Event {
     Event::default()
-        .id(ev.seq.to_string())
+        .id(bus.place(ev.seq))
         .data(serde_json::to_string(ev).unwrap_or_else(|_| "{}".into()))
 }
 
-fn reset_event(seq: u64) -> Event {
-    Event::default().data(json!({ "seq": seq, "type": "sync.reset", "data": {} }).to_string())
+/// With its place: a client that reconnects goes on from here.
+fn reset_event(bus: &crate::events::EventBus, seq: u64) -> Event {
+    Event::default().id(bus.place(seq)).data(json!({ "seq": seq, "type": "sync.reset", "data": {} }).to_string())
 }
 
 /// `GET /api/events?since=<seq>` (or `Last-Event-ID` on EventSource reconnect).
@@ -284,28 +286,28 @@ pub(crate) async fn events_ep(
     let since = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| state.bus.seq_of(s))
         .or(q.since);
     let sub = state.bus.subscribe(since);
     let bus = state.bus.clone();
     let stream = async_stream::stream! {
         if sub.reset {
-            yield Ok::<Event, Infallible>(reset_event(bus.last_seq()));
+            yield Ok::<Event, Infallible>(reset_event(&bus, sub.last));
         }
-        let mut last = since.unwrap_or(0);
+        let mut last = if sub.reset { sub.last } else { since.unwrap_or(0) };
         for ev in sub.replay {
             last = ev.seq;
-            yield Ok(sse_event(&ev));
+            yield Ok(sse_event(&bus, &ev));
         }
         let mut rx = sub.rx;
         loop {
             match rx.recv().await {
                 Ok(ev) if ev.seq > last => {
                     last = ev.seq;
-                    yield Ok(sse_event(&ev));
+                    yield Ok(sse_event(&bus, &ev));
                 }
                 Ok(_) => {}
-                Err(RecvError::Lagged(_)) => yield Ok(reset_event(bus.last_seq())),
+                Err(RecvError::Lagged(_)) => yield Ok(reset_event(&bus, last)),
                 Err(RecvError::Closed) => break,
             }
         }

@@ -43,7 +43,7 @@ import type {
   TaskItem,
   TaskList,
   SearchHit, EnginesInfo } from './types';
-import type { BusEvent, MessageRecordWire, SessionMetaWire, TurnMode } from './wire';
+import type { BusEvent, MessageRecordWire, SessionMetaWire, TurnMode, TurnSoFar } from './wire';
 
 /** API error with the stable code from `{ error: { code, message } }`. */
 export class ApiError extends Error {
@@ -96,6 +96,7 @@ interface SessionPayloadWire {
   rules_file?: string | null;
   tasks?: TaskList;
   left_files?: LeftFile[];
+  turn?: TurnSoFar | null;
 }
 
 export interface SessionPayload {
@@ -104,6 +105,8 @@ export interface SessionPayload {
   recap: string;
   /** After a rewind: files of another linked folder, left as they are. */
   left_files?: LeftFile[];
+  /** The answer that is being written. */
+  turn?: TurnSoFar | null;
 }
 
 const toPayload = (p: SessionPayloadWire): SessionPayload => ({
@@ -111,6 +114,7 @@ const toPayload = (p: SessionPayloadWire): SessionPayload => ({
   files: p.files,
   recap: p.recap,
   left_files: p.left_files,
+  turn: p.turn,
 });
 
 /** A settings change: top-level keys, objects with only the keys that

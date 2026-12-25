@@ -121,6 +121,12 @@ impl Terminal {
         self.keys.send(bytes).is_ok()
     }
 
+    /// A page has taken in this much.
+    pub fn seen(&self, page: u64, bytes: u64) {
+        lock(&self.screen).seen(page, bytes);
+        self.go_on.notify_all();
+    }
+
     /// The page's size. `again`: right after a replay, when a full-screen
     /// program has to draw itself once more, also at the same size.
     pub fn resize(&self, cols: u16, rows: u16, again: bool) {
@@ -193,9 +199,8 @@ impl Page {
         }
     }
 
-    pub fn seen(&self, bytes: u64) {
-        lock(&self.terminal.screen).seen(self.id, bytes);
-        self.terminal.go_on.notify_all();
+    pub fn id(&self) -> u64 {
+        self.id
     }
 }
 

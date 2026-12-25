@@ -287,8 +287,11 @@ impl Processes {
     pub async fn start_for(&self, session_id: &str, command: &str, providers: Vec<String>, time: Option<Duration>) -> Result<Arc<Process>, String> {
         let me = &self.0;
         let limits = load_config(&me.paths).map(|c| c.limits).unwrap_or_default();
-        let folder = crate::tools::exec_web::workspace_cwd(&me.paths, session_id)?;
+        // Held before it is looked up, and `next_id` waits for a rename that is
+        // under way: the folder keeps its name from here on.
+        let hold = me.holds.hold(session_id);
         let id = self.next_id(session_id).await?;
+        let folder = crate::tools::exec_web::workspace_cwd(&me.paths, session_id)?;
         let p = Arc::new(Process {
             id,
             session_id: session_id.to_string(),
@@ -310,7 +313,6 @@ impl Processes {
             over: CancellationToken::new(),
         });
         self.take_place(&p, limits.background_max)?;
-        let hold = me.holds.hold(session_id);
         let (child, printed) = match self.launch(&p) {
             Ok(c) => c,
             Err(e) => {

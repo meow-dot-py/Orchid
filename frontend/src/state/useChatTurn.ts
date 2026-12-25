@@ -163,6 +163,7 @@ export function useChatTurn({
   const waiting = useRef(new Set<string>());
   /** When a turn, of any chat, was last over; and when each start was asked for. */
   const lastOver = useRef(0);
+  const lastUpdate = useRef<Record<string, number>>({});
   const askedAt = useRef<Record<string, number>>({});
   const interrupts = useRef<Record<string, QueuedMessage>>({});
   const startOnRef = useRef<(sid: string, text: string, ments: string[]) => Promise<void>>(async () => {});
@@ -300,6 +301,8 @@ export function useChatTurn({
       // What was refused may be free without a turn that ended: a chat that was
       // being kept, the engine after a benchmark.
       const free = ev.type === 'session.updated' ? id : ev.type === 'engine.status' && !id && ev.data.state !== 'loading' ? '*' : undefined;
+      if (free === '*') lastOver.current = performance.now();
+      else if (free) lastUpdate.current[free] = performance.now();
       if (free) [...waiting.current].filter((w) => (free === '*' || w === free) && !livesRef.current[w]).forEach(sendNext);
       const ours = ev.type.startsWith('turn.') || ev.type.startsWith('agent.') || ev.type === 'engine.status';
       if (!ours || !id) return;
@@ -399,7 +402,7 @@ export function useChatTurn({
         });
         if (busy) waiting.current.add(id);
         // It was over before the refusal got here.
-        if (busy && lastOver.current > askedAt.current[id]) sendNext(id);
+        if (busy && Math.max(lastOver.current, lastUpdate.current[id] ?? 0) > askedAt.current[id]) sendNext(id);
         // Without the message; and with the turn that runs there, if one does.
         else void refresh(id);
       } else {
@@ -412,6 +415,8 @@ export function useChatTurn({
         if (!message) void refresh(id);
       }
     }
+    // One that waited already goes on waiting: its chip says so.
+    if (busy && queued) return;
     const later = busy && message ? ': your message waits in the queue' : '';
     showToast(
       code === 'turn_active'
@@ -546,22 +551,25 @@ export function useChatTurn({
     }
   };
 
-  const resend = async (keepCount: number, text: string, mentionsToSend: string[]) => {
-    if (!activeSession || live || refusedNow()) return;
+  /** False when nothing was changed: the text is still the caller's. */
+  const resend = async (keepCount: number, text: string, mentionsToSend: string[]): Promise<boolean> => {
+    if (!activeSession || live || refusedNow()) return false;
     try {
       const res = await api.truncateSession(activeSession.id, keepCount);
       setActiveSession(res.session);
       const left = leftNote(res.left_files);
       if (left) showToast(left);
-      await handleSend(text, mentionsToSend);
     } catch (e) {
-      showToast(String(e));
+      showToast(e instanceof Error ? e.message : String(e));
+      return false;
     }
+    await handleSend(text, mentionsToSend);
+    return true;
   };
 
-  const handleEditMessage = async (idx: number, newText: string, origMentions: string[]) => {
-    if (!newText && origMentions.length === 0) return;
-    await resend(idx, newText, origMentions);
+  const handleEditMessage = async (idx: number, newText: string, origMentions: string[]): Promise<boolean> => {
+    if (!newText && origMentions.length === 0) return true;
+    return resend(idx, newText, origMentions);
   };
 
   const handleRegenerate = async (idx: number) => {
@@ -661,7 +669,7 @@ export function useChatTurn({
   /** Send the turn whose model failed to load again (after a fix). */
   const retryLoadFailure = async () => {
     const f = activeSession && failuresRef.current[activeSession.id];
-    if (!f) return;
+    if (!f || refusedNow()) return;
     setFailure(f.sessionId, null);
     if (!f.mode || f.mode === 'normal') {
       await startOnRef.current(f.sessionId, f.text, f.mentions);

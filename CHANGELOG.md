@@ -40,6 +40,7 @@
 
 **Fixed**
 - **An answer goes on after a reload.** A page opened, reloaded or reconnected in the middle of an answer now shows it from its beginning and follows it, with **Stop** and any card that waits. The same in a second window, and in a chat that something else started. Several chats with cloud models can answer at the same time; before, the page let only one.
+- Editing and resending a message, or asking again, no longer touches the chat while another one has the engine.
 - **Stop** or `Ctrl+Enter` right after sending did nothing, and stopping while a model was loading lost the message.
 - **Settings saved close together all stick:** two quick changes, or one made while an approval card's *Always allow* saved its entry, could undo each other. Each change now saves only itself, and Settings shows changes made elsewhere, such as *Run on CPU* on a failed load.
 - With an image in the chat, answers were cut at 256 tokens.

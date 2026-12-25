@@ -215,6 +215,14 @@ test('join: asking again changes nothing while another chat has the engine', asy
   await page.getByTitle('Regenerate response').click();
   await expect(page.getByText('Another turn is using the engine')).toBeVisible();
   await expect(page.getByText('Answer to: keep me')).toBeVisible();
+  // A refused edit keeps what was typed.
+  await page.getByText('keep me', { exact: true }).hover();
+  await page.getByTitle('Edit & resend from here').click();
+  const editor = page.locator('main textarea').first();
+  await editor.fill('keep me, changed');
+  await page.getByRole('button', { name: 'Save & Resend' }).click();
+  await expect(page.getByRole('button', { name: 'Save & Resend' })).toBeVisible();
+  await expect(editor).toHaveValue('keep me, changed');
   expect(await saved(request, one)).toBe(2);
 });
 

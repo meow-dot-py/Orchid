@@ -76,7 +76,8 @@ interface ChatStreamProps {
   /** Answer a question card (05 §16). */
   onAnswerQuestion: (questionId: string, answer: QuestionAnswer) => void;
   onCancelRun: () => void;
-  onEditMessage: (index: number, newText: string, mentions: string[]) => void;
+  /** False when it was refused: the text goes back to the editor. */
+  onEditMessage: (index: number, newText: string, mentions: string[]) => Promise<boolean>;
   onRegenerate: (index: number) => void;
   /** Continue a cut answer or retry a looping one (last message only). */
   onTurnAction: (mode: TurnAction) => void | Promise<boolean>;
@@ -614,6 +615,15 @@ export function ChatStream({
   const [showJumpBtn, setShowJumpBtn] = useState(false);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const shownChat = useRef(sessionId);
+  shownChat.current = sessionId;
+  const submitEdit = async (idx: number, mentions: string[]) => {
+    const text = editDraft.trim();
+    setEditingIdx(null);
+    if ((await onEditMessage(idx, text, mentions)) || shownChat.current !== sessionId) return;
+    setEditDraft(text);
+    setEditingIdx(idx);
+  };
 
   const allMessages = streamingMsg ? [...messages, streamingMsg] : messages;
 
@@ -745,8 +755,7 @@ export function ChatStream({
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' && !e.shiftKey) {
                                 e.preventDefault();
-                                setEditingIdx(null);
-                                onEditMessage(idx, editDraft.trim(), msg.mentions || []);
+                                void submitEdit(idx, msg.mentions || []);
                               } else if (e.key === 'Escape') {
                                 setEditingIdx(null);
                               }
@@ -763,10 +772,7 @@ export function ChatStream({
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditingIdx(null);
-                                onEditMessage(idx, editDraft.trim(), msg.mentions || []);
-                              }}
+                              onClick={() => void submitEdit(idx, msg.mentions || [])}
                               className="px-2.5 py-1 rounded-md bg-orchid-blue hover:bg-blue-500 text-xs font-medium text-white"
                             >
                               Save &amp; Resend

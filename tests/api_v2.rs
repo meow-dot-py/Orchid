@@ -225,8 +225,9 @@ async fn test_event_replay_and_reset() {
         let mut stream = ask.send().await.unwrap().bytes_stream();
         let mut next = async || String::from_utf8_lossy(&tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("an event").unwrap().unwrap()).into_owned();
         assert!(next().await.contains("sync.reset"));
-        h.state.publish("engine.status", None, json!({ "mark": since }));
-        assert!(next().await.contains("engine.status"), "{since} {id:?}");
+        h.state.publish("engine.status", None, json!({ "mark": "this one" }));
+        // The chat's title may come first. `next` gives up after 5 s.
+        while !next().await.contains("this one") {}
     }
 }
 

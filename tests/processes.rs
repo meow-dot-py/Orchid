@@ -332,6 +332,21 @@ async fn what_a_command_leaves_behind_counts_and_can_be_stopped() {
     assert!(!last_request(&h)["tools"].to_string().contains("check_process"));
 }
 
+/// The chat's folder gets a new name only before or after, never while a
+/// command is being started in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_and_a_new_title_do_not_cross() {
+    let h = H::new().await;
+    let sid = chat_with(&h, "m", None).await;
+    for i in 0..60 {
+        let title = h.c.patch(h.url(&format!("/sessions/{sid}"))).json(&json!({ "title": format!("Name {i}") })).send();
+        let (r, p) = tokio::join!(title, h.state.processes.start(&sid, "exit 0", vec![]));
+        assert!(r.unwrap().status().is_success());
+        let p = p.unwrap_or_else(|e| panic!("start {i}: {e}"));
+        until("it to end", || !p.now().state.active()).await;
+    }
+}
+
 /// Left behind without a hold on the output, as `Start-Process server` does:
 /// all of the command's own output is read long before the end.
 #[tokio::test(flavor = "multi_thread")]

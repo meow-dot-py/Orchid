@@ -311,7 +311,7 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
         // What one of the chat's processes writes meanwhile belongs to this
         // answer's changes, also when it only talks (05 §20.6).
         if !ctx.processes.running(ctx.session_id).is_empty() {
-            checkpoint_before(&ctx, "run_command", &json!({})).await;
+            let _ = checkpoint_before(&ctx, "run_command", &json!({})).await;
         }
         hooks::notice_unsettled(&ctx).await;
 
@@ -846,41 +846,49 @@ pub async fn stream_chat_turn(mut ctx: TurnCtx<'_>, user_text: &str, mentions: &
 /// Snapshot what a tool may change before it runs (spec 05 §7). Returns
 /// whether a checkpoint covers this call.
 /// Off the async threads: it can walk and read the whole linked folder.
-pub(super) async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> bool {
+/// Whether the turn's checkpoint covers this call. `Err`: a file it would
+/// change is there and can't be read, so there would be no way back.
+pub(super) async fn checkpoint_before(ctx: &TurnCtx<'_>, name: &str, args: &Value) -> Result<bool, String> {
     let (paths, session_id, turn_id) = (ctx.paths.clone(), ctx.session_id.to_string(), ctx.turn_id.clone());
     let (name, args, open) = (name.to_string(), args.clone(), ctx.checkpoint.clone());
     tokio::task::spawn_blocking(move || {
         let closed = open.lock().unwrap_or_else(PoisonError::into_inner);
         // A sub-agent dropped at its time limit can get here late.
-        !*closed && checkpoint_call(&paths, &session_id, &turn_id, &name, &args)
+        if *closed { Ok(false) } else { checkpoint_call(&paths, &session_id, &turn_id, &name, &args) }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(Ok(false))
 }
 
-fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: &str, args: &Value) -> bool {
+fn checkpoint_call(paths: &RuntimePaths, session_id: &str, turn_id: &str, name: &str, args: &Value) -> Result<bool, String> {
     let roots = checkpoints::roots_for(paths, session_id);
     // Every path the tool may change is snapshotted first (05 §7).
-    let snap = |rel: &str| -> bool {
-        let Ok(meta) = get_meta(paths, session_id) else { return false };
-        let Ok(w) = workspace::resolve(paths, &meta, rel, false) else { return false };
-        let Some((root, dir)) = roots.iter().find(|(n, _)| n == w.root) else { return false };
-        checkpoints::snapshot_file(paths, session_id, turn_id, root, dir, &w.abs).is_ok()
+    let snap = |rel: &str| -> Result<bool, String> {
+        let Ok(meta) = get_meta(paths, session_id) else { return Ok(false) };
+        let Ok(w) = workspace::resolve(paths, &meta, rel, false) else { return Ok(false) };
+        let Some((root, dir)) = roots.iter().find(|(n, _)| n == w.root) else { return Ok(false) };
+        match checkpoints::snapshot_file(paths, session_id, turn_id, root, dir, &w.abs) {
+            Err(e) if crate::platform::in_use::is_in_use(&e) => Err(format!("{} Tell the user, or try again later.", crate::platform::in_use::message(&w.display()))),
+            Err(e) if w.abs.is_file() && std::fs::File::open(&w.abs).is_err() => {
+                Err(format!("{} can't be read ({e}), so a change to it couldn't be undone. Nothing was changed.", w.display()))
+            }
+            r => Ok(r.is_ok()),
+        }
     };
     let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match name {
         "write_file" | "edit_file" | "delete_file" => snap(&arg("path")),
         "move_file" => {
-            let a = snap(&arg("from"));
-            snap(&arg("to")) && a
+            let a = snap(&arg("from"))?;
+            Ok(snap(&arg("to"))? && a)
         }
         "copy_file" => snap(&arg("to")),
         // The last one: a server that works with files here.
         "run_python" | "run_command" | crate::mcp::CALL => {
             let roots = checkpoints::turn_roots(paths, session_id, turn_id);
-            checkpoints::snapshot_tree(paths, session_id, turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok()
+            Ok(checkpoints::snapshot_tree(paths, session_id, turn_id, &roots, &checkpoints::ignored_in(&roots)).is_ok())
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -1462,8 +1470,12 @@ pub(super) async fn execute_tool(ctx: &TurnCtx<'_>, mut rec: ToolCallRecord, def
     let result = if !ran {
         json!({ "error": true, "output": "Permission revoked." })
     } else {
-        if checkpoint_before(ctx, &name, &args).await {
-            rec.checkpoint = Some(ctx.turn_id.clone());
+        match checkpoint_before(ctx, &name, &args).await {
+            Ok(covered) => rec.checkpoint = covered.then(|| ctx.turn_id.clone()),
+            Err(why) => {
+                (rec.status, rec.output) = (ToolStatus::Error, why);
+                return complete_tool(ctx, round_idx, rec, stop).await;
+            }
         }
         if processes::handles(&name, &args) {
             processes::run(ctx, &mut rec, stop).await;

@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// Files larger than this are not snapshotted by the whole-tree pass.
 const TREE_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// In place of the blob of what the turn left in a file, when nobody knows: it
+/// couldn't be read, or Orchid stopped before the turn's end.
+const UNREAD: &str = "unread";
 /// Folders never walked by the whole-tree pass.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 
@@ -133,9 +136,9 @@ pub fn turn_roots(paths: &RuntimePaths, session_id: &str, turn_id: &str) -> Vec<
 
 /// `.gitignore` exclusions of the linked folder in `roots`; `files/` has none
 /// for the whole-tree pass.
-pub fn ignored_in(roots: &[(String, PathBuf)]) -> impl Fn(&str, &str) -> bool {
+pub fn ignored_in(roots: &[(String, PathBuf)]) -> impl Fn(&str, &str, bool) -> bool {
     let linked = root_dir(roots, "linked").map(|d| GitIgnore::load(d));
-    move |root: &str, rel: &str| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, false))
+    move |root: &str, rel: &str, is_dir: bool| root == "linked" && linked.as_ref().is_some_and(|g| g.is_ignored(rel, is_dir))
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -260,8 +263,11 @@ pub fn rule_files_at_start(paths: &RuntimePaths, session_id: &str, m: &Manifest)
 /// there.
 fn left_out_by(dir: &Path, m: &Manifest) -> impl Fn(&str, &str) -> bool {
     let rules = read_rules(dir, &m.tree_ignore);
-    let seen: HashSet<String> = m.tree_left_out.iter().cloned().collect();
-    move |root: &str, path: &str| rules.get(root).is_some_and(|g| g.is_ignored(path, false)) || seen.contains(&format!("{root}:{path}"))
+    let seen: HashSet<String> = m.tree_left_out.iter().map(|s| folded(s)).collect();
+    move |root: &str, path: &str| {
+        let folders = path.match_indices('/').map(|(i, _)| &path[..=i]);
+        rules.get(root).is_some_and(|g| g.is_ignored(path, false)) || folders.chain([path]).any(|p| seen.contains(&folded(&format!("{root}:{p}"))))
+    }
 }
 
 /// Record a file's content before `turn_id` first changes it. `target` is
@@ -279,52 +285,88 @@ pub fn snapshot_file(paths: &RuntimePaths, session_id: &str, turn_id: &str, root
             _ => return Err(io::Error::other("this turn started with another linked folder")),
         }
     }
-    if m.entries.iter().any(|e| e.root == root && e.path == path) {
+    if m.entries.iter().any(|e| e.root == root && folded(&e.path) == folded(&path)) {
         return Ok(());
     }
-    // A whole-tree snapshot already holds the turn-start state.
+    // A whole-tree snapshot already holds the turn-start state, except for
+    // what it left out (ignored, too big, unreadable). Such a file isn't new:
+    // taken for one, Undo would delete it.
     let key = format!("{root}:{path}");
-    let before = if let Some(tree) = &m.tree {
-        tree.get(&key).cloned()
-    } else {
-        match fs::read(target) {
+    // Under another spelling too, when a command changed the capitals.
+    let spelled = |tree: &BTreeMap<String, String>| tree.iter().find(|(k, _)| cfg!(windows) && folded(k) == folded(&key)).map(|(_, b)| b.clone());
+    let kept = m.tree.as_ref().map(|tree| tree.get(&key).cloned().or_else(|| spelled(tree)));
+    let before = match kept {
+        Some(Some(blob)) => Some(blob),
+        Some(None) if !left_out_by(&dir, &m)(root, &path) => None,
+        _ => match fs::read(target) {
             Ok(bytes) => Some(store_blob(&dir, &bytes)?),
+            // There, but it can't be read now: no change without a way back.
+            Err(e) if target.exists() => return Err(e),
             Err(_) => None,
-        }
+        },
     };
-    m.entries.push(Entry { root: root.to_string(), path, before, after: None, undone: false });
+    m.entries.push(Entry { root: root.to_string(), path, before, after: Some(UNREAD.to_string()), undone: false });
     save_manifest(&dir, &m)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, too_big: &mut Vec<PathBuf>, ignored: &dyn Fn(&str) -> bool) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+/// What a pass over a root found.
+#[derive(Default)]
+struct Seen {
+    files: Vec<PathBuf>,
+    /// There, but not looked at, other than by the ignore rules: `path` of a
+    /// file, `path/` of a folder. Nothing in here may ever count as new.
+    skipped: Vec<String>,
+}
+
+fn walk(root: &Path, dir: &Path, seen: &mut Seen, ignored: &dyn Fn(&str, bool) -> bool) {
+    let at = |p: &Path| p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let Ok(rd) = fs::read_dir(dir) else {
+        seen.skipped.push(format!("{}/", at(dir)));
+        return;
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            seen.skipped.push(format!("{}/", at(dir)));
+            continue;
+        };
         let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        if ft.is_symlink() || ignored(&rel) {
+        let rel = at(&p);
+        let Ok(ft) = e.file_type() else {
+            seen.skipped.extend([format!("{rel}/"), rel]);
+            continue;
+        };
+        if ignored(&rel, ft.is_dir()) {
             continue;
         }
-        if ft.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) {
-                walk(root, &p, out, too_big, ignored);
+        if ft.is_symlink() {
+            seen.skipped.extend([format!("{rel}/"), rel]);
+        } else if ft.is_dir() {
+            if SKIP_DIRS.contains(&&*e.file_name().to_string_lossy()) {
+                seen.skipped.push(format!("{rel}/"));
+            } else {
+                walk(root, &p, seen, ignored);
             }
-        } else if ft.is_file() {
-            if e.metadata().is_ok_and(|m| m.len() <= TREE_MAX_FILE_BYTES) { out.push(p) } else { too_big.push(p) }
+        } else if e.metadata().is_ok_and(|m| ft.is_file() && m.len() <= TREE_MAX_FILE_BYTES) {
+            seen.files.push(p);
+        } else {
+            seen.skipped.push(rel);
         }
     }
 }
 
 /// Content of every tracked file of every root: `root:path` → blob, and the
 /// files that could not be saved.
-fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
+fn tree_state(dir: &Path, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str, bool) -> bool) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
     let (mut map, mut left_out) = (BTreeMap::new(), Vec::new());
     for (name, root_dir) in roots {
-        let (mut files, mut big) = (Vec::new(), Vec::new());
-        walk(root_dir, root_dir, &mut files, &mut big, &|rel| ignored(name, rel));
-        left_out.extend(big.iter().filter_map(|f| rel_key(root_dir, f)).map(|rel| format!("{name}:{rel}")));
-        for f in files {
+        let mut seen = Seen::default();
+        walk(root_dir, root_dir, &mut seen, &|rel, is_dir| ignored(name, rel, is_dir));
+        // Not even its own list: every file in it would look new or gone.
+        if seen.skipped.iter().any(|s| s == "/") {
+            return Err(io::Error::other(format!("{} can't be listed", root_dir.display())));
+        }
+        left_out.extend(seen.skipped.iter().map(|rel| format!("{name}:{rel}")));
+        for f in seen.files {
             let Some(rel) = rel_key(root_dir, &f) else { continue };
             match fs::read(&f) {
                 Ok(bytes) => drop(map.insert(format!("{name}:{rel}"), store_blob(dir, &bytes)?)),
@@ -341,7 +383,7 @@ pub fn snapshot_tree(
     session_id: &str,
     turn_id: &str,
     roots: &[(String, PathBuf)],
-    ignored: &dyn Fn(&str, &str) -> bool,
+    ignored: &dyn Fn(&str, &str, bool) -> bool,
 ) -> io::Result<()> {
     let dir = cp_dir(paths, session_id)?;
     let mut m = open_manifest(paths, session_id, &dir, turn_id)?;
@@ -379,10 +421,27 @@ fn is_blob(name: &str, bytes: &[u8]) -> bool {
     name == format!("{}-{}", hash_hex(bytes), bytes.len())
 }
 
+/// The file isn't there, as opposed to: it can't be read.
+fn gone(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// How a path is compared: Windows takes `README.md` for `readme.md`.
+fn folded(s: &str) -> String {
+    if cfg!(windows) { s.to_lowercase() } else { s.to_string() }
+}
+
+/// Whether a key names one of `keys` in other capitals, where that is the same
+/// file: a renamed `readme.md` isn't a new `README.md`.
+fn same_name<'a>(keys: impl Iterator<Item = &'a String>) -> impl Fn(&str) -> bool {
+    let known: HashSet<String> = if cfg!(windows) { keys.map(|k| k.to_lowercase()).collect() } else { HashSet::new() };
+    move |key: &str| known.contains(&key.to_lowercase())
+}
+
 /// What the running turn's commands changed so far: `(root, path, blob
 /// before)` of every file that no longer matches the turn's `tree`. Only
 /// reads, unlike `finish_turn`.
-pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, Option<String>)> {
+pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, roots: &[(String, PathBuf)], ignored: &dyn Fn(&str, &str, bool) -> bool) -> Vec<(String, String, Option<String>)> {
     let (Some(tree), Ok(dir)) = (&m.tree, cp_dir(paths, session_id)) else { return Vec::new() };
     let was_there = left_out_by(&dir, m);
     let mut out = Vec::new();
@@ -393,10 +452,12 @@ pub fn changed_since_tree(paths: &RuntimePaths, session_id: &str, m: &Manifest, 
         }
     }
     for (name, dir) in roots {
-        let mut files = Vec::new();
-        walk(dir, dir, &mut files, &mut Vec::new(), &|rel| ignored(name, rel));
-        for rel in files.iter().filter_map(|f| rel_key(dir, f)) {
-            if !tree.contains_key(&format!("{name}:{rel}")) && !was_there(name, &rel) {
+        let mut seen = Seen::default();
+        walk(dir, dir, &mut seen, &|rel, is_dir| ignored(name, rel, is_dir));
+        let same = same_name(tree.keys());
+        for rel in seen.files.iter().filter_map(|f| rel_key(dir, f)) {
+            let key = format!("{name}:{rel}");
+            if !tree.contains_key(&key) && !was_there(name, &rel) && !same(&key) {
                 out.push((name.clone(), rel, None));
             }
         }
@@ -441,19 +502,30 @@ pub fn finish_turn(
     session_id: &str,
     turn_id: &str,
     roots: &[(String, PathBuf)],
-    ignored: &dyn Fn(&str, &str) -> bool,
+    ignored: &dyn Fn(&str, &str, bool) -> bool,
 ) -> io::Result<Vec<Entry>> {
     let dir = cp_dir(paths, session_id)?;
     let Some(mut m) = load_manifest(&dir, turn_id) else {
         return Ok(Vec::new());
     };
     if let Some(before) = m.tree.take() {
-        let (now, _) = tree_state(&dir, roots, ignored)?;
+        // When the folder can't be looked at, nothing is known of what commands
+        // did; what the file tools did is still here.
+        let (now, unseen) = tree_state(&dir, roots, ignored).unwrap_or_else(|_| (before.clone(), Vec::new()));
         let was_there = left_out_by(&dir, &m);
+        let same = same_name(before.keys());
         let keys: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
         for key in keys {
             let (root, path) = key.split_once(':').unwrap_or(("files", key));
-            if m.entries.iter().any(|e| e.root == root && e.path == path) {
+            if m.entries.iter().any(|e| e.root == root && folded(&e.path) == folded(path)) {
+                continue;
+            }
+            // Still there, but in use by another program, say: nobody knows
+            // whether it changed, and it wasn't deleted.
+            if !now.contains_key(key) && unseen.iter().any(|u| u == key || u.ends_with('/') && key.starts_with(u.as_str())) && root_dir(roots, root).is_some_and(|d| fs::File::open(d.join(path)).is_err_and(|e| !gone(&e))) {
+                continue;
+            }
+            if !before.contains_key(key) && same(key) {
                 continue;
             }
             if before.get(key) != now.get(key) && (before.contains_key(key) || !was_there(root, path)) {
@@ -466,7 +538,9 @@ pub fn finish_turn(
         e.after = match root_dir(roots, &e.root).map(|d| d.join(&e.path)) {
             Some(p) => match fs::read(&p) {
                 Ok(bytes) => Some(store_blob(&dir, &bytes)?),
-                Err(_) => None,
+                // Undo has what was before; Redo would have to guess.
+                Err(e) if gone(&e) => None,
+                Err(_) => Some(UNREAD.to_string()),
             },
             None => e.before.clone(),
         };
@@ -522,6 +596,7 @@ fn put_state(paths: &RuntimePaths, session_id: &str, roots: &[(String, PathBuf)]
     };
     let target = dir.join(&e.path);
     match state {
+        Some(blob) if blob == UNREAD => Err(io::Error::other("what the answer left in it couldn't be read, so there is nothing to put back")),
         Some(blob) => {
             let bytes = read_blob(paths, session_id, blob)?;
             if let Some(parent) = target.parent() {
@@ -574,7 +649,7 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
     let wanted = |e: &Entry| {
         only.is_none_or(|o| o.iter().any(|x| *x == e.path || *x == format!("{}:{}", e.root, e.path)))
     };
-    let (mut done, mut left) = (Vec::new(), Vec::new());
+    let (mut done, mut left, mut unknown) = (Vec::new(), Vec::new(), None);
     let todo: Vec<usize> = (0..m.entries.len()).filter(|&i| m.entries[i].undone && wanted(&m.entries[i])).collect();
     for i in todo {
         if let Some(folder) = m.elsewhere(&m.entries[i], &roots) {
@@ -582,6 +657,10 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
             continue;
         }
         let after = m.entries[i].after.clone();
+        if after.as_deref() == Some(UNREAD) {
+            unknown.get_or_insert_with(|| shown(&m.entries[i]));
+            continue;
+        }
         if let Err(err) = put_state(paths, session_id, &roots, &m.entries[i], &after) {
             save_manifest(&dir, &m)?;
             return Err(crate::platform::in_use::explain(err, &shown(&m.entries[i])));
@@ -590,6 +669,9 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
         done.push(m.entries[i].clone());
     }
     save_manifest(&dir, &m)?;
+    if let (true, Some(file)) = (done.is_empty(), unknown) {
+        return Err(io::Error::other(format!("What the answer left in {file} isn't known, so there is nothing to put back")));
+    }
     Ok((done, left))
 }
 
@@ -598,8 +680,30 @@ pub fn redo(paths: &RuntimePaths, session_id: &str, turn_id: &str, only: Option<
 pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) -> io::Result<(Vec<Entry>, Left)> {
     let dir = cp_dir(paths, session_id)?;
     let roots = roots_for(paths, session_id);
-    let mut dropped: Vec<Manifest> = list(paths, session_id).into_iter().filter(|m| !keep.contains(&m.turn_id)).collect();
+    // Only what came after the answers that stay. One that Orchid died in has
+    // no message, so it isn't in `keep`, however old it is.
+    let newest = keep.iter().max();
+    let mut dropped: Vec<Manifest> = list(paths, session_id).into_iter().filter(|m| newest.is_none_or(|n| m.turn_id > *n)).collect();
     dropped.sort_by(|a, b| b.turn_id.cmp(&a.turn_id));
+    // An undone change is done with: the file may hold what the user wrote
+    // since. Unless a newer answer that goes too changed it again: then the way
+    // back leads through it. Written down first, so a retry knows it as well.
+    let mut again: HashSet<(String, String)> = HashSet::new();
+    for m in &mut dropped {
+        let mut reopened = false;
+        for e in &mut m.entries {
+            let place = (e.root.clone(), folded(&e.path));
+            if !e.undone {
+                again.insert(place);
+            } else if again.contains(&place) {
+                e.undone = false;
+                reopened = true;
+            }
+        }
+        if reopened {
+            save_manifest(&dir, m)?;
+        }
+    }
     let (mut restored, mut left) = (Vec::new(), Vec::new());
     for mut m in dropped {
         for i in 0..m.entries.len() {
@@ -610,7 +714,11 @@ pub fn rewind(paths: &RuntimePaths, session_id: &str, keep: &HashSet<String>) ->
                 left.push((folder.to_string(), m.entries[i].clone()));
                 continue;
             }
-            if let Err(err) = restore(paths, session_id, &roots, &m.entries[i]) {
+            // This record goes, and with it the only copy: a "new" file may be
+            // one that a command moved here.
+            let e = &m.entries[i];
+            let binned = e.root == "linked" && e.before.is_none() && root_dir(&roots, "linked").is_some_and(|d| crate::platform::trash::move_to_trash(&d.join(&e.path)).is_ok());
+            if let Err(err) = if binned { Ok(()) } else { restore(paths, session_id, &roots, e) } {
                 // This turn keeps its manifest with what's done marked, so
                 // a retry restores only the rest.
                 save_manifest(&dir, &m)?;

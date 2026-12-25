@@ -4534,3 +4534,188 @@ async fn a_chat_tells_what_its_running_turn_said_so_far() {
     let v = chat().await;
     assert_eq!((&v["turn"], v["messages"].as_array().unwrap().len()), (&Value::Null, 2));
 }
+
+/// A command records the folder without what git ignores. A file it left out
+/// is still one that was there: Undo puts it back, and never deletes it.
+#[tokio::test]
+async fn undo_restores_an_ignored_file_edited_after_a_command() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "local/\n").unwrap();
+    std::fs::create_dir(dir.path().join("local")).unwrap();
+    let mine = |n: &str| dir.path().join("local").join(n);
+    std::fs::write(mine("settings.txt"), "mine\n").unwrap();
+    std::fs::write(mine("old.txt"), "keep me\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([
+        shell("echo hi", "echo hi"),
+        call("edit_file", json!({ "path": "@/local/settings.txt", "old_text": "mine", "new_text": "changed" })),
+        call("delete_file", json!({ "path": "@/local/old.txt" })),
+        write("@/local/new.txt", "made in this turn"),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(mine("settings.txt")).unwrap(), "changed\n");
+    assert!(!mine("old.txt").exists() && mine("new.txt").exists());
+    let r = h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(std::fs::read_to_string(mine("settings.txt")).ok().as_deref(), Some("mine\n"));
+    assert_eq!(std::fs::read_to_string(mine("old.txt")).ok().as_deref(), Some("keep me\n"));
+    assert!(!mine("new.txt").exists());
+}
+
+/// Undo never deletes a file that was there before the answer, whatever kept
+/// the look at the folder before a command from seeing it.
+#[tokio::test]
+async fn undo_never_deletes_what_was_there() {
+    let edit = |path: &str| call("edit_file", json!({ "path": path, "old_text": "mine", "new_text": "changed" }));
+    // What the folder holds; its .gitignore; what the model edits after a command.
+    let mut cases = vec![
+        ("src/target/mod.rs", "", "@/src/target/mod.rs"),
+        ("node_modules/x/index.js", "", "@/node_modules/x/index.js"),
+        ("sub/a.txt", "*\n!*/\n!*.txt\n", "@/sub/a.txt"),
+        ("plain/b.txt", "", "@/plain/b.txt"),
+    ];
+    if cfg!(windows) {
+        cases.push(("src/Main.rs", "", "@/SRC/main.RS"));
+        cases.push(("Local/c.txt", "local/\n", "@/LOCAL/C.txt"));
+    }
+    for (file, ignore, path) in cases {
+        let h = H::new().await;
+        let dir = TempDir::new().unwrap();
+        let there = dir.path().join(file);
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "mine\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
+        let sid = chat_with(&h, "m", Some(dir.path())).await;
+        h.mock.script.lock().unwrap().extend([shell("echo hi", "echo hi"), edit(path), edit(path), Script::Text("done")]);
+        let t = h.send(&sid, "go", json!([])).await;
+        h.finished(&t).await;
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "changed\n", "{path}");
+        h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+        assert_eq!(std::fs::read_to_string(&there).ok().as_deref(), Some("mine\n"), "{path}");
+        h.post(&format!("/sessions/{sid}/checkpoints/{t}/redo"), json!({})).await;
+        assert_eq!(std::fs::read_to_string(&there).ok().as_deref(), Some("changed\n"), "{path}");
+    }
+}
+
+/// Only the capitals of a name changed: the same file, not a new one.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_name_in_other_capitals_is_the_same_file() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("readme.md"), "one").unwrap();
+    std::fs::write(dir.path().join("notes.md"), "two").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let command = "Rename-Item readme.md tmp1; Rename-Item tmp1 README.md; Rename-Item notes.md tmp2; Rename-Item tmp2 NOTES.md; [IO.File]::WriteAllText(\"$PWD\\NOTES.md\", 'changed')";
+    h.mock.script.lock().unwrap().extend([shell(command, ""), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("NOTES.md")).unwrap(), "changed", "{}", h.messages_file(&sid));
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).ok();
+    assert_eq!((read("readme.md").as_deref(), read("notes.md").as_deref()), (Some("one"), Some("two")));
+}
+
+/// Another program holds a file when the answer ends: that isn't "deleted".
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_that_is_locked_at_the_end_was_not_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let there = dir.path().join("held.txt");
+    std::fs::write(&there, "one").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([shell("echo hi", ""), shell("Start-Sleep 3", ""), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.wait("the second command", |e| e["type"] == "turn.tool_result").await;
+    let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&there).unwrap();
+    h.finished(&t).await;
+    drop(held);
+    std::fs::write(&there, "edited later by the user").unwrap();
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/redo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "edited later by the user");
+}
+
+/// What a command makes too big for the look at the folder is still undone.
+#[tokio::test]
+async fn a_file_that_grew_past_the_limit_is_put_back() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let there = dir.path().join("log.txt");
+    std::fs::write(&there, "small").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([shell("[IO.File]::WriteAllText(\"$PWD\\log.txt\", 'x' * 22MB)", "head -c 23068672 /dev/zero > log.txt"), Script::Text("done")]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert!(std::fs::metadata(&there).unwrap().len() > 20 * 1024 * 1024);
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "small");
+}
+
+/// A command changes a name's capitals and the model then edits it.
+#[cfg(windows)]
+#[tokio::test]
+async fn other_capitals_and_then_an_edit_are_undone() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("README.md"), "mine\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([
+        shell("Rename-Item README.md x; Rename-Item x readme.md", ""),
+        call("edit_file", json!({ "path": "@/readme.md", "old_text": "mine", "new_text": "changed" })),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("readme.md")).unwrap(), "changed\n");
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("readme.md")).ok().as_deref(), Some("mine\n"));
+}
+
+/// Rewind gives each file back as it was before the first answer that goes,
+/// whatever was undone in between, and touches no answer that stays.
+#[tokio::test]
+async fn rewind_goes_to_the_beginning_and_no_further() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    std::fs::write(at("notes.md"), "mine").unwrap();
+    std::fs::write(at("later.md"), "written after a crash").unwrap();
+    std::fs::write(at("mended.md"), "mine").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let turn = async |script: Vec<Script>| {
+        h.mock.script.lock().unwrap().extend(script);
+        h.mock.script.lock().unwrap().push_back(Script::Text("done"));
+        let t = h.send(&sid, "go", json!([])).await;
+        h.finished(&t).await;
+        t
+    };
+    turn(vec![]).await;
+    // An answer that Orchid died in, long ago: it had made later.md.
+    let checkpoints = orchid::library::locate(&h.paths, &sid).unwrap().join("checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    let crashed = checkpoints.join("01AAAAAAAAAAAAAAAAAAAAAAAA.json");
+    let linked = dir.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    std::fs::write(&crashed, json!({ "turn_id": "01AAAAAAAAAAAAAAAAAAAAAAAA", "at": "2099-01-01T00:00:00Z", "linked": linked, "entries": [{ "root": "linked", "path": "later.md", "before": null, "after": null }] }).to_string()).unwrap();
+    let first = turn(vec![call("delete_file", json!({ "path": "@/notes.md" })), write("@/mended.md", "by the model"), write("@/made.md", "by the model")]).await;
+    turn(vec![write("@/notes.md", "new one")]).await;
+    h.post(&format!("/sessions/{sid}/checkpoints/{first}/undo"), json!({})).await;
+    // What the user writes after an Undo is theirs.
+    std::fs::write(at("mended.md"), "mended by hand").unwrap();
+    std::fs::write(at("made.md"), "made by hand").unwrap();
+    let messages = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().clone();
+    let r = h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": messages[2]["id"] })).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(std::fs::read_to_string(at("notes.md")).ok().as_deref(), Some("mine"));
+    assert_eq!(std::fs::read_to_string(at("later.md")).ok().as_deref(), Some("written after a crash"));
+    assert_eq!(std::fs::read_to_string(at("mended.md")).ok().as_deref(), Some("mended by hand"));
+    assert_eq!(std::fs::read_to_string(at("made.md")).ok().as_deref(), Some("made by hand"));
+    // Its title may have renamed the chat's folder meanwhile.
+    let now = orchid::library::locate(&h.paths, &sid).unwrap().join("checkpoints").join(crashed.file_name().unwrap());
+    assert!(now.exists(), "{} (was {})", now.display(), crashed.display());
+}

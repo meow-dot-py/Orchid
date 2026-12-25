@@ -241,7 +241,7 @@ impl<'a> Moments<'a> {
         let (ctx, paths) = (self.ctx, self.ctx.paths);
         self.say(&h.name, "running", None).await;
         // What it changes belongs to the turn, like a command of the model's.
-        checkpoint_before(ctx, "run_command", &json!({})).await;
+        let _ = checkpoint_before(ctx, "run_command", &json!({})).await;
         let limits = load_config(paths).unwrap_or_default().limits;
         let timeout_s = h.timeout_s.unwrap_or(limits.hook_timeout_s);
         let shown = |p: &Path| p.to_string_lossy().into_owned();

@@ -4656,3 +4656,58 @@ async fn a_file_that_grew_past_the_limit_is_put_back() {
     h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "small");
 }
+
+/// A command changes a name's capitals and the model then edits it.
+#[cfg(windows)]
+#[tokio::test]
+async fn other_capitals_and_then_an_edit_are_undone() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("README.md"), "mine\n").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    h.mock.script.lock().unwrap().extend([
+        shell("Rename-Item README.md x; Rename-Item x readme.md", ""),
+        call("edit_file", json!({ "path": "@/readme.md", "old_text": "mine", "new_text": "changed" })),
+        Script::Text("done"),
+    ]);
+    let t = h.send(&sid, "go", json!([])).await;
+    h.finished(&t).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("readme.md")).unwrap(), "changed\n");
+    h.post(&format!("/sessions/{sid}/checkpoints/{t}/undo"), json!({})).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("readme.md")).ok().as_deref(), Some("mine\n"));
+}
+
+/// Rewind gives each file back as it was before the first answer that goes,
+/// whatever was undone in between, and touches no answer that stays.
+#[tokio::test]
+async fn rewind_goes_to_the_beginning_and_no_further() {
+    let h = H::new().await;
+    let dir = TempDir::new().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    std::fs::write(at("notes.md"), "mine").unwrap();
+    std::fs::write(at("later.md"), "written after a crash").unwrap();
+    let sid = chat_with(&h, "m", Some(dir.path())).await;
+    let turn = async |script: Vec<Script>| {
+        h.mock.script.lock().unwrap().extend(script);
+        h.mock.script.lock().unwrap().push_back(Script::Text("done"));
+        let t = h.send(&sid, "go", json!([])).await;
+        h.finished(&t).await;
+        t
+    };
+    turn(vec![]).await;
+    // An answer that Orchid died in, long ago: it had made later.md.
+    let checkpoints = orchid::library::locate(&h.paths, &sid).unwrap().join("checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    let crashed = checkpoints.join("01AAAAAAAAAAAAAAAAAAAAAAAA.json");
+    let linked = dir.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    std::fs::write(&crashed, json!({ "turn_id": "01AAAAAAAAAAAAAAAAAAAAAAAA", "at": "2099-01-01T00:00:00Z", "linked": linked, "entries": [{ "root": "linked", "path": "later.md", "before": null, "after": null }] }).to_string()).unwrap();
+    let first = turn(vec![call("delete_file", json!({ "path": "@/notes.md" }))]).await;
+    turn(vec![write("@/notes.md", "new one")]).await;
+    h.post(&format!("/sessions/{sid}/checkpoints/{first}/undo"), json!({})).await;
+    let messages = h.get(&format!("/sessions/{sid}")).await["messages"].as_array().unwrap().clone();
+    let r = h.post(&format!("/sessions/{sid}/rewind"), json!({ "message_id": messages[2]["id"] })).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(std::fs::read_to_string(at("notes.md")).ok().as_deref(), Some("mine"));
+    assert_eq!(std::fs::read_to_string(at("later.md")).ok().as_deref(), Some("written after a crash"));
+    assert!(crashed.exists());
+}
